@@ -1,0 +1,69 @@
+min_version = "2026.10.25"
+
+[tasks.fmt]
+description = "Format Rust code"
+run = "cargo fmt --all"
+
+[tasks.fmt-check]
+description = "Check Rust formatting without changing files"
+run = "cargo fmt --all -- --check"
+
+[tasks.clippy]
+description = "Lint every workspace target and feature"
+run = "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings"
+
+[tasks.test]
+description = "Run workspace tests and doc tests"
+run = "cargo test --locked --workspace --all-features"
+
+[tasks.doc]
+description = "Build workspace docs and reject documentation warnings"
+env.RUSTDOCFLAGS = "-D warnings"
+run = "cargo doc --locked --workspace --all-features --no-deps"
+
+[tasks.check]
+description = "Run the same formatting, lint, test, and docs checks as CI"
+run = [
+    { task = "fmt-check" },
+    { task = "clippy" },
+    { task = "test" },
+    { task = "doc" },
+]
+
+[tasks.run]
+description = "Run the desktop app in development mode"
+run = "cargo run --locked --package halfstep"
+
+[tasks.build]
+description = "Build the optimized desktop app"
+run = "cargo build --locked --release --package halfstep"
+
+[tasks.package]
+description = "Build the Apple Silicon development app bundle and zip"
+run = "./scripts/package-macos.sh"
+
+[tasks.audit]
+description = "Check locked dependencies against the latest RustSec advisories"
+run = "cargo audit"
+
+[tasks.duplicates]
+description = "Inspect duplicate dependency versions"
+run = "cargo tree --locked --workspace --duplicates"
+
+[tasks.changelog]
+description = "Preview unreleased changes and validate Conventional Commits"
+tools.git-cliff = "2.14.2"
+run = "git-cliff --config cliff.toml --unreleased"
+
+[tasks."changelog:update"]
+description = "Regenerate CHANGELOG.md from the complete Git history"
+tools.git-cliff = "2.14.2"
+run = "git-cliff --config cliff.toml --output CHANGELOG.md"
+
+[tasks.release-notes]
+description = "Generate dist/RELEASE_NOTES.md for the current release tag"
+tools.git-cliff = "2.14.2"
+run = [
+    "mkdir -p dist",
+    "git-cliff --config cliff.toml --current --strip header --output dist/RELEASE_NOTES.md",
+]
