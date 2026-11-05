@@ -640,7 +640,7 @@ async fn export_and_delete_cover_history_working_state_and_journal() {
     let exported: serde_json::Value =
         serde_json::from_str(&engine.export_session(session.id).await.expect("export"))
             .expect("valid JSON");
-    assert_eq!(exported["schema_version"], 3);
+    assert_eq!(exported["schema_version"], 4);
     assert_eq!(
         exported["session"]["messages"][1]["content"],
         "Retained answer"

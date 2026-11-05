@@ -13,7 +13,7 @@ use crate::{
 pub(crate) const SCHEMA_VERSION: i64 = 5;
 
 /// Version 3 adds explicit encoded images; version 2 introduced incremental output deltas.
-const EXPORT_VERSION: u32 = 3;
+const EXPORT_VERSION: u32 = 4;
 
 /// The original snapshot and journal tables. Never dropped or recreated, only extended.
 const SCHEMA_V1: &str = "CREATE TABLE IF NOT EXISTS sessions (
@@ -77,8 +77,32 @@ struct Export {
 #[derive(Serialize)]
 struct ExportImage {
     id: ImageId,
-    #[serde(flatten)]
-    image: ImageInput,
+    mime_type: String,
+    /// The encoded file as standard base64.
+    #[serde(serialize_with = "base64_bytes")]
+    data: Vec<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pages: Option<u32>,
+}
+
+impl ExportImage {
+    fn new(id: ImageId, image: ImageInput) -> Self {
+        Self {
+            id,
+            mime_type: image.mime_type,
+            data: image.data,
+            name: image.name,
+            pages: image.pages,
+        }
+    }
+}
+
+fn base64_bytes<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    use base64::Engine as _;
+
+    serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 impl Store {
@@ -327,10 +351,10 @@ impl Store {
 
         for message in &session.messages {
             for attachment in &message.images {
-                images.push(ExportImage {
-                    id: attachment.id,
-                    image: self.image(id, attachment.id)?,
-                });
+                images.push(ExportImage::new(
+                    attachment.id,
+                    self.image(id, attachment.id)?,
+                ));
             }
         }
 

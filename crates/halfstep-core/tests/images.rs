@@ -1,6 +1,7 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use async_channel::{Receiver, Sender};
+use base64::Engine as _;
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatError, ChatRequest, ChatStream,
     EngineEvent, ImageInput, InputMode, MAX_CONTEXT_IMAGE_BYTES, MAX_IMAGE_BYTES,
@@ -310,11 +311,13 @@ async fn images_are_durable_isolated_and_replayed_without_entering_snapshot_payl
 
     let export: serde_json::Value =
         serde_json::from_str(&reopened.export_session(session.id).await.unwrap()).unwrap();
-    assert_eq!(export["schema_version"], 3);
+    assert_eq!(export["schema_version"], 4);
     assert_eq!(export["images"].as_array().unwrap().len(), 2);
     assert_eq!(export["images"][0]["id"], first_id.to_string());
     assert_eq!(
-        serde_json::from_value::<Vec<u8>>(export["images"][0]["data"].clone()).unwrap(),
+        base64::engine::general_purpose::STANDARD
+            .decode(export["images"][0]["data"].as_str().unwrap())
+            .unwrap(),
         first_image.data
     );
     reopened.delete_session(session.id).await.unwrap();
