@@ -180,6 +180,16 @@ impl Settings {
 #[derive(Debug)]
 pub(crate) struct SettingsStore {
     path: PathBuf,
+    /// False after a read failed for a reason other than a missing file, so a save
+    /// cannot replace a file this run never managed to read.
+    writable: bool,
+}
+
+/// Settings read from disk, with a note when part of the file could not be used.
+#[derive(Debug)]
+pub(crate) struct LoadedSettings {
+    pub settings: Settings,
+    pub problem: Option<String>,
 }
 
 impl SettingsStore {
@@ -200,22 +210,65 @@ impl SettingsStore {
 
         Ok(Self {
             path: PathBuf::from(home).join("Library/Application Support/Halfstep/settings.json"),
+            writable: true,
         })
     }
 
-    pub fn load(&self) -> io::Result<Settings> {
+    /// Where the original file is kept when some of its settings could not be read.
+    pub fn unreadable_path(&self) -> PathBuf {
+        self.path.with_extension("json.unreadable")
+    }
+
+    /// Reads settings, keeping every field that still parses and validates.
+    ///
+    /// When a field is rejected (bad JSON, a value from a newer build, an out-of-range
+    /// number), the original bytes are copied to [`Self::unreadable_path`] before the
+    /// salvaged settings are returned, so the next save cannot lose them.
+    pub fn load(&mut self) -> io::Result<LoadedSettings> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
-            Err(error) => return Err(error),
-        };
-        let settings: Settings = serde_json::from_slice(&bytes)?;
-        settings.validate()?;
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(LoadedSettings {
+                    settings: Settings::default(),
+                    problem: None,
+                });
+            }
+            Err(error) => {
+                self.writable = false;
 
-        Ok(settings)
+                return Err(error);
+            }
+        };
+        if let Ok(settings) = serde_json::from_slice::<Settings>(&bytes)
+            && settings.validate().is_ok()
+        {
+            return Ok(LoadedSettings {
+                settings,
+                problem: None,
+            });
+        }
+
+        if let Err(error) = fs::write(self.unreadable_path(), &bytes) {
+            self.writable = false;
+
+            return Err(error);
+        }
+
+        Ok(LoadedSettings {
+            settings: salvage(&bytes),
+            problem: Some(format!(
+                "Some settings could not be read, so their defaults are active. The original file was kept as {}.",
+                self.unreadable_path().display()
+            )),
+        })
     }
 
     pub fn save(&self, settings: &Settings) -> io::Result<()> {
+        if !self.writable {
+            return Err(io::Error::other(
+                "settings.json could not be read, so it is left untouched",
+            ));
+        }
         settings.validate()?;
         let bytes = serde_json::to_vec_pretty(settings)?;
         let parent = self.path.parent().ok_or_else(|| {
@@ -233,6 +286,28 @@ impl SettingsStore {
     }
 }
 
+/// Rebuilds settings from the fields of `bytes` that parse and validate on their own.
+fn salvage(bytes: &[u8]) -> Settings {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice(bytes) else {
+        return Settings::default();
+    };
+    let mut kept = serde_json::Map::new();
+    let mut settings = Settings::default();
+
+    for (key, value) in fields {
+        let mut candidate = kept.clone();
+        candidate.insert(key, value);
+        if let Ok(parsed) = serde_json::from_value::<Settings>(candidate.clone().into())
+            && parsed.validate().is_ok()
+        {
+            kept = candidate;
+            settings = parsed;
+        }
+    }
+
+    settings
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -241,7 +316,7 @@ mod tests {
     };
     use halfstep_core::{ModelSelection, Provider};
     use std::{
-        fs, io,
+        fs,
         sync::atomic::{AtomicU64, Ordering},
         time::SystemTime,
     };
@@ -260,13 +335,14 @@ mod tests {
             path: std::env::temp_dir().join(format!(
                 "halfstep-settings-{process}-{nonce}-{sequence}/settings.json"
             )),
+            writable: true,
         }
     }
 
     #[test]
     fn missing_settings_use_deliberate_defaults_and_round_trip_changes() {
-        let store = test_store();
-        let defaults = store.load().expect("missing file uses defaults");
+        let mut store = test_store();
+        let defaults = store.load().expect("missing file uses defaults").settings;
         assert_eq!(defaults.appearance, Appearance::System);
         assert_eq!(defaults.density, Density::Comfortable);
         assert_eq!(defaults.send_mode, SendMode::Enter);
@@ -315,54 +391,67 @@ mod tests {
         };
         store.save(&settings).expect("settings save");
 
-        assert_eq!(store.load().expect("settings reload"), settings);
+        assert_eq!(store.load().expect("settings reload").settings, settings);
         fs::remove_dir_all(store.path.parent().expect("test directory")).expect("test cleanup");
     }
 
     #[test]
     fn settings_saved_with_the_retired_dock_option_still_load() {
-        let store = test_store();
+        let mut store = test_store();
         store.save(&Settings::default()).expect("create settings");
         fs::write(&store.path, r#"{"opacity":80,"show_in_dock":false}"#)
             .expect("write legacy settings");
 
-        let settings = store.load().expect("legacy settings load");
+        let loaded = store.load().expect("legacy settings load");
 
-        assert_eq!(settings.opacity, 80);
+        assert_eq!(loaded.settings.opacity, 80);
+        assert!(loaded.problem.is_none(), "unknown fields are not an error");
         fs::remove_dir_all(store.path.parent().expect("test directory")).expect("test cleanup");
     }
 
     #[test]
-    fn malformed_settings_and_invalid_opacity_are_reported() {
-        let store = test_store();
+    fn unreadable_settings_keep_valid_fields_and_a_copy_of_the_original() {
+        let mut store = test_store();
         store.save(&Settings::default()).expect("create settings");
+        let original = r#"{"instructions":"Answer briefly.","opacity":40,"appearance":"sepia"}"#;
+        fs::write(&store.path, original).expect("write partly invalid settings");
+
+        let loaded = store.load().expect("salvage settings");
+
+        assert_eq!(loaded.settings.instructions, "Answer briefly.");
+        assert_eq!(loaded.settings.opacity, Settings::default().opacity);
+        assert_eq!(loaded.settings.appearance, Settings::default().appearance);
+        assert!(loaded.problem.is_some());
+        assert_eq!(
+            fs::read_to_string(store.unreadable_path()).expect("read kept original"),
+            original
+        );
+
+        store
+            .save(&loaded.settings)
+            .expect("save salvaged settings");
+
+        assert_eq!(
+            fs::read_to_string(store.unreadable_path()).expect("original survives a save"),
+            original
+        );
+
         fs::write(&store.path, "{broken").expect("write malformed settings");
 
-        assert!(store.load().is_err());
         assert_eq!(
-            fs::read_to_string(&store.path).expect("read malformed file"),
-            "{broken",
-            "loading defaults must never overwrite an unreadable settings file"
+            store.load().expect("malformed file").settings,
+            Settings::default()
+        );
+        assert_eq!(
+            fs::read_to_string(store.unreadable_path()).expect("read kept malformed file"),
+            "{broken"
         );
 
-        fs::write(&store.path, r#"{"opacity":40}"#).expect("write invalid setting");
-
-        assert_eq!(
-            store.load().expect_err("reject invalid opacity").kind(),
-            io::ErrorKind::InvalidData
-        );
         let invalid = Settings {
             opacity: 49,
             ..Settings::default()
         };
         assert!(store.save(&invalid).is_err());
-
-        fs::write(&store.path, r#"{"compact_at_percent":99}"#).expect("write invalid threshold");
-
-        assert_eq!(
-            store.load().expect_err("reject invalid threshold").kind(),
-            io::ErrorKind::InvalidData
-        );
         fs::remove_dir_all(store.path.parent().expect("test directory")).expect("test cleanup");
     }
 

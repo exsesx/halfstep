@@ -348,13 +348,13 @@ impl Halfstep {
         cx: &mut Context<Self>,
     ) -> Self {
         let (settings_store, settings, settings_error) = match SettingsStore::for_user() {
-            Ok(store) => match store.load() {
-                Ok(settings) => (Some(store), settings, None),
+            Ok(mut store) => match store.load() {
+                Ok(loaded) => (Some(store), loaded.settings, loaded.problem),
                 Err(error) => (
                     Some(store),
                     Settings::default(),
                     Some(format!(
-                        "Could not read settings: {error}. Defaults are active."
+                        "Could not read settings: {error}. Defaults are active until you quit."
                     )),
                 ),
             },
