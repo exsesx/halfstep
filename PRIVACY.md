@@ -42,8 +42,8 @@ inference starting only from Send. While it is on, each reply that finishes whil
 Halfstep is open is followed by one request that sends the latest summary and the
 last few messages (at most about 12 KB of text, no images) plus up to 2 KB of your
 instructions, but not the chat context, to the fast model on the
-same connection and account as the chat model, or to the chat model itself if
-chosen. The suggestion is kept only in memory and is never stored. Opening a saved
+same connection and account as that reply, or to the reply's own model if chosen,
+even if you pick another model for your next message. The suggestion is kept only in memory and is never stored. Opening a saved
 conversation never sends one, and nothing is requested while the panel is
 collapsed.
 

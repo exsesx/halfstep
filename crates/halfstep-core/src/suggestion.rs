@@ -1,15 +1,15 @@
 //! Predicts the user's next message from the end of a conversation.
 //!
 //! A suggestion request is built from stored history but never written back: no
-//! run, message, or journal record exists for it. The application decides when to
-//! send it and which connection serves it.
+//! run, message, or journal record exists for it. It goes to the connection and
+//! account of the reply it follows; the application decides when to send it and
+//! may pick a lighter model there.
 
 use futures_util::StreamExt;
 
 use crate::{
     BackendError, ChatRequest, ChatStream, ContextMessage, Message, MessageId, MessageStatus,
-    ModelSelection, RequestPurpose, Role, RunId, RunStatus, SessionSnapshot, Speed, StreamEvent,
-    WebAccess,
+    RequestPurpose, Role, Run, RunId, RunStatus, SessionSnapshot, Speed, StreamEvent, WebAccess,
 };
 
 /// Instructions for the suggestion request, sent as its only system message.
@@ -45,34 +45,44 @@ const STANDING_INSTRUCTIONS_PREAMBLE: &str = "\n\nThe user's standing instructio
 /// or input.
 #[must_use]
 pub fn suggestion_anchor(session: &SessionSnapshot) -> Option<MessageId> {
-    let last = session.messages.last()?;
-    let finished = last.role == Role::Assistant
-        && last.status == MessageStatus::Complete
-        && session.pending.is_empty()
-        && !session.compacting
-        && last.run_id.is_some_and(|run_id| {
-            session
-                .runs
-                .iter()
-                .any(|run| run.id == run_id && run.status == RunStatus::Complete)
-        });
+    finished_reply(session).map(|(reply, _)| reply.id)
+}
 
-    finished.then_some(last.id)
+/// The conversation's last message and the run that wrote it, when that is a
+/// finished reply with nothing waiting after it.
+fn finished_reply(session: &SessionSnapshot) -> Option<(&Message, &Run)> {
+    let last = session.messages.last()?;
+    let open = last.role != Role::Assistant
+        || last.status != MessageStatus::Complete
+        || !session.pending.is_empty()
+        || session.compacting;
+    if open {
+        return None;
+    }
+
+    let run_id = last.run_id?;
+    let run = session
+        .runs
+        .iter()
+        .find(|run| run.id == run_id && run.status == RunStatus::Complete)?;
+
+    Some((last, run))
 }
 
 /// The request predicting the user's next message, or `None` unless the conversation
 /// ends in a finished reply (see [`suggestion_anchor`]).
 ///
+/// It is addressed to the model, connection, and account that wrote that reply,
+/// whatever is chosen for the next message, so conversation text never reaches
+/// another provider or account before the user sends to it. The application may
+/// swap in a lighter model on that same connection and account.
+///
 /// It carries the latest summary, if any, and the last few messages as one plain
 /// transcript, without images, plus the start of the user's standing `instructions`.
 /// The conversation's chat context is left out: it is for the assistant's replies.
 #[must_use]
-pub fn next_message_request(
-    session: &SessionSnapshot,
-    selection: ModelSelection,
-    instructions: &str,
-) -> Option<ChatRequest> {
-    suggestion_anchor(session)?;
+pub fn next_message_request(session: &SessionSnapshot, instructions: &str) -> Option<ChatRequest> {
+    let (_, reply) = finished_reply(session)?;
 
     let instructions = instructions.trim();
     let system = if instructions.is_empty() {
@@ -87,7 +97,7 @@ pub fn next_message_request(
     Some(ChatRequest {
         session_id: session.id,
         run_id: RunId::new(),
-        selection,
+        selection: reply.selection.clone(),
         messages: vec![
             ContextMessage {
                 role: Role::System,
@@ -258,7 +268,7 @@ fn tail(text: &str, limit: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ContextManifest, PendingInput, Run};
+    use crate::{ContextManifest, ModelSelection, PendingInput, Provider};
 
     fn message(role: Role, content: &str, run_id: Option<RunId>) -> Message {
         Message {
@@ -352,14 +362,9 @@ mod tests {
             created_at_ms: 0,
             source_bytes: 0,
         });
-        let selection = ModelSelection {
-            model: "fast".to_owned(),
-            ..ModelSelection::default()
-        };
+        let request = next_message_request(&session, "").unwrap();
 
-        let request = next_message_request(&session, selection.clone(), "").unwrap();
-
-        assert_eq!(request.selection, selection);
+        assert_eq!(request.selection, ModelSelection::default());
         assert_eq!(request.session_id, session.id);
         assert_eq!(request.messages.len(), 2);
         assert_eq!(request.messages[0].role, Role::System);
@@ -375,14 +380,37 @@ mod tests {
     }
 
     #[test]
+    fn the_request_goes_where_the_reply_came_from() {
+        let mut session = conversation(&[("question", "answer"), ("again", "and again")]);
+        let reply = ModelSelection {
+            provider: Provider::ChatGpt,
+            model: "gpt-6.1-sol".to_owned(),
+            display_name: None,
+            account_id: Some("account-a".to_owned()),
+        };
+        session.runs[0].selection = ModelSelection {
+            provider: Provider::OpenRouter,
+            model: "earlier".to_owned(),
+            ..ModelSelection::default()
+        };
+        session.runs[1].selection = reply.clone();
+
+        let request = next_message_request(&session, "").unwrap();
+
+        assert_eq!(
+            request.selection, reply,
+            "the last reply's run, not an earlier one"
+        );
+    }
+
+    #[test]
     fn standing_instructions_are_sent_and_chat_context_is_not() {
         let mut session = conversation(&[("question", "answer")]);
         session.chat_context = Some("Preparing for a Postgres migration".to_owned());
 
-        let plain = next_message_request(&session, ModelSelection::default(), "  ").unwrap();
+        let plain = next_message_request(&session, "  ").unwrap();
         let ruled = next_message_request(
             &session,
-            ModelSelection::default(),
             &format!("Never use em dashes. {}", "x".repeat(10_000)),
         )
         .unwrap();
@@ -404,7 +432,7 @@ mod tests {
         let long = format!("{}the end", "x".repeat(20_000));
         let session = conversation(&[("a", &long), ("b", &long), ("c", &long), ("d", &long)]);
 
-        let request = next_message_request(&session, ModelSelection::default(), "").unwrap();
+        let request = next_message_request(&session, "").unwrap();
         let transcript = &request.messages[1].content;
 
         assert!(

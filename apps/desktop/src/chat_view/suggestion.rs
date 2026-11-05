@@ -1,7 +1,7 @@
 //! A suggested next message, shown as ghost text in the empty composer.
 //!
-//! When a reply finishes while Halfstep is open, the fast model on the same
-//! connection guesses what the user will write next. Tab fills the composer with it
+//! When a reply finishes while Halfstep is open, the fast model on that reply's
+//! connection and account guesses what the user will write next. Tab fills the composer with it
 //! without sending; typing hides it, and Escape, sending, or a new reply clears it.
 //! Nothing is stored, and opening a saved conversation never asks for one.
 
@@ -13,7 +13,7 @@ use gpui_kit::{
     prelude::*, px,
 };
 use halfstep_core::{
-    BackendError, MessageId, SessionSnapshot, next_message_request, read_suggestion,
+    BackendError, ChatRequest, MessageId, SessionSnapshot, next_message_request, read_suggestion,
     suggestion_anchor,
 };
 use halfstep_providers::{Connections, suggestion_model};
@@ -190,24 +190,26 @@ impl ChatView {
         (self.composer_is_free(cx) && !revealing).then(|| text.clone())
     }
 
+    /// The suggestion request for the conversation's finished reply. It goes to
+    /// the model, connection, and account of that reply, never to what the picker
+    /// now shows; the fast setting only picks the lighter model there.
+    fn suggestion_request(&self) -> Option<ChatRequest> {
+        let session = self.snapshot.as_ref()?;
+        let mut request = next_message_request(session, &self.instructions)?;
+        match self.suggestions.model {
+            SuggestionModel::Fast => request.selection = suggestion_model(&request.selection),
+            SuggestionModel::Chat => {}
+        }
+
+        Some(request)
+    }
+
     fn request_suggestion(&mut self, cx: &mut Context<Self>) {
+        let request = self.suggestion_request();
         let Some(target) = self.suggestions.target.as_mut() else {
             return;
         };
         let anchor = target.anchor;
-        let model = self.suggestions.model;
-        let request = self
-            .snapshot
-            .as_ref()
-            .zip(self.selection.as_ref())
-            .and_then(|(session, selection)| {
-                let selection = match model {
-                    SuggestionModel::Fast => suggestion_model(selection),
-                    SuggestionModel::Chat => selection.clone(),
-                };
-
-                next_message_request(session, selection, &self.instructions)
-            });
         let (Some(source), Some(request)) = (&self.suggestions.source, request) else {
             target.state = TargetState::Done;
 
@@ -587,6 +589,52 @@ mod tests {
         window_cx.simulate_keystrokes("cmd-a backspace");
         draw(&mut window_cx);
         assert!(!wanted(&mut window_cx), "asks once the composer is empty");
+    }
+
+    #[gpui::test]
+    fn the_request_stays_with_the_reply_when_the_picker_changes(cx: &mut TestAppContext) {
+        let (mut window_cx, view) = open(cx);
+        focus_composer(&mut window_cx, &view);
+        window_cx.simulate_input("draft");
+        let reply = halfstep_core::ModelSelection {
+            provider: halfstep_core::Provider::ChatGpt,
+            model: "gpt-6.1-sol".to_owned(),
+            display_name: None,
+            account_id: Some("reply-account".to_owned()),
+        };
+
+        window_cx.update(|_, cx| {
+            view.update(cx, |chat, _| {
+                let mut session = chat.snapshot.clone().expect("fixture conversation");
+                session.runs[0].selection = reply.clone();
+                chat.snapshot = Some(session.clone());
+                chat.offer_suggestion(None, &session);
+                // Picked while the draft holds the suggestion back.
+                chat.selection = Some(halfstep_core::ModelSelection {
+                    provider: halfstep_core::Provider::Anthropic,
+                    model: "claude-opus-5-5".to_owned(),
+                    display_name: None,
+                    account_id: None,
+                });
+            })
+        });
+        window_cx.simulate_keystrokes("cmd-a backspace");
+        draw(&mut window_cx);
+
+        let request = |window_cx: &mut VisualTestContext, model| {
+            window_cx.update(|_, cx| {
+                view.update(cx, |chat, _| {
+                    chat.suggestions.model = model;
+                    chat.suggestion_request().expect("a finished reply")
+                })
+            })
+        };
+        let fast = request(&mut window_cx, SuggestionModel::Fast);
+        assert_eq!(fast.selection.provider, halfstep_core::Provider::ChatGpt);
+        assert_eq!(fast.selection.account_id, reply.account_id);
+        assert_eq!(fast.selection.model, "gpt-6-luna", "the reply's fast model");
+        let chat = request(&mut window_cx, SuggestionModel::Chat);
+        assert_eq!(chat.selection, reply, "the reply's own model");
     }
 
     #[gpui::test]
