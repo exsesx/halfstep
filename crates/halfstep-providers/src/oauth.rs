@@ -31,6 +31,8 @@ const RESOURCE: &str = "https://api.openai.com/v1";
 const SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const DYNAMIC_CLIENT: &str = "dynamic_agent_client";
+/// Seconds an access token is trusted when the token response omits `expires_in`.
+const DEFAULT_TOKEN_LIFETIME: u64 = 300;
 
 pub(crate) enum LoginChoice {
     Selected,
@@ -492,6 +494,12 @@ async fn validate_identity(
     nonce: &Nonce,
     policy: NoncePolicy,
 ) -> Result<Identity, BackendError> {
+    let keys = identity_keys(connections).await?;
+
+    verify_identity(raw, client_id, nonce, policy, keys)
+}
+
+async fn identity_keys(connections: &Connections) -> Result<CoreJsonWebKeySet, BackendError> {
     let discovery = discovery(connections).await?;
     let response = connections
         .inner
@@ -506,14 +514,13 @@ async fn validate_identity(
             "OpenAI's identity verification keys are unavailable. Try again later.",
         ));
     }
-    let keys: CoreJsonWebKeySet = response.json().await.map_err(|_| {
+
+    response.json().await.map_err(|_| {
         failure(
             FailureKind::MalformedResponse,
             "OpenAI returned invalid identity verification keys.",
         )
-    })?;
-
-    verify_identity(raw, client_id, nonce, policy, keys)
+    })
 }
 
 fn verify_identity(
@@ -603,7 +610,7 @@ impl TokenResponse {
             id_token,
             nonce,
             scopes,
-            expires_at: now().saturating_add(self.expires_in.unwrap_or(0)),
+            expires_at: now().saturating_add(self.expires_in.unwrap_or(DEFAULT_TOKEN_LIFETIME)),
         })
     }
 }
@@ -684,6 +691,11 @@ async fn renew_access_token(
             "This ChatGPT session cannot renew. Continue with ChatGPT again.",
         )
     })?;
+    // The server rotates the refresh token on use, so every network step that can fail
+    // runs before the exchange; afterwards only local checks stand between it and the save.
+    let keys = identity_keys(connections)
+        .await
+        .map_err(|error| error.during(Operation::IdentityVerification))?;
     let response = match token_request(
         connections,
         &[
@@ -716,14 +728,13 @@ async fn renew_access_token(
         ));
     }
     if let Some(id_token) = &response.id_token {
-        let identity = validate_identity(
-            connections,
+        let identity = verify_identity(
             id_token,
             &account.client_id,
             &Nonce::new(tokens.nonce.clone()),
             NoncePolicy::Refresh,
+            keys,
         )
-        .await
         .map_err(|error| error.during(Operation::IdentityVerification))?;
         if identity.subject != account.subject {
             return Err(failure(
