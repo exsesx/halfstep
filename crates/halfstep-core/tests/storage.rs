@@ -29,7 +29,7 @@ const SCHEMA_V1: &str = "PRAGMA journal_mode = WAL;
      PRAGMA user_version = 1;";
 
 /// The schema this build writes; bump with each migration.
-const CURRENT_SCHEMA: i64 = 4;
+const CURRENT_SCHEMA: i64 = 5;
 
 #[tokio::test]
 async fn version_three_migration_retains_ids_snapshots_and_unprojected_text() {
@@ -81,7 +81,7 @@ async fn version_three_migration_retains_ids_snapshots_and_unprojected_text() {
         .await
         .unwrap();
 
-    assert_eq!(user_version(&connection), 4);
+    assert_eq!(user_version(&connection), CURRENT_SCHEMA);
     assert_eq!(summaries.len(), 3);
     assert_eq!(recovered.id.to_string(), CRASHED);
     assert_eq!(
@@ -487,6 +487,14 @@ async fn populated_v1_migrates_once_and_preserves_identities_queue_and_partial_o
     );
     assert_eq!(summary(&summaries, DONE).title, "Finished conversation");
     assert_eq!(summary(&summaries, DONE).pending_count, 0);
+    assert_eq!(
+        summary(&summaries, DONE).message_count,
+        exported["session"]["messages"]
+            .as_array()
+            .expect("messages")
+            .len(),
+        "message counts are backfilled from snapshots"
+    );
     assert!(!summary(&summaries, DONE).paused);
     assert_eq!(summary(&summaries, WAITING).pending_count, 2);
     assert!(summary(&summaries, WAITING).paused);

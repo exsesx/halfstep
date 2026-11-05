@@ -33,7 +33,8 @@ pub(super) struct DayGroup<'a> {
 }
 
 /// Groups `sessions`, already newest first, under day labels. Conversations never
-/// written in are left out, except the open one, so new chats do not pile up.
+/// written in are left out, except the open one, so new chats do not pile up. A
+/// conversation with messages always shows, even one renamed to the placeholder.
 pub(super) fn day_groups<'a>(
     sessions: &'a [SessionSummary],
     current: Option<SessionId>,
@@ -42,7 +43,7 @@ pub(super) fn day_groups<'a>(
     let mut groups: Vec<DayGroup<'a>> = Vec::new();
 
     for session in sessions {
-        let untouched = session.title == UNTITLED && session.pending_count == 0;
+        let untouched = session.message_count == 0;
         if untouched && Some(session.id) != current {
             continue;
         }
@@ -473,7 +474,7 @@ pub(super) fn new_state(
 mod tests {
     use super::*;
 
-    fn summary(n: u8, title: &str, updated_at_ms: u64) -> SessionSummary {
+    fn summary(n: u8, title: &str, updated_at_ms: u64, message_count: usize) -> SessionSummary {
         SessionSummary {
             id: serde_json::from_value(serde_json::json!(format!(
                 "00000000-0000-0000-0000-0000000000{n:02}"
@@ -483,6 +484,7 @@ mod tests {
             updated_at_ms,
             paused: false,
             pending_count: 0,
+            message_count,
         }
     }
 
@@ -491,10 +493,12 @@ mod tests {
         const DAY: u64 = 86_400_000;
         let now_ms = 1_800_000_000_000;
         let sessions = [
-            summary(1, "Rust lifetimes", now_ms - 1_000),
-            summary(2, UNTITLED, now_ms - 2_000),
-            summary(3, UNTITLED, now_ms - 3_000),
-            summary(4, "Postgres migration", now_ms - DAY - 1_000),
+            summary(1, "Rust lifetimes", now_ms - 1_000, 2),
+            summary(2, UNTITLED, now_ms - 2_000, 0),
+            summary(3, UNTITLED, now_ms - 3_000, 0),
+            summary(4, "Postgres migration", now_ms - DAY - 1_000, 4),
+            // Renamed to the placeholder after a reply.
+            summary(5, UNTITLED, now_ms - DAY - 2_000, 2),
         ];
         let open = sessions[2].id;
 
@@ -515,6 +519,10 @@ mod tests {
 
         assert_eq!(titles.len(), 2, "today and yesterday");
         assert_eq!(titles[0].1, [sessions[0].id, open]);
-        assert_eq!(titles[1].1, [sessions[3].id]);
+        assert_eq!(
+            titles[1].1,
+            [sessions[3].id, sessions[4].id],
+            "a written-in conversation shows whatever its title"
+        );
     }
 }

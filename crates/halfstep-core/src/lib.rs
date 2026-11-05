@@ -96,10 +96,10 @@
 //!
 //! # Storage and recovery
 //!
-//! SQLite (schema version 4, WAL, `synchronous=FULL`, foreign keys) stores session
+//! SQLite (schema version 5, WAL, `synchronous=FULL`, foreign keys) stores session
 //! snapshots, an append-only journal, and image blobs in their own table. Session rows
 //! keep picker columns, so listing never decodes transcripts. Migration from versions
-//! 0 to 3 runs in one transaction and is one-way; a newer schema is rejected before any
+//! 0 to 4 runs in one transaction and is one-way; a newer schema is rejected before any
 //! change. Streaming text is checkpointed every 500 ms as `output_delta` journal rows; a
 //! full snapshot advances a watermark that absorbs earlier deltas, so loading replays
 //! each delta once. A crash can lose text received since the last checkpoint, never an

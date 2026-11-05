@@ -10,7 +10,7 @@ use crate::{
 };
 
 /// The schema this build writes. Older versions migrate forward; newer ones are rejected.
-pub(crate) const SCHEMA_VERSION: i64 = 4;
+pub(crate) const SCHEMA_VERSION: i64 = 5;
 
 /// Version 3 adds explicit encoded images; version 2 introduced incremental output deltas.
 const EXPORT_VERSION: u32 = 3;
@@ -48,6 +48,10 @@ const SCHEMA_V4: &str = "CREATE TABLE images (
          data BLOB NOT NULL
      );
      CREATE INDEX images_by_session ON images(session_id);";
+
+/// How many messages each session holds, so the picker tells an untouched
+/// conversation from one renamed to the placeholder title without reading snapshots.
+const SCHEMA_V5: &str = "ALTER TABLE sessions ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0;";
 
 pub(crate) struct Store {
     connection: Connection,
@@ -158,7 +162,7 @@ impl Store {
 
     pub(crate) fn list(&self) -> Result<Vec<SessionSummary>, ChatError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, title, updated_at_ms, paused, pending_count FROM sessions
+            "SELECT id, title, updated_at_ms, paused, pending_count, message_count FROM sessions
              ORDER BY updated_at_ms DESC, id ASC",
         )?;
         let summaries = statement
@@ -215,11 +219,12 @@ impl Store {
         let payload = serde_json::to_string(event)?;
         let transaction = self.connection.transaction()?;
         transaction.execute(
-            "INSERT INTO sessions (id, updated_at_ms, snapshot, title, paused, pending_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO sessions
+             (id, updated_at_ms, snapshot, title, paused, pending_count, message_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(id) DO UPDATE SET updated_at_ms = excluded.updated_at_ms,
              snapshot = excluded.snapshot, title = excluded.title, paused = excluded.paused,
-             pending_count = excluded.pending_count",
+             pending_count = excluded.pending_count, message_count = excluded.message_count",
             params![
                 session.id.to_string(),
                 i64::try_from(session.updated_at_ms).unwrap_or(i64::MAX),
@@ -227,6 +232,7 @@ impl Store {
                 session.title,
                 session.paused,
                 i64::try_from(session.pending.len()).unwrap_or(i64::MAX),
+                i64::try_from(session.messages.len()).unwrap_or(i64::MAX),
             ],
         )?;
         transaction.execute(
@@ -376,6 +382,12 @@ fn migrate(connection: &mut Connection) -> Result<(), ChatError> {
         version = 4;
     }
 
+    if version == 4 {
+        transaction.execute_batch(SCHEMA_V5)?;
+        backfill_message_counts(&transaction)?;
+        version = 5;
+    }
+
     debug_assert_eq!(
         version, SCHEMA_VERSION,
         "every schema version has a migration"
@@ -408,9 +420,29 @@ fn backfill_summaries(transaction: &Transaction<'_>) -> Result<(), ChatError> {
     Ok(())
 }
 
+fn backfill_message_counts(transaction: &Transaction<'_>) -> Result<(), ChatError> {
+    let mut select = transaction.prepare("SELECT id, snapshot FROM sessions")?;
+    let mut update = transaction.prepare("UPDATE sessions SET message_count = ?2 WHERE id = ?1")?;
+    let rows = select.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+
+    for row in rows {
+        let (id, snapshot) = row?;
+        let session: SessionSnapshot = serde_json::from_str(&snapshot)?;
+        update.execute(params![
+            id,
+            i64::try_from(session.messages.len()).unwrap_or(i64::MAX),
+        ])?;
+    }
+
+    Ok(())
+}
+
 fn summary(row: &Row<'_>) -> rusqlite::Result<SessionSummary> {
     let updated_at_ms: i64 = row.get(2)?;
     let pending_count: i64 = row.get(4)?;
+    let message_count: i64 = row.get(5)?;
 
     Ok(SessionSummary {
         id: session_id(row, 0)?,
@@ -420,6 +452,8 @@ fn summary(row: &Row<'_>) -> rusqlite::Result<SessionSummary> {
         paused: row.get(3)?,
         pending_count: usize::try_from(pending_count)
             .map_err(|error| conversion_failure(4, Type::Integer, error))?,
+        message_count: usize::try_from(message_count)
+            .map_err(|error| conversion_failure(5, Type::Integer, error))?,
     })
 }
 

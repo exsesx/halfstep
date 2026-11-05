@@ -1102,6 +1102,45 @@ fn account_binding_defaults_allow_existing_selection_json() {
 }
 
 #[tokio::test]
+async fn summaries_count_messages_whatever_the_title_says() {
+    let database = TestDb::new();
+    let (backend, _requests) = backend();
+    let engine = ChatEngine::open(&database.0, backend, &Handle::current())
+        .await
+        .expect("open");
+    let untouched = engine
+        .create_session("New conversation".to_owned())
+        .await
+        .expect("create untouched");
+    let written = engine
+        .create_session("New conversation".to_owned())
+        .await
+        .expect("create written");
+    engine.stop(written.id).await.expect("pause the queue");
+    engine
+        .submit(written.id, "Hello".to_owned(), InputMode::Queue, model())
+        .await
+        .expect("accept input");
+
+    engine
+        .rename_session(written.id, "New conversation".to_owned())
+        .await
+        .expect("rename to the placeholder");
+    let summaries = engine.list_sessions().await.expect("list");
+    let listed = |id| {
+        summaries
+            .iter()
+            .find(|summary| summary.id == id)
+            .expect("listed")
+            .clone()
+    };
+
+    assert_eq!(listed(written.id).title, "New conversation");
+    assert_eq!(listed(written.id).message_count, 1);
+    assert_eq!(listed(untouched.id).message_count, 0);
+}
+
+#[tokio::test]
 async fn first_accepted_input_titles_default_sessions_with_a_unicode_character_bound() {
     let database = TestDb::new();
     let (backend, requests) = backend();
