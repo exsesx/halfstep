@@ -1,0 +1,2280 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_channel::{Receiver, Sender};
+use futures_util::StreamExt;
+use serde_json::json;
+use tokio::runtime::Handle;
+use tokio::task::JoinHandle;
+
+use crate::compaction::{self, Prepared};
+use crate::context::{self, next_batch};
+use crate::store::Store;
+use crate::title::{self, conversation_title};
+use crate::{
+    AcceptedInput, Backend, BackendError, ChatError, ChatRequest, Compaction,
+    DEFAULT_CONTEXT_TOKENS, EngineConfig, EngineEvent, Failure, FailureKind, ImageAttachment,
+    ImageId, ImageInput, InputMode, MAX_INSTRUCTIONS_BYTES, Message, MessageId, MessageStatus,
+    ModelSelection, Operation, PendingInput, ProviderError, RequestPurpose, Role, Run, RunId,
+    RunStatus, SessionId, SessionSnapshot, SessionSummary, Speed, StreamEvent, WebAccess,
+    WebActivity, WebSource, WorkingState, WorkingStateKind, context_budget_bytes,
+};
+
+/// Bounds commands and provider deltas without blocking the UI thread.
+const COMMAND_CAPACITY: usize = 64;
+/// Persists partial output at most twice per second, plus every terminal transition.
+const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(500);
+
+type Reply<T> = Sender<Result<T, ChatError>>;
+
+enum Command {
+    Create(String, Reply<SessionSnapshot>),
+    List(Reply<Vec<SessionSummary>>),
+    Load(SessionId, Reply<SessionSnapshot>),
+    Image(SessionId, ImageId, Reply<ImageInput>),
+    Submit {
+        id: SessionId,
+        text: String,
+        mode: InputMode,
+        selection: ModelSelection,
+        images: Vec<ImageInput>,
+        reply: Reply<AcceptedInput>,
+    },
+    Stop(SessionId, Reply<SessionSnapshot>),
+    Resume(SessionId, Option<ModelSelection>, Reply<SessionSnapshot>),
+    Pin(SessionId, MessageId, String, Reply<SessionSnapshot>),
+    Unpin(SessionId, MessageId, Reply<SessionSnapshot>),
+    SetChatContext(SessionId, Option<String>, Reply<SessionSnapshot>),
+    RemoveQueued(SessionId, MessageId, Reply<SessionSnapshot>),
+    EditPending(SessionId, MessageId, String, Reply<SessionSnapshot>),
+    Hold(SessionId, Option<MessageId>, Reply<()>),
+    SteerNow(SessionId, MessageId, Reply<SessionSnapshot>),
+    Delete(SessionId, Reply<()>),
+    Export(SessionId, Reply<String>),
+    Subscribe(Reply<Receiver<EngineEvent>>),
+    SetCompactAtPercent(u8, Reply<()>),
+    SetWeb(WebAccess, Reply<()>),
+    SetInstructions(String, Reply<()>),
+    SetFastModels(Vec<ModelSelection>, Reply<()>),
+    RegenerateTitle(SessionId, Reply<SessionSnapshot>),
+    Rename(SessionId, String, Reply<SessionSnapshot>),
+    Shutdown(Reply<()>),
+    Provider(RunId, ProviderUpdate),
+    /// A title request finished; `None` means the model wrote nothing usable.
+    Titled(SessionId, Result<Option<String>, BackendError>),
+}
+
+/// Which pending inputs the next run answers together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Batch {
+    /// Retry the unfinished batch at the front of the queue, otherwise answer one input.
+    Next,
+    /// Answer every pending input up to and including this one, as steering does.
+    Through(MessageId),
+}
+
+enum ProviderUpdate {
+    Delta(String),
+    Web(WebActivity),
+    Cited(WebSource),
+    Checkpoint,
+    Complete,
+    Failed(BackendError),
+}
+
+struct HandleState {
+    commands: Sender<Command>,
+}
+
+impl Drop for HandleState {
+    fn drop(&mut self) {
+        self.commands.close();
+    }
+}
+
+/// A cloneable command handle; all database work runs on a blocking Tokio worker.
+#[derive(Clone)]
+pub struct ChatEngine {
+    inner: Arc<HandleState>,
+}
+
+impl std::fmt::Debug for ChatEngine {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("ChatEngine").finish_non_exhaustive()
+    }
+}
+
+impl ChatEngine {
+    /// Opens durable history without starting any provider work.
+    ///
+    /// # Errors
+    /// Returns storage errors or a closed runtime worker. Open only one engine per database path.
+    pub async fn open(
+        path: impl AsRef<Path>,
+        backend: Arc<dyn Backend>,
+        runtime: &Handle,
+    ) -> Result<Self, ChatError> {
+        Self::open_with_config(path, backend, runtime, EngineConfig::default()).await
+    }
+
+    /// Opens history with an explicit context and response byte budget.
+    ///
+    /// # Errors
+    /// Returns storage errors or a closed runtime worker.
+    pub async fn open_with_config(
+        path: impl AsRef<Path>,
+        backend: Arc<dyn Backend>,
+        runtime: &Handle,
+        config: EngineConfig,
+    ) -> Result<Self, ChatError> {
+        let path = path.as_ref().to_owned();
+        let (commands, receiver) = async_channel::bounded(COMMAND_CAPACITY);
+        let (ready, initialized) = async_channel::bounded(1);
+        let worker_commands = commands.clone();
+        // Own channel closure before awaiting startup so cancellation releases the worker.
+        let engine = Self {
+            inner: Arc::new(HandleState { commands }),
+        };
+        let runtime = runtime.clone();
+
+        runtime.clone().spawn_blocking(move || {
+            let result = Store::open(&path).and_then(|store| {
+                let mut worker = Worker {
+                    store,
+                    backend,
+                    runtime,
+                    config,
+                    commands: worker_commands,
+                    active: None,
+                    subscribers: Vec::new(),
+                    held: HashMap::new(),
+                    instructions: String::new(),
+                    fast_models: Vec::new(),
+                    titles: HashMap::new(),
+                };
+                worker.recover()?;
+
+                Ok(worker)
+            });
+
+            match result {
+                Ok(mut worker) => {
+                    if ready.send_blocking(Ok(())).is_ok()
+                        && let Some((reply, result)) = worker.run(receiver)
+                    {
+                        // Close the database before answering, so a caller that exits the
+                        // process right after shutdown cannot race the final WAL checkpoint.
+                        respond(reply, result.and(worker.close()));
+                    }
+                }
+                Err(error) => {
+                    let _ = ready.send_blocking(Err(error));
+                }
+            }
+        });
+
+        initialized.recv().await.map_err(|_| ChatError::Closed)??;
+
+        Ok(engine)
+    }
+
+    async fn request<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T, ChatError> {
+        let (reply, response) = async_channel::bounded(1);
+        self.inner
+            .commands
+            .send(command(reply))
+            .await
+            .map_err(|_| ChatError::Closed)?;
+
+        response.recv().await.map_err(|_| ChatError::Closed)?
+    }
+
+    /// Creates a new, empty conversation without importing another session's context.
+    ///
+    /// # Errors
+    /// Returns storage errors or a closed worker.
+    pub async fn create_session(&self, title: String) -> Result<SessionSnapshot, ChatError> {
+        self.request(|reply| Command::Create(title, reply)).await
+    }
+
+    /// Lists retained conversations, newest first.
+    ///
+    /// # Errors
+    /// Returns storage errors or a closed worker.
+    pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>, ChatError> {
+        self.request(Command::List).await
+    }
+
+    /// Loads one conversation, including the current uncheckpointed partial response.
+    ///
+    /// # Errors
+    /// Returns not found, storage, or closed-worker errors.
+    pub async fn session(&self, id: SessionId) -> Result<SessionSnapshot, ChatError> {
+        self.request(|reply| Command::Load(id, reply)).await
+    }
+
+    /// Loads one encoded image belonging to this conversation for an explicit preview.
+    ///
+    /// # Errors
+    /// Returns image-not-found, storage, or closed-worker errors.
+    pub async fn image(&self, session: SessionId, image: ImageId) -> Result<ImageInput, ChatError> {
+        self.request(|reply| Command::Image(session, image, reply))
+            .await
+    }
+
+    /// Commits an input before acknowledging it or starting provider execution.
+    ///
+    /// # Errors
+    /// Returns validation, not found, storage, or closed-worker errors.
+    pub async fn submit(
+        &self,
+        id: SessionId,
+        text: String,
+        mode: InputMode,
+        selection: ModelSelection,
+    ) -> Result<AcceptedInput, ChatError> {
+        self.submit_with_images(id, text, mode, selection, Vec::new())
+            .await
+    }
+
+    /// Atomically commits input and encoded images before acknowledging or starting inference.
+    ///
+    /// Image-only input is allowed. Images are limited independently of the text budget.
+    ///
+    /// # Errors
+    /// Returns input/image validation, not found, storage, or closed-worker errors.
+    pub async fn submit_with_images(
+        &self,
+        id: SessionId,
+        text: String,
+        mode: InputMode,
+        selection: ModelSelection,
+        images: Vec<ImageInput>,
+    ) -> Result<AcceptedInput, ChatError> {
+        self.request(|reply| Command::Submit {
+            id,
+            text,
+            mode,
+            selection,
+            images,
+            reply,
+        })
+        .await
+    }
+
+    /// Cancels the active run, checkpoints its partial output, and pauses the queue.
+    ///
+    /// # Errors
+    /// Returns not found, storage, or closed-worker errors.
+    pub async fn stop(&self, id: SessionId) -> Result<SessionSnapshot, ChatError> {
+        self.request(|reply| Command::Stop(id, reply)).await
+    }
+
+    /// Explicitly resumes this conversation's retained unfinished request and queue.
+    ///
+    /// # Errors
+    /// Returns not found, storage, or closed-worker errors.
+    pub async fn resume(&self, id: SessionId) -> Result<SessionSnapshot, ChatError> {
+        self.request(|reply| Command::Resume(id, None, reply)).await
+    }
+
+    /// Explicitly changes the unfinished request's connection/model and resumes it.
+    ///
+    /// Other queued inputs retain their accepted selections. An active attempt at
+    /// this request is canceled before its replacement selection is committed.
+    ///
+    /// # Errors
+    /// Returns validation, not found, storage, or closed-worker errors.
+    pub async fn resume_with_selection(
+        &self,
+        id: SessionId,
+        selection: ModelSelection,
+    ) -> Result<SessionSnapshot, ChatError> {
+        self.request(|reply| Command::Resume(id, Some(selection), reply))
+            .await
+    }
+
+    /// Adds or updates one pin per source, collapsing any legacy duplicate pins.
+    ///
+    /// # Errors
+    /// Returns validation, not found, storage, or closed-worker errors.
+    pub async fn pin(
+        &self,
+        id: SessionId,
+        source: MessageId,
+        text: String,
+    ) -> Result<SessionSnapshot, ChatError> {
+        self.request(|reply| Command::Pin(id, source, text, reply))
+            .await
+    }
+
+    /// Removes all pins for this source without changing messages or active inference.
+    ///
+    /// The updated working state applies to future requests. An absent pin is a no-op.
+    ///
+    /// # Errors
+    /// Returns not found, storage, or closed-worker errors.
+    pub async fn unpin(
+        &self,
+        id: SessionId,
+        source: MessageId,
+    ) -> Result<SessionSnapshot, ChatError> {
+        self.request(|reply| Command::Unpin(id, source, reply))
+            .await
+    }
+
+    /// Sets or clears what this conversation is for, sent before every later reply.
+    ///
+    /// Blank text clears it. A reply already running keeps the context it was sent.
+    ///
+    /// # Errors
+    /// Returns a too-long, not found, storage, or closed-worker error.
+    pub async fn set_chat_context(
+        &self,
+        id: SessionId,
+        text: Option<String>,
+    ) -> Result<SessionSnapshot, ChatError> {
+        self.request(|reply| Command::SetChatContext(id, text, reply))
+            .await
+    }
+
+    /// Withdraws a queued input that no run has started answering, removing it from history.
+    ///
+    /// # Errors
+    /// Returns not-queued, not found, storage, or closed-worker errors.
+    pub async fn remove_queued(
+        &self,
+        id: SessionId,
+        message: MessageId,
+    ) -> Result<SessionSnapshot, ChatError> {
+        self.request(|reply| Command::RemoveQueued(id, message, reply))
+            .await
+    }
+
+    /// Replaces the text of a queued input that no run has started, keeping its queue
+    /// position, selection, and images.
+    ///
+    /// # Errors
+    /// Returns already-sent, not-queued, empty-input, not found, storage, or
+    /// closed-worker errors.
+    pub async fn edit_pending(
+        &self,
+        id: SessionId,
+        message: MessageId,
+        text: String,
+    ) -> Result<SessionSnapshot, ChatError> {
+        self.request(|reply| Command::EditPending(id, message, text, reply))
+            .await
+    }
+
+    /// Holds a queued input while the user edits it, or releases the hold with `None`.
+    ///
+    /// No run starts that would include the held input or anything queued after it;
+    /// earlier inputs still run. Releasing resumes dispatch, as does saving the edit
+    /// with [`ChatEngine::edit_pending`] or removing the input. Holds are not saved.
+    ///
+    /// # Errors
+    /// Returns already-sent, not-queued, not found, storage, or closed-worker errors.
+    pub async fn hold_pending(
+        &self,
+        id: SessionId,
+        message: Option<MessageId>,
+    ) -> Result<(), ChatError> {
+        self.request(|reply| Command::Hold(id, message, reply))
+            .await
+    }
+
+    /// Steers with a queued input: stops the active run, keeping its partial reply,
+    /// and answers every pending input up to and including this one together.
+    ///
+    /// # Errors
+    /// Returns not-queued, not found, storage, or closed-worker errors.
+    pub async fn steer_now(
+        &self,
+        id: SessionId,
+        message: MessageId,
+    ) -> Result<SessionSnapshot, ChatError> {
+        self.request(|reply| Command::SteerNow(id, message, reply))
+            .await
+    }
+
+    /// Deletes the session snapshot and its journal, canceling an active run first.
+    ///
+    /// # Errors
+    /// Returns not found, storage, or closed-worker errors.
+    pub async fn delete_session(&self, id: SessionId) -> Result<(), ChatError> {
+        self.request(|reply| Command::Delete(id, reply)).await
+    }
+
+    /// Exports retained history, working state, and the local journal as JSON.
+    ///
+    /// # Errors
+    /// Returns not found, storage, serialization, or closed-worker errors.
+    pub async fn export_session(&self, id: SessionId) -> Result<String, ChatError> {
+        self.request(|reply| Command::Export(id, reply)).await
+    }
+
+    /// Subscribes to a one-slot notification queue that replaces obsolete snapshots.
+    ///
+    /// # Errors
+    /// Returns a closed-worker error.
+    pub async fn subscribe(&self) -> Result<Receiver<EngineEvent>, ChatError> {
+        self.request(Command::Subscribe).await
+    }
+
+    /// Changes the percent of a model's input limit a request may fill before earlier
+    /// exchanges are summarized. Applies from the next request; one already running
+    /// keeps its budget.
+    ///
+    /// # Errors
+    /// Returns a closed-worker error.
+    pub async fn set_compact_at_percent(&self, percent: u8) -> Result<(), ChatError> {
+        self.request(|reply| Command::SetCompactAtPercent(percent, reply))
+            .await
+    }
+
+    /// Changes which provider web tools replies may use. Applies from the next reply;
+    /// one already running keeps its tools.
+    ///
+    /// # Errors
+    /// Returns a closed-worker error.
+    pub async fn set_web(&self, web: WebAccess) -> Result<(), ChatError> {
+        self.request(|reply| Command::SetWeb(web, reply)).await
+    }
+
+    /// Replaces the standing instructions sent first in every reply, in every
+    /// conversation. Empty text sends none. Applies from the next request; one
+    /// already running keeps its instructions. The engine does not save them.
+    ///
+    /// # Errors
+    /// Returns a too-long or closed-worker error.
+    pub async fn set_instructions(&self, text: String) -> Result<(), ChatError> {
+        self.request(|reply| Command::SetInstructions(text, reply))
+            .await
+    }
+
+    /// Replaces the models whose replies run fast, matched by provider, model, and
+    /// account. Applies from the next reply; one already running keeps its speed.
+    /// The engine does not save them.
+    ///
+    /// # Errors
+    /// Returns a closed-worker error.
+    pub async fn set_fast_models(&self, models: Vec<ModelSelection>) -> Result<(), ChatError> {
+        self.request(|reply| Command::SetFastModels(models, reply))
+            .await
+    }
+
+    /// Asks the connection's title model for a new title, replacing the current one.
+    ///
+    /// The conversation's latest reply decides the connection and account; see
+    /// [`Backend::title_model`]. The title also arrives as a
+    /// [`EngineEvent::SessionChanged`] without moving the conversation in the list. A
+    /// request already running for this conversation is joined rather than repeated.
+    ///
+    /// # Errors
+    /// Returns a title failure, keeping the current title, or a not found, storage,
+    /// or closed-worker error.
+    pub async fn regenerate_title(&self, id: SessionId) -> Result<SessionSnapshot, ChatError> {
+        self.request(|reply| Command::RegenerateTitle(id, reply))
+            .await
+    }
+
+    /// Names the conversation as the user wrote it, on one line and at most
+    /// [`MAX_TITLE_CHARS`](crate::MAX_TITLE_CHARS) characters.
+    ///
+    /// The name sticks: automatic titles never replace it, and a title request
+    /// already running is canceled, answering any regeneration waiting on it with
+    /// this name. Regenerating later replaces it. The conversation keeps its place in
+    /// the list.
+    ///
+    /// # Errors
+    /// Returns an empty-title, not found, storage, or closed-worker error.
+    pub async fn rename_session(
+        &self,
+        id: SessionId,
+        title: String,
+    ) -> Result<SessionSnapshot, ChatError> {
+        self.request(|reply| Command::Rename(id, title, reply))
+            .await
+    }
+
+    /// Checkpoints and stops local work before the owning runtime shuts down.
+    ///
+    /// # Errors
+    /// Returns storage errors or an already-closed worker.
+    pub async fn shutdown(&self) -> Result<(), ChatError> {
+        self.request(Command::Shutdown).await
+    }
+}
+
+struct ActiveRun {
+    session: SessionSnapshot,
+    run_id: RunId,
+    task: JoinHandle<()>,
+    work: Work,
+}
+
+/// What an active provider stream produces.
+enum Work {
+    /// A visible assistant reply.
+    Reply {
+        /// Bytes of this run's reply already durable, in the snapshot or journaled deltas.
+        /// The reply only grows by appending, so the rest is exactly the unsaved suffix.
+        persisted_bytes: usize,
+    },
+    /// A summary of earlier exchanges, kept in memory until it completes.
+    Compaction {
+        plan: Prepared,
+        selection: ModelSelection,
+        summary: String,
+        /// The request budget the summary was planned for, which bounds its length.
+        budget: usize,
+        /// The batch to answer once the summary is saved; steering can widen it.
+        after: Batch,
+    },
+}
+
+impl ActiveRun {
+    fn output(&self) -> &str {
+        self.session
+            .messages
+            .iter()
+            .find(|message| message.run_id == Some(self.run_id))
+            .map_or("", |message| message.content.as_str())
+    }
+
+    fn compacting(&self) -> bool {
+        matches!(self.work, Work::Compaction { .. })
+    }
+
+    fn run_mut(&mut self) -> &mut Run {
+        let run_id = self.run_id;
+
+        self.session
+            .runs
+            .iter_mut()
+            .rfind(|run| run.id == run_id)
+            .expect("an active reply has its run record")
+    }
+}
+
+/// A title request in flight for one conversation.
+struct Titling {
+    /// Dropping the conversation aborts it.
+    task: JoinHandle<()>,
+    /// Explicit regenerations answered when it finishes.
+    waiting: Vec<Reply<SessionSnapshot>>,
+}
+
+struct Worker {
+    store: Store,
+    backend: Arc<dyn Backend>,
+    runtime: Handle,
+    config: EngineConfig,
+    commands: Sender<Command>,
+    active: Option<ActiveRun>,
+    subscribers: Vec<(Sender<EngineEvent>, Receiver<EngineEvent>)>,
+    /// A queued input per conversation that is being edited. Runs stop short of it
+    /// until it is released; this is never saved, so a restart releases it.
+    held: HashMap<SessionId, MessageId>,
+    /// The user's standing instructions, sent first in every reply. Never saved here.
+    instructions: String,
+    /// Models whose replies run fast. Never saved here.
+    fast_models: Vec<ModelSelection>,
+    /// At most one title request per conversation.
+    titles: HashMap<SessionId, Titling>,
+}
+
+impl Worker {
+    fn recover(&mut self) -> Result<(), ChatError> {
+        for id in self.store.unfinished()? {
+            let mut session = self.store.load(id)?;
+            let interrupted = session
+                .runs
+                .iter()
+                .any(|run| run.status == RunStatus::Running);
+
+            // Already-paused queues need no rewrite, which keeps each launch from
+            // journaling another recovery record for every waiting conversation.
+            if session.paused && !interrupted && !session.compacting {
+                continue;
+            }
+
+            session.paused = true;
+            // An unfinished summary was never saved; Resume writes it again.
+            session.compacting = false;
+
+            for run in &mut session.runs {
+                if run.status == RunStatus::Running {
+                    run.status = RunStatus::Interrupted;
+                }
+            }
+
+            for message in &mut session.messages {
+                if message.status == MessageStatus::Streaming {
+                    message.status = MessageStatus::Interrupted;
+                }
+            }
+
+            self.store.commit(
+                &session,
+                &json!({"kind": "recovered", "requires_resume": true}),
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Serves commands until shutdown or until every handle is dropped.
+    ///
+    /// Returns the shutdown reply unanswered, so the caller can close the store first.
+    fn run(&mut self, receiver: Receiver<Command>) -> Option<(Reply<()>, Result<(), ChatError>)> {
+        while let Ok(command) = receiver.recv_blocking() {
+            match command {
+                Command::Create(title, reply) => {
+                    let session = SessionSnapshot::new(title, now_ms());
+                    let result = self
+                        .stop_active()
+                        .and_then(|()| self.commit(&session, json!({"kind": "created"})))
+                        .map(|()| session);
+                    respond(reply, result);
+                }
+                Command::List(reply) => respond(reply, self.store.list()),
+                Command::Load(id, reply) => respond(reply, self.load(id)),
+                Command::Image(session, image, reply) => {
+                    respond(reply, self.store.image(session, image))
+                }
+                Command::Submit {
+                    id,
+                    text,
+                    mode,
+                    selection,
+                    images,
+                    reply,
+                } => {
+                    let result = self.accept(id, text, mode, selection, images);
+                    let batch = result.as_ref().ok().map(|accepted| match mode {
+                        InputMode::Queue => Batch::Next,
+                        InputMode::Steer => Batch::Through(accepted.message_id),
+                    });
+                    respond(reply, result);
+
+                    if let Some(batch) = batch {
+                        self.start_or_report(id, batch);
+                    }
+                }
+                Command::Stop(id, reply) => {
+                    let result = self.stop(id).and_then(|()| self.load(id));
+                    respond(reply, result);
+                }
+                Command::Resume(id, selection, reply) => {
+                    let result = self.resume(id, selection).and_then(|()| self.load(id));
+                    respond(reply, result);
+                }
+                Command::Pin(id, source, text, reply) => respond(reply, self.pin(id, source, text)),
+                Command::Unpin(id, source, reply) => respond(reply, self.unpin(id, source)),
+                Command::SetChatContext(id, text, reply) => {
+                    respond(reply, self.set_chat_context(id, text));
+                }
+                Command::RemoveQueued(id, message, reply) => {
+                    respond(reply, self.remove_queued(id, message));
+                }
+                Command::EditPending(id, message, text, reply) => {
+                    respond(reply, self.edit_pending(id, message, text));
+                }
+                Command::Hold(id, message, reply) => respond(reply, self.hold(id, message)),
+                Command::SteerNow(id, message, reply) => {
+                    let result = self.steer_now(id, message).and_then(|()| self.load(id));
+                    respond(reply, result);
+                }
+                Command::Delete(id, reply) => {
+                    let result = self.store.delete(id);
+
+                    if result.is_ok() {
+                        self.held.remove(&id);
+
+                        if let Some(titling) = self.titles.remove(&id) {
+                            titling.task.abort();
+
+                            for waiting in titling.waiting {
+                                respond(waiting, Err(ChatError::NotFound(id)));
+                            }
+                        }
+
+                        if self
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| active.session.id == id)
+                            && let Some(active) = self.active.take()
+                        {
+                            active.task.abort();
+                        }
+
+                        self.publish(EngineEvent::SessionDeleted(id));
+                    }
+
+                    respond(reply, result);
+                }
+                Command::Export(id, reply) => {
+                    let result = self.checkpoint().and_then(|()| self.store.export(id));
+                    respond(reply, result);
+                }
+                Command::Subscribe(reply) => {
+                    let (sender, receiver) = async_channel::bounded(1);
+                    self.subscribers.push((sender, receiver.clone()));
+                    respond(reply, Ok(receiver));
+                }
+                Command::SetCompactAtPercent(percent, reply) => {
+                    self.config.compact_at_percent = percent;
+                    respond(reply, Ok(()));
+                }
+                Command::SetWeb(web, reply) => {
+                    self.config.web = web;
+                    respond(reply, Ok(()));
+                }
+                Command::SetInstructions(text, reply) => {
+                    let result = within_instructions_limit(&text).map(|()| {
+                        self.instructions = text;
+                    });
+                    respond(reply, result);
+                }
+                Command::SetFastModels(models, reply) => {
+                    self.fast_models = models;
+                    respond(reply, Ok(()));
+                }
+                Command::RegenerateTitle(id, reply) => match self.load(id) {
+                    Ok(session) => self.start_title(&session, Some(reply)),
+                    Err(error) => respond(reply, Err(error)),
+                },
+                Command::Rename(id, title, reply) => respond(reply, self.rename(id, &title)),
+                Command::Titled(id, result) => self.titled(id, result),
+                Command::Shutdown(reply) => {
+                    let result = self.stop_active();
+                    self.commands.close();
+
+                    return Some((reply, result));
+                }
+                Command::Provider(run_id, update) => {
+                    if let Err(error) = self.update(run_id, update) {
+                        self.storage_failed(error);
+                    }
+                }
+            }
+        }
+
+        if let Err(error) = self.stop_active() {
+            self.storage_failed(error);
+        }
+
+        None
+    }
+
+    /// Stops provider work owned by this worker and closes the database connection.
+    fn close(self) -> Result<(), ChatError> {
+        if let Some(active) = &self.active {
+            active.task.abort();
+        }
+
+        for titling in self.titles.values() {
+            titling.task.abort();
+        }
+
+        self.store.close()
+    }
+
+    fn load(&self, id: SessionId) -> Result<SessionSnapshot, ChatError> {
+        if let Some(active) = self
+            .active
+            .as_ref()
+            .filter(|active| active.session.id == id)
+        {
+            return Ok(active.session.clone());
+        }
+
+        self.store.load(id)
+    }
+
+    fn commit(
+        &mut self,
+        session: &SessionSnapshot,
+        event: serde_json::Value,
+    ) -> Result<(), ChatError> {
+        self.commit_with_images(session, event, &[], &[])
+    }
+
+    fn commit_with_images(
+        &mut self,
+        session: &SessionSnapshot,
+        event: serde_json::Value,
+        descriptors: &[ImageAttachment],
+        images: &[ImageInput],
+    ) -> Result<(), ChatError> {
+        self.store
+            .commit_with_images(session, &event, descriptors, images)?;
+
+        if let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| active.session.id == session.id)
+        {
+            active.session = session.clone();
+            let output_bytes = active.output().len();
+
+            // This full snapshot absorbs every earlier delta, so none may be written again.
+            if let Work::Reply { persisted_bytes } = &mut active.work {
+                *persisted_bytes = output_bytes;
+            }
+        }
+
+        self.publish(EngineEvent::SessionChanged(session.clone()));
+
+        Ok(())
+    }
+
+    fn accept(
+        &mut self,
+        id: SessionId,
+        text: String,
+        mode: InputMode,
+        selection: ModelSelection,
+        images: Vec<ImageInput>,
+    ) -> Result<AcceptedInput, ChatError> {
+        if text.trim().is_empty() && images.is_empty() {
+            return Err(ChatError::EmptyInput);
+        }
+
+        if selection.model.trim().is_empty() {
+            return Err(ChatError::EmptyModel);
+        }
+
+        let descriptors = crate::images::validate(&images)?;
+
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.session.id != id)
+        {
+            self.stop_active()?;
+        }
+
+        let mut session = self.load(id)?;
+        let message = Message {
+            id: MessageId::new(),
+            role: Role::User,
+            content: text,
+            status: MessageStatus::Complete,
+            created_at_ms: now_ms(),
+            run_id: None,
+            images: descriptors.clone(),
+        };
+        let mut event =
+            json!({"kind": "accepted", "message": &message, "mode": mode, "selection": &selection});
+        let pending = PendingInput {
+            message_id: message.id,
+            selection,
+        };
+
+        // How many queued inputs the steer is answered with, when a summary decides it.
+        let mut answering = None;
+
+        if mode == InputMode::Steer {
+            // Only an active reply needs stopping; an idle steer is an ordinary send.
+            // A summary in progress keeps going and then answers through this input.
+            match self
+                .active
+                .as_mut()
+                .filter(|active| active.session.id == id)
+            {
+                Some(ActiveRun {
+                    work: Work::Compaction { after, .. },
+                    ..
+                }) => {
+                    answering = Some(batch_len(&session, after));
+                    *after = Batch::Through(message.id);
+                }
+                Some(_) => {
+                    self.finish(RunStatus::Stopped, None)?;
+                    session = self.load(id)?;
+                }
+                None => {}
+            }
+
+            session.paused = false;
+        }
+        session.pending.push(pending);
+
+        let accepted = AcceptedInput {
+            session_id: id,
+            message_id: message.id,
+        };
+
+        if session.messages.is_empty()
+            && !session.title_edited
+            && (session.title.trim().is_empty() || session.title == "New conversation")
+        {
+            session.title = conversation_title(&message.content);
+            event["title"] = json!(session.title);
+        }
+
+        session.updated_at_ms = message.created_at_ms;
+        session.last_error = None;
+        session.last_failure = None;
+        session.messages.push(message.clone());
+        if mode == InputMode::Steer {
+            steer_first(&mut session, message.id, answering);
+            steer_through(&mut session, message.id);
+        }
+        self.commit_with_images(&session, event, &descriptors, &images)?;
+
+        Ok(accepted)
+    }
+
+    fn stop(&mut self, id: SessionId) -> Result<(), ChatError> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.session.id == id)
+        {
+            return self.finish(RunStatus::Stopped, None);
+        }
+
+        let mut session = self.load(id)?;
+        session.paused = true;
+        self.commit(&session, json!({"kind": "paused"}))
+    }
+
+    fn stop_active(&mut self) -> Result<(), ChatError> {
+        if self.active.is_some() {
+            self.finish(RunStatus::Stopped, None)?;
+        }
+
+        Ok(())
+    }
+
+    fn resume(
+        &mut self,
+        id: SessionId,
+        selection: Option<ModelSelection>,
+    ) -> Result<(), ChatError> {
+        if selection
+            .as_ref()
+            .is_some_and(|selection| selection.model.trim().is_empty())
+        {
+            return Err(ChatError::EmptyModel);
+        }
+
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.session.id != id || selection.is_some())
+        {
+            self.stop_active()?;
+        }
+
+        let mut session = self.load(id)?;
+        let event = json!({"kind": "resumed", "selection_override": &selection});
+
+        if let Some(selection) = selection {
+            let batch = next_batch(&session);
+
+            for pending in &mut session.pending {
+                if batch.contains(&pending.message_id) {
+                    pending.selection.clone_from(&selection);
+                }
+            }
+        }
+
+        session.paused = false;
+        session.last_error = None;
+        session.last_failure = None;
+        self.commit(&session, event)?;
+        self.start(id, Batch::Next)
+    }
+
+    fn steer_now(&mut self, id: SessionId, target: MessageId) -> Result<(), ChatError> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.session.id != id)
+        {
+            self.stop_active()?;
+        }
+
+        let session = self.load(id)?;
+
+        if !session
+            .pending
+            .iter()
+            .any(|pending| pending.message_id == target)
+        {
+            return Err(ChatError::NotQueued);
+        }
+
+        let mut answering = None;
+
+        if let Some(active) = self.active.as_mut() {
+            if let Work::Compaction { after, .. } = &mut active.work {
+                answering = Some(batch_len(&session, after));
+                *after = Batch::Through(target);
+            } else {
+                let answering = active
+                    .session
+                    .runs
+                    .last()
+                    .is_some_and(|run| run.inputs().contains(&target));
+
+                if answering {
+                    return Ok(());
+                }
+
+                self.finish(RunStatus::Stopped, None)?;
+            }
+        }
+
+        let mut session = self.load(id)?;
+        steer_first(&mut session, target, answering);
+        steer_through(&mut session, target);
+        session.paused = false;
+        session.last_error = None;
+        session.last_failure = None;
+        session.updated_at_ms = now_ms();
+        self.commit(&session, json!({"kind": "steered", "message_id": target}))?;
+        self.start(id, Batch::Through(target))
+    }
+
+    fn remove_queued(
+        &mut self,
+        id: SessionId,
+        target: MessageId,
+    ) -> Result<SessionSnapshot, ChatError> {
+        let mut session = self.load(id)?;
+        let started = session
+            .runs
+            .iter()
+            .any(|run| run.inputs().contains(&target));
+        let Some(index) = session
+            .pending
+            .iter()
+            .position(|pending| pending.message_id == target)
+            .filter(|_| !started)
+        else {
+            return Err(ChatError::NotQueued);
+        };
+
+        session.pending.remove(index);
+        session.messages.retain(|message| message.id != target);
+        session.updated_at_ms = now_ms();
+        self.commit(&session, json!({"kind": "dequeued", "message_id": target}))?;
+        self.release(id, target)?;
+
+        self.load(id)
+    }
+
+    fn hold(&mut self, id: SessionId, message: Option<MessageId>) -> Result<(), ChatError> {
+        let Some(target) = message else {
+            if self.held.remove(&id).is_some() {
+                self.start(id, Batch::Next)?;
+            }
+
+            return Ok(());
+        };
+        let session = self.load(id)?;
+
+        if session
+            .runs
+            .iter()
+            .any(|run| run.inputs().contains(&target))
+        {
+            return Err(ChatError::AlreadySent);
+        }
+
+        if !session
+            .pending
+            .iter()
+            .any(|pending| pending.message_id == target)
+        {
+            return Err(ChatError::NotQueued);
+        }
+
+        self.held.insert(id, target);
+
+        Ok(())
+    }
+
+    /// Ends the hold on `target`, if it is the held input, and resumes dispatch.
+    fn release(&mut self, id: SessionId, target: MessageId) -> Result<(), ChatError> {
+        if self.held.get(&id) == Some(&target) {
+            self.held.remove(&id);
+            self.start(id, Batch::Next)?;
+        }
+
+        Ok(())
+    }
+
+    fn edit_pending(
+        &mut self,
+        id: SessionId,
+        target: MessageId,
+        text: String,
+    ) -> Result<SessionSnapshot, ChatError> {
+        let mut session = self.load(id)?;
+
+        if session
+            .runs
+            .iter()
+            .any(|run| run.inputs().contains(&target))
+        {
+            if self.held.get(&id) == Some(&target) {
+                self.held.remove(&id);
+            }
+
+            return Err(ChatError::AlreadySent);
+        }
+
+        if !session
+            .pending
+            .iter()
+            .any(|pending| pending.message_id == target)
+        {
+            return Err(ChatError::NotQueued);
+        }
+
+        let message = session
+            .messages
+            .iter_mut()
+            .find(|message| message.id == target)
+            .ok_or(ChatError::Inconsistent("a queued input has no message"))?;
+
+        if text.trim().is_empty() && message.images.is_empty() {
+            return Err(ChatError::EmptyInput);
+        }
+
+        if message.content != text {
+            message.content.clone_from(&text);
+            session.updated_at_ms = now_ms();
+            self.commit(
+                &session,
+                json!({"kind": "edited", "message_id": target, "content": text}),
+            )?;
+        }
+
+        // Saving ends the edit, so the queue continues with the new text.
+        self.release(id, target)?;
+
+        self.load(id)
+    }
+
+    fn pin(
+        &mut self,
+        id: SessionId,
+        source: MessageId,
+        text: String,
+    ) -> Result<SessionSnapshot, ChatError> {
+        if text.trim().is_empty() {
+            return Err(ChatError::EmptyInput);
+        }
+
+        let mut session = self.load(id)?;
+
+        if !session.messages.iter().any(|message| message.id == source) {
+            return Err(ChatError::InvalidSource);
+        }
+
+        let record = WorkingState {
+            kind: WorkingStateKind::Pin,
+            source_message_id: source,
+            content: text,
+        };
+        let mut has_pin = false;
+        let mut changed = false;
+        session.working_state.retain_mut(|existing| {
+            if existing.kind != WorkingStateKind::Pin || existing.source_message_id != source {
+                return true;
+            }
+
+            if has_pin {
+                changed = true;
+
+                return false;
+            }
+
+            has_pin = true;
+            if existing.content != record.content {
+                existing.content.clone_from(&record.content);
+                changed = true;
+            }
+
+            true
+        });
+
+        if !has_pin {
+            session.working_state.push(record.clone());
+            changed = true;
+        }
+
+        if changed {
+            self.commit(&session, json!({"kind": "pinned", "record": record}))?;
+        }
+
+        Ok(session)
+    }
+
+    fn unpin(&mut self, id: SessionId, source: MessageId) -> Result<SessionSnapshot, ChatError> {
+        let mut session = self.load(id)?;
+        let previous_count = session.working_state.len();
+        session.working_state.retain(|record| {
+            record.kind != WorkingStateKind::Pin || record.source_message_id != source
+        });
+
+        if session.working_state.len() != previous_count {
+            self.commit(
+                &session,
+                json!({"kind": "unpinned", "source_message_id": source}),
+            )?;
+        }
+
+        Ok(session)
+    }
+
+    fn set_chat_context(
+        &mut self,
+        id: SessionId,
+        text: Option<String>,
+    ) -> Result<SessionSnapshot, ChatError> {
+        let text = text
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+
+        if let Some(text) = &text {
+            within_instructions_limit(text)?;
+        }
+
+        let mut session = self.load(id)?;
+
+        if session.chat_context != text {
+            session.chat_context = text;
+            self.commit(
+                &session,
+                json!({"kind": "chat_context_set", "chat_context": session.chat_context}),
+            )?;
+        }
+
+        Ok(session)
+    }
+
+    /// How fast replies from `selection` run: fast when the user turned it on for
+    /// that model and account.
+    fn speed(&self, selection: &ModelSelection) -> Speed {
+        let fast = self.fast_models.iter().any(|model| {
+            model.provider == selection.provider
+                && model.model == selection.model
+                && model.account_id == selection.account_id
+        });
+
+        if fast { Speed::Fast } else { Speed::Standard }
+    }
+
+    /// The context bytes a request for `selection` may use before summarizing.
+    fn context_budget(&self, selection: &ModelSelection) -> usize {
+        let window = self
+            .backend
+            .context_window(selection)
+            .unwrap_or(DEFAULT_CONTEXT_TOKENS);
+        let budget = context_budget_bytes(window, self.config.compact_at_percent);
+
+        self.config
+            .context_budget_bytes
+            .map_or(budget, |cap| cap.min(budget))
+    }
+
+    fn start_or_report(&mut self, id: SessionId, batch: Batch) {
+        if let Err(error) = self.start(id, batch) {
+            self.storage_failed(error);
+        }
+    }
+
+    fn start(&mut self, id: SessionId, batch: Batch) -> Result<(), ChatError> {
+        if self.active.is_some() {
+            return Ok(());
+        }
+
+        let mut session = self.load(id)?;
+
+        if session.paused || session.pending.is_empty() {
+            return Ok(());
+        }
+
+        let inputs = match batch {
+            Batch::Through(target) => session
+                .pending
+                .iter()
+                .position(|pending| pending.message_id == target)
+                .map_or_else(
+                    || next_batch(&session),
+                    |end| {
+                        session.pending[..=end]
+                            .iter()
+                            .map(|pending| pending.message_id)
+                            .collect()
+                    },
+                ),
+            Batch::Next => next_batch(&session),
+        };
+        let inputs = held_back(inputs, self.held.get(&id));
+
+        if inputs.is_empty() {
+            return Ok(());
+        }
+
+        let budget = self.context_budget(&session.pending[0].selection);
+        let plan = context::plan(&session, &inputs, &self.instructions);
+
+        if let Some(prepared) = plan.compaction(budget) {
+            return self.start_compaction(session, prepared, budget, batch);
+        }
+
+        let pending = &session.pending[0];
+        let (messages, manifest) = match plan.materialize(&self.store, &session, budget) {
+            Ok(context) => context,
+            Err(error @ (ChatError::ContextLimit { .. } | ChatError::ImageContextLimit { .. })) => {
+                let failure = Failure::local(FailureKind::ContextLimit);
+                failure.emit_diagnostic();
+                session.paused = true;
+                session.last_error = Some(error.to_string());
+                session.last_failure = Some(failure);
+                self.commit(
+                    &session,
+                    json!({"kind": "context_blocked", "error": error.to_string(), "failure": failure}),
+                )?;
+
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let run_id = RunId::new();
+        let assistant_id = MessageId::new();
+        let selection = pending.selection.clone();
+        let request = ChatRequest {
+            session_id: id,
+            run_id,
+            selection: selection.clone(),
+            messages,
+            purpose: RequestPurpose::Reply,
+            web: self.config.web,
+            speed: self.speed(&selection),
+        };
+        let run = Run {
+            id: run_id,
+            input_id: *inputs
+                .last()
+                .expect("a batch holds at least the first pending input"),
+            input_ids: inputs,
+            assistant_id,
+            selection,
+            status: RunStatus::Running,
+            error: None,
+            failure: None,
+            context: manifest,
+            sources: Vec::new(),
+            web_activity: None,
+        };
+        place_new_inputs(&mut session, run.inputs());
+        session.messages.push(Message {
+            id: assistant_id,
+            role: Role::Assistant,
+            content: String::new(),
+            status: MessageStatus::Streaming,
+            created_at_ms: now_ms(),
+            run_id: Some(run_id),
+            images: Vec::new(),
+        });
+        session.runs.push(run.clone());
+        self.commit(&session, json!({"kind": "run_started", "run": run}))?;
+        let backend = self.backend.clone();
+        let commands = self.commands.clone();
+        let task = self.runtime.spawn(stream(backend, request, commands));
+        self.active = Some(ActiveRun {
+            session,
+            run_id,
+            task,
+            work: Work::Reply { persisted_bytes: 0 },
+        });
+
+        Ok(())
+    }
+
+    /// Writes a summary of the oldest exchanges before answering `after`.
+    ///
+    /// The request goes to the connection and model of the input being answered.
+    fn start_compaction(
+        &mut self,
+        mut session: SessionSnapshot,
+        plan: Prepared,
+        budget: usize,
+        after: Batch,
+    ) -> Result<(), ChatError> {
+        let run_id = RunId::new();
+        let selection = session.pending[0].selection.clone();
+        let request = ChatRequest {
+            session_id: session.id,
+            run_id,
+            selection: selection.clone(),
+            messages: plan.messages.clone(),
+            purpose: RequestPurpose::Summary,
+            web: WebAccess::Off,
+            speed: Speed::Standard,
+        };
+        session.compacting = true;
+        self.commit(
+            &session,
+            json!({"kind": "compaction_started", "through_run": plan.through_run, "source_bytes": plan.source_bytes}),
+        )?;
+        let task = self
+            .runtime
+            .spawn(stream(self.backend.clone(), request, self.commands.clone()));
+        self.active = Some(ActiveRun {
+            session,
+            run_id,
+            task,
+            work: Work::Compaction {
+                plan,
+                selection,
+                summary: String::new(),
+                budget,
+                after,
+            },
+        });
+
+        Ok(())
+    }
+
+    /// Saves a finished summary, or pauses with the failure, then continues if it can.
+    fn finish_compaction(&mut self, error: Option<BackendError>) -> Result<(), ChatError> {
+        let Some(active) = self.active.take() else {
+            return Ok(());
+        };
+        let Work::Compaction {
+            plan,
+            selection,
+            summary,
+            budget,
+            after,
+        } = active.work
+        else {
+            self.active = Some(active);
+
+            return Ok(());
+        };
+        active.task.abort();
+        let mut session = active.session;
+        session.compacting = false;
+        session.updated_at_ms = now_ms();
+        let error = error.or_else(|| {
+            summary.trim().is_empty().then(|| {
+                BackendError::new(
+                    FailureKind::IncompleteResponse,
+                    "The model returned an empty summary.",
+                )
+                .during(Operation::Inference)
+            })
+        });
+
+        if let Some(error) = error {
+            let failure = error.failure();
+            failure.emit_diagnostic();
+            let message = format!(
+                "Halfstep could not summarize earlier messages to make room in the context. {} Resume to try again; your history is unchanged.",
+                error.message()
+            );
+            session.paused = true;
+            session.last_error = Some(message.clone());
+            session.last_failure = Some(failure);
+
+            return self.commit(
+                &session,
+                json!({"kind": "compaction_failed", "error": message, "failure": failure}),
+            );
+        }
+
+        let record = Compaction {
+            through_run: plan.through_run,
+            message_ids: plan.message_ids,
+            summary: compaction::bounded_summary(summary, budget),
+            selection,
+            created_at_ms: session.updated_at_ms,
+            source_bytes: plan.source_bytes,
+        };
+        let event = json!({"kind": "compacted", "compaction": &record});
+        session.compactions.push(record);
+        let id = session.id;
+        self.commit(&session, event)?;
+
+        self.start(id, after)
+    }
+
+    /// Cancels a summary in progress and pauses, as stopping a reply does.
+    fn stop_compaction(&mut self) -> Result<(), ChatError> {
+        let Some(active) = self.active.take() else {
+            return Ok(());
+        };
+        active.task.abort();
+        let mut session = active.session;
+        session.compacting = false;
+        session.paused = true;
+        session.updated_at_ms = now_ms();
+
+        self.commit(&session, json!({"kind": "compaction_stopped"}))
+    }
+
+    fn update(&mut self, run_id: RunId, update: ProviderUpdate) -> Result<(), ChatError> {
+        let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| active.run_id == run_id)
+        else {
+            return Ok(());
+        };
+
+        if let Work::Compaction {
+            summary, budget, ..
+        } = &mut active.work
+        {
+            return match update {
+                ProviderUpdate::Delta(delta) => {
+                    // Room to cut at the limit later without holding an unbounded reply.
+                    if summary.len() <= compaction::summary_limit(*budget) {
+                        summary.push_str(&delta);
+                    }
+
+                    Ok(())
+                }
+                ProviderUpdate::Web(_) | ProviderUpdate::Cited(_) | ProviderUpdate::Checkpoint => {
+                    Ok(())
+                }
+                ProviderUpdate::Complete => self.finish_compaction(None),
+                ProviderUpdate::Failed(error) => self.finish_compaction(Some(error)),
+            };
+        }
+
+        match update {
+            ProviderUpdate::Delta(delta) => {
+                let message = active
+                    .session
+                    .messages
+                    .iter_mut()
+                    .find(|message| message.run_id == Some(run_id))
+                    .expect("a running session has its assistant message");
+
+                if message.content.len().saturating_add(delta.len())
+                    > self.config.response_limit_bytes
+                {
+                    let limit = self.config.response_limit_bytes;
+
+                    return self.finish(
+                        RunStatus::Failed,
+                        Some(BackendError::new(
+                            FailureKind::ResponseLimit,
+                            format!("The response exceeded the {limit} byte limit."),
+                        )),
+                    );
+                }
+
+                message.content.push_str(&delta);
+                // Text after a web step means the step is over.
+                active.run_mut().web_activity = None;
+                let snapshot = active.session.clone();
+                self.publish(EngineEvent::SessionChanged(snapshot));
+            }
+            ProviderUpdate::Web(activity) => {
+                active.run_mut().web_activity = Some(activity);
+                let snapshot = active.session.clone();
+                self.publish(EngineEvent::SessionChanged(snapshot));
+            }
+            ProviderUpdate::Cited(source) => {
+                let run = active.run_mut();
+
+                if !run.sources.iter().any(|known| known.url == source.url) {
+                    run.sources.push(source);
+                    let snapshot = active.session.clone();
+                    self.publish(EngineEvent::SessionChanged(snapshot));
+                }
+            }
+            ProviderUpdate::Checkpoint => self.checkpoint()?,
+            ProviderUpdate::Complete => {
+                let id = active.session.id;
+                self.finish(RunStatus::Complete, None)?;
+                self.title_first_reply(id)?;
+                self.start(id, Batch::Next)?;
+            }
+            ProviderUpdate::Failed(error) => self.finish(RunStatus::Failed, Some(error))?,
+        }
+
+        Ok(())
+    }
+
+    fn checkpoint(&mut self) -> Result<(), ChatError> {
+        let Some(active) = self.active.as_mut() else {
+            return Ok(());
+        };
+        let Work::Reply { persisted_bytes } = active.work else {
+            return Ok(());
+        };
+        let output = active.output();
+        let output_bytes = output.len();
+        let unsaved = &output[persisted_bytes..];
+
+        if unsaved.is_empty() {
+            return Ok(());
+        }
+
+        self.store
+            .append_output(active.session.id, active.run_id, unsaved)?;
+        active.work = Work::Reply {
+            persisted_bytes: output_bytes,
+        };
+
+        Ok(())
+    }
+
+    fn finish(&mut self, status: RunStatus, error: Option<BackendError>) -> Result<(), ChatError> {
+        if self.active.as_ref().is_some_and(ActiveRun::compacting) {
+            return self.stop_compaction();
+        }
+
+        let Some(mut active) = self.active.take() else {
+            return Ok(());
+        };
+        active.task.abort();
+        let message = active
+            .session
+            .messages
+            .iter_mut()
+            .find(|message| message.run_id == Some(active.run_id))
+            .expect("an active generation has its assistant message");
+        let failure = error.as_ref().map(BackendError::failure);
+        if let Some(failure) = failure {
+            failure.emit_diagnostic();
+        }
+
+        let error = error.map(|error| presentable(&error, &message.content));
+        message.status = match status {
+            RunStatus::Complete => MessageStatus::Complete,
+            RunStatus::Failed => MessageStatus::Failed,
+            _ => MessageStatus::Interrupted,
+        };
+
+        let message = message.clone();
+        let run = active
+            .session
+            .runs
+            .last_mut()
+            .expect("an active generation has a run record");
+        run.status = status;
+        run.web_activity = None;
+        run.error.clone_from(&error);
+        run.failure = failure;
+        let inputs = run.inputs().to_vec();
+
+        if status == RunStatus::Complete {
+            active
+                .session
+                .pending
+                .retain(|input| !inputs.contains(&input.message_id));
+        } else {
+            active.session.paused = true;
+        }
+
+        active.session.last_error.clone_from(&error);
+        active.session.last_failure = failure;
+        active.session.updated_at_ms = now_ms();
+        self.commit(
+            &active.session,
+            json!({"kind": "run_finished", "run_id": active.run_id, "status": status, "error": error, "failure": failure, "message": message}),
+        )
+    }
+
+    /// Asks for a model-written title once the conversation's first reply finishes.
+    fn title_first_reply(&mut self, id: SessionId) -> Result<(), ChatError> {
+        let session = self.load(id)?;
+        let finished = session
+            .runs
+            .iter()
+            .filter(|run| run.status == RunStatus::Complete)
+            .count();
+
+        if finished == 1 && !session.title_edited {
+            self.start_title(&session, None);
+        }
+
+        Ok(())
+    }
+
+    /// Starts a title request for `session`, or has `waiting` join the one running.
+    ///
+    /// The model comes from the latest reply's connection, else the first queued
+    /// input's. Without one, or before anything was sent, `waiting` gets an error.
+    fn start_title(&mut self, session: &SessionSnapshot, waiting: Option<Reply<SessionSnapshot>>) {
+        if let Some(titling) = self.titles.get_mut(&session.id) {
+            titling.waiting.extend(waiting);
+
+            return;
+        }
+
+        let chat = session
+            .runs
+            .last()
+            .map(|run| &run.selection)
+            .or_else(|| session.pending.first().map(|pending| &pending.selection));
+        let request = match chat.and_then(|chat| self.backend.title_model(chat)) {
+            Some(model) => title::title_request(session, model)
+                .ok_or("Send a message before regenerating the title."),
+            None => Err("This connection cannot write titles."),
+        };
+        let request = match request {
+            Ok(request) => request,
+            Err(message) => {
+                if let Some(reply) = waiting {
+                    respond(reply, Err(untitled(message)));
+                }
+
+                return;
+            }
+        };
+
+        let id = session.id;
+        let backend = self.backend.clone();
+        let commands = self.commands.clone();
+        let task = self.runtime.spawn(async move {
+            let result = match backend.stream(request).await {
+                Ok(stream) => title::read_title(stream).await,
+                Err(error) => Err(error),
+            };
+            let _ = commands.send(Command::Titled(id, result)).await;
+        });
+
+        self.titles.insert(
+            id,
+            Titling {
+                task,
+                waiting: waiting.into_iter().collect(),
+            },
+        );
+    }
+
+    /// Saves a finished title request's title and answers everyone waiting for it.
+    ///
+    /// A failure keeps the current title; only an explicit regeneration reports it.
+    fn titled(&mut self, id: SessionId, result: Result<Option<String>, BackendError>) {
+        // A conversation deleted meanwhile already answered its waiters.
+        let Some(titling) = self.titles.remove(&id) else {
+            return;
+        };
+
+        let result = match result {
+            Ok(Some(title)) => self.set_title(id, title, false),
+            Ok(None) => Err(untitled("No title came back. Try again.")),
+            Err(error) => Err(ChatError::TitleFailed(error.into())),
+        };
+
+        for reply in titling.waiting {
+            respond(reply, result.clone());
+        }
+    }
+
+    /// Names the conversation as the user wrote it and cancels any title request.
+    fn rename(&mut self, id: SessionId, title: &str) -> Result<SessionSnapshot, ChatError> {
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+
+        if title.is_empty() {
+            return Err(ChatError::EmptyTitle);
+        }
+
+        let title = title.chars().take(crate::MAX_TITLE_CHARS).collect();
+        let session = self.set_title(id, title, true)?;
+
+        if let Some(titling) = self.titles.remove(&id) {
+            titling.task.abort();
+
+            for waiting in titling.waiting {
+                respond(waiting, Ok(session.clone()));
+            }
+        }
+
+        Ok(session)
+    }
+
+    /// Retitles a conversation without moving it in the picker. `edited` records
+    /// whether the user wrote the title.
+    fn set_title(
+        &mut self,
+        id: SessionId,
+        title: String,
+        edited: bool,
+    ) -> Result<SessionSnapshot, ChatError> {
+        let mut session = self.load(id)?;
+
+        if session.title != title || session.title_edited != edited {
+            session.title = title;
+            session.title_edited = edited;
+            self.commit(
+                &session,
+                json!({"kind": "title_set", "title": session.title, "edited": edited}),
+            )?;
+        }
+
+        Ok(session)
+    }
+
+    fn storage_failed(&mut self, error: ChatError) {
+        if let Some(active) = self.active.take() {
+            active.task.abort();
+        }
+
+        self.publish(EngineEvent::StorageFailed(error.to_string()));
+    }
+
+    fn publish(&mut self, event: EngineEvent) {
+        self.subscribers.retain(|(sender, receiver)| {
+            if sender.is_closed() || receiver.receiver_count() == 1 {
+                return false;
+            }
+
+            if sender.is_full() {
+                let _ = receiver.try_recv();
+            }
+
+            sender.try_send(event.clone()).is_ok()
+        });
+    }
+}
+
+async fn stream(backend: Arc<dyn Backend>, request: ChatRequest, commands: Sender<Command>) {
+    let run_id = request.run_id;
+    let result = backend.stream(request).await;
+    let mut output = match result {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = commands
+                .send(Command::Provider(run_id, ProviderUpdate::Failed(error)))
+                .await;
+
+            return;
+        }
+    };
+    let mut timer = tokio::time::interval(CHECKPOINT_INTERVAL);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        let update = tokio::select! {
+            _ = timer.tick() => ProviderUpdate::Checkpoint,
+            event = output.next() => match event {
+                Some(Ok(StreamEvent::TextDelta(delta))) => ProviderUpdate::Delta(delta),
+                Some(Ok(StreamEvent::Web(activity))) => ProviderUpdate::Web(activity),
+                Some(Ok(StreamEvent::Cited(source))) => ProviderUpdate::Cited(source),
+                Some(Ok(StreamEvent::Completed { .. })) => ProviderUpdate::Complete,
+                Some(Err(error)) => ProviderUpdate::Failed(error),
+                None => ProviderUpdate::Failed(BackendError::new(
+                    FailureKind::IncompleteResponse,
+                    "The provider stream ended without a completion event.",
+                ).during(Operation::Inference)),
+            },
+        };
+        let terminal = matches!(update, ProviderUpdate::Complete | ProviderUpdate::Failed(_));
+
+        if commands
+            .send(Command::Provider(run_id, update))
+            .await
+            .is_err()
+            || terminal
+        {
+            return;
+        }
+    }
+}
+
+/// Moves inputs that no earlier run answered to the end of the transcript, just
+/// above the reply about to start, so a message that waited in the queue reads
+/// after the replies it waited for instead of where it was typed.
+fn place_new_inputs(session: &mut SessionSnapshot, inputs: &[MessageId]) {
+    let started = |id: &MessageId| session.runs.iter().any(|run| run.inputs().contains(id));
+    let waited = inputs
+        .iter()
+        .filter(|id| !started(id))
+        .copied()
+        .collect::<Vec<_>>();
+    let (moved, kept) = std::mem::take(&mut session.messages)
+        .into_iter()
+        .partition::<Vec<_>, _>(|message| waited.contains(&message.id));
+
+    session.messages = kept;
+    session.messages.extend(moved);
+}
+
+/// The part of a batch before the input being edited, which waits with everything after it.
+/// Rejects instructions or chat context too long to send with every reply.
+fn within_instructions_limit(text: &str) -> Result<(), ChatError> {
+    if text.len() > MAX_INSTRUCTIONS_BYTES {
+        return Err(ChatError::InstructionsTooLong {
+            maximum: MAX_INSTRUCTIONS_BYTES,
+        });
+    }
+
+    Ok(())
+}
+
+fn held_back(mut inputs: Vec<MessageId>, held: Option<&MessageId>) -> Vec<MessageId> {
+    if let Some(position) = held.and_then(|held| inputs.iter().position(|input| input == held)) {
+        inputs.truncate(position);
+    }
+
+    inputs
+}
+
+/// How many queued inputs `batch` answers, counted from the front.
+fn batch_len(session: &SessionSnapshot, batch: &Batch) -> usize {
+    match batch {
+        Batch::Through(target) => session
+            .pending
+            .iter()
+            .position(|pending| pending.message_id == *target)
+            .map_or_else(|| next_batch(session).len(), |end| end + 1),
+        Batch::Next => next_batch(session).len(),
+    }
+}
+
+/// Steering puts `target` first in line: right after the inputs of the turn it
+/// interrupts, which it is answered with, and ahead of everything else queued, which
+/// keeps waiting for the turns after. That turn is an unfinished attempt, or the
+/// `answering` inputs a summary in progress was going to answer. The transcript
+/// follows, so the steered message reads before the queued ones it went ahead of.
+fn steer_first(session: &mut SessionSnapshot, target: MessageId, answering: Option<usize>) {
+    let Some(from) = session
+        .pending
+        .iter()
+        .position(|pending| pending.message_id == target)
+    else {
+        return;
+    };
+    let queued = session
+        .pending
+        .iter()
+        .map(|pending| pending.message_id)
+        .collect::<Vec<_>>();
+    let unfinished = answering.unwrap_or_else(|| {
+        session
+            .runs
+            .last()
+            .filter(|run| run.status != RunStatus::Complete)
+            .map(Run::inputs)
+            .filter(|inputs| queued.starts_with(inputs))
+            .map_or(0, <[MessageId]>::len)
+    });
+
+    // Already among the inputs being answered.
+    if from < unfinished {
+        return;
+    }
+
+    let entry = session.pending.remove(from);
+    session.pending.insert(unfinished, entry);
+
+    let waiting = session.pending[unfinished + 1..]
+        .iter()
+        .map(|pending| pending.message_id)
+        .collect::<HashSet<_>>();
+    let first_waiting = session
+        .messages
+        .iter()
+        .position(|message| waiting.contains(&message.id));
+    let current = session
+        .messages
+        .iter()
+        .position(|message| message.id == target);
+
+    if let (Some(first_waiting), Some(current)) = (first_waiting, current)
+        && current > first_waiting
+    {
+        let message = session.messages.remove(current);
+        session.messages.insert(first_waiting, message);
+    }
+}
+
+/// Steering answers every pending input through `target` in one run, so they all
+/// adopt the steering input's connection and model.
+fn steer_through(session: &mut SessionSnapshot, target: MessageId) {
+    let Some(end) = session
+        .pending
+        .iter()
+        .position(|pending| pending.message_id == target)
+    else {
+        return;
+    };
+    let selection = session.pending[end].selection.clone();
+
+    for pending in &mut session.pending[..end] {
+        pending.selection.clone_from(&selection);
+    }
+}
+
+/// The saved failure text, which mentions the partial reply only when one exists.
+fn presentable(error: &BackendError, partial: &str) -> String {
+    if partial.is_empty() {
+        return error.message().to_owned();
+    }
+
+    format!("{} The partial reply was saved.", error.message())
+}
+
+/// A title failure with a fixed explanation.
+fn untitled(message: &str) -> ChatError {
+    ChatError::TitleFailed(ProviderError {
+        message: message.to_owned(),
+        retryable: true,
+    })
+}
+
+fn respond<T>(reply: Reply<T>, result: Result<T, ChatError>) {
+    let _ = reply.try_send(result);
+}
+
+fn now_ms() -> u64 {
+    let milliseconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+
+    u64::try_from(milliseconds).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::task::Context;
+
+    use futures_util::task::{ArcWake, waker};
+
+    use super::*;
+    use crate::{BackendFuture, ChatStream, Provider};
+
+    struct PendingBackend;
+
+    impl Backend for PendingBackend {
+        fn stream(&self, _request: ChatRequest) -> BackendFuture<'_> {
+            Box::pin(async { Ok(Box::pin(futures_util::stream::pending()) as ChatStream) })
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_failure_emits_once_without_transcript_or_request_data() {
+        let (commands, _receiver) = async_channel::bounded(COMMAND_CAPACITY);
+        let mut worker = Worker {
+            store: Store::open(Path::new(":memory:")).expect("in-memory store"),
+            backend: Arc::new(PendingBackend),
+            runtime: Handle::current(),
+            config: EngineConfig::default(),
+            commands,
+            active: None,
+            subscribers: Vec::new(),
+            held: HashMap::new(),
+            instructions: String::new(),
+            fast_models: Vec::new(),
+            titles: HashMap::new(),
+        };
+        let session = SessionSnapshot::new("private-session-marker".into(), now_ms());
+        worker
+            .commit(&session, json!({"kind": "created"}))
+            .expect("create session");
+        worker
+            .accept(
+                session.id,
+                "private-user-marker".into(),
+                InputMode::Queue,
+                ModelSelection {
+                    provider: Provider::OpenAi,
+                    model: "private-model-marker".into(),
+                    account_id: Some("private-account-marker".into()),
+                    display_name: None,
+                },
+                Vec::new(),
+            )
+            .expect("accept input");
+        worker.start(session.id, Batch::Next).expect("start run");
+        let run_id = worker.active.as_ref().expect("active run").run_id;
+        let error = BackendError::new(FailureKind::Authentication, "fake-token-marker")
+            .during(crate::Operation::Inference)
+            .with_http_status(401)
+            .with_provider_code("private-provider-code-marker");
+
+        let output = crate::failure::tests::capture(|| {
+            worker
+                .update(run_id, ProviderUpdate::Delta("private-reply-marker".into()))
+                .expect("partial output");
+            worker
+                .update(run_id, ProviderUpdate::Failed(error.clone()))
+                .expect("terminal failure");
+            worker
+                .update(run_id, ProviderUpdate::Failed(error))
+                .expect("stale terminal event");
+            worker
+                .finish(RunStatus::Stopped, None)
+                .expect("already stopped");
+        });
+
+        assert_eq!(
+            output.lines().count(),
+            1,
+            "stale envelopes and stop must not duplicate the event"
+        );
+        assert!(output.contains("halfstep::diagnostics"));
+        assert!(output.contains("kind=Authentication"));
+        assert!(output.contains("operation=Inference"));
+        assert!(output.contains("http_status=401"));
+        assert!(output.contains("provider_code=Unrecognized"));
+        assert!(!output.contains("private-"));
+        assert!(!output.contains("fake-token-marker"));
+        assert!(!output.contains(&run_id.to_string()));
+        assert!(!output.contains(&session.id.to_string()));
+    }
+
+    struct ReadyWake {
+        ready: Sender<()>,
+    }
+
+    impl ArcWake for ReadyWake {
+        fn wake_by_ref(signal: &Arc<Self>) {
+            let _ = signal.ready.try_send(());
+        }
+    }
+
+    struct OpenBackend {
+        dropped: Sender<()>,
+    }
+
+    impl Backend for OpenBackend {
+        fn stream(&self, _request: ChatRequest) -> BackendFuture<'_> {
+            Box::pin(async { Ok(Box::pin(futures_util::stream::pending()) as ChatStream) })
+        }
+    }
+
+    impl Drop for OpenBackend {
+        fn drop(&mut self) {
+            let _ = self.dropped.try_send(());
+        }
+    }
+
+    #[test]
+    fn canceling_open_after_ready_wake_releases_the_worker() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("build bounded test runtime");
+        let released = runtime.block_on(async {
+            let (release, blocked) = async_channel::bounded(1);
+            let (started, blocker_started) = async_channel::bounded(1);
+            runtime.spawn_blocking(move || {
+                let _ = started.send_blocking(());
+                let _ = blocked.recv_blocking();
+            });
+            blocker_started.recv().await.expect("blocking gate started");
+            let (ready, ready_wake) = async_channel::bounded(1);
+            let (dropped, worker_dropped) = async_channel::bounded(1);
+            let signal = waker(Arc::new(ReadyWake { ready }));
+            let mut context = Context::from_waker(&signal);
+            let mut opening = Box::pin(ChatEngine::open(
+                ":memory:",
+                Arc::new(OpenBackend { dropped }),
+                runtime.handle(),
+            ));
+            assert!(
+                opening.as_mut().poll(&mut context).is_pending(),
+                "the gated worker cannot be ready on the first poll"
+            );
+
+            release.try_send(()).expect("release initialization worker");
+            let woke = tokio::time::timeout(Duration::from_secs(5), ready_wake.recv())
+                .await
+                .is_ok();
+            drop(opening);
+
+            woke && tokio::time::timeout(Duration::from_secs(5), worker_dropped.recv())
+                .await
+                .is_ok()
+        });
+
+        // A failed ownership regression must not hang the test process during Runtime::drop.
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        assert!(
+            released,
+            "canceling open after readiness must close the command channel and drop its blocking worker"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_run_envelopes_are_ignored_after_steering() {
+        let engine = ChatEngine::open(":memory:", Arc::new(PendingBackend), &Handle::current())
+            .await
+            .expect("open in-memory fixture");
+        let session = engine
+            .create_session("Stale envelopes".to_owned())
+            .await
+            .expect("create");
+        let selection = ModelSelection {
+            provider: Provider::OpenAi,
+            model: "fixture".to_owned(),
+            account_id: None,
+            display_name: None,
+        };
+        engine
+            .submit(
+                session.id,
+                "Original".to_owned(),
+                InputMode::Queue,
+                selection.clone(),
+            )
+            .await
+            .expect("submit original");
+        let original = engine.session(session.id).await.expect("load original");
+        let stale_id = original.runs[0].id;
+        engine
+            .submit(
+                session.id,
+                "Replacement".to_owned(),
+                InputMode::Steer,
+                selection,
+            )
+            .await
+            .expect("steer");
+        let replacement = engine.session(session.id).await.expect("load replacement");
+        assert_ne!(replacement.runs[1].id, stale_id);
+
+        engine
+            .inner
+            .commands
+            .send(Command::Provider(
+                stale_id,
+                ProviderUpdate::Delta("STALE".to_owned()),
+            ))
+            .await
+            .expect("inject already queued stale delta");
+        engine
+            .inner
+            .commands
+            .send(Command::Provider(stale_id, ProviderUpdate::Complete))
+            .await
+            .expect("inject already queued stale completion");
+        let current = engine
+            .session(session.id)
+            .await
+            .expect("barrier after stale updates");
+
+        assert_eq!(
+            current, replacement,
+            "neither old text nor old completion may mutate the new run"
+        );
+        engine.shutdown().await.expect("shutdown");
+    }
+}

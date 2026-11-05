@@ -1,0 +1,438 @@
+use std::path::Path;
+
+use rusqlite::types::Type;
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    ChatError, ImageAttachment, ImageId, ImageInput, Role, RunId, SessionId, SessionSnapshot,
+    SessionSummary,
+};
+
+/// The schema this build writes. Older versions migrate forward; newer ones are rejected.
+pub(crate) const SCHEMA_VERSION: i64 = 4;
+
+/// Version 3 adds explicit encoded images; version 2 introduced incremental output deltas.
+const EXPORT_VERSION: u32 = 3;
+
+/// The original snapshot and journal tables. Never dropped or recreated, only extended.
+const SCHEMA_V1: &str = "CREATE TABLE IF NOT EXISTS sessions (
+         id TEXT PRIMARY KEY,
+         updated_at_ms INTEGER NOT NULL,
+         snapshot TEXT NOT NULL
+     );
+     CREATE TABLE IF NOT EXISTS events (
+         sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+         session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+         payload TEXT NOT NULL
+     );";
+
+/// Picker columns, so listing never reads or decodes transcript snapshots.
+const SCHEMA_V2: &str = "ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT '';
+     ALTER TABLE sessions ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE sessions ADD COLUMN pending_count INTEGER NOT NULL DEFAULT 0;
+     CREATE INDEX IF NOT EXISTS events_by_session ON events(session_id, sequence);";
+
+/// The last journal sequence already reflected in each snapshot. Later journal rows for
+/// that session are output deltas still to be replayed onto it.
+const SCHEMA_V3: &str =
+    "ALTER TABLE sessions ADD COLUMN projected_sequence INTEGER NOT NULL DEFAULT 0;
+     UPDATE sessions SET projected_sequence = COALESCE(
+         (SELECT MAX(sequence) FROM events WHERE events.session_id = sessions.id), 0);";
+
+/// Encoded attachments stay out of frequently cloned snapshots and incremental journals.
+const SCHEMA_V4: &str = "CREATE TABLE images (
+         id TEXT PRIMARY KEY,
+         session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+         mime_type TEXT NOT NULL,
+         data BLOB NOT NULL
+     );
+     CREATE INDEX images_by_session ON images(session_id);";
+
+pub(crate) struct Store {
+    connection: Connection,
+}
+
+/// Streamed assistant text journaled at a checkpoint, without rewriting the snapshot.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename = "output_delta")]
+struct OutputDelta<'text> {
+    run_id: RunId,
+    #[serde(borrow)]
+    text: std::borrow::Cow<'text, str>,
+}
+
+#[derive(Serialize)]
+struct Export {
+    schema_version: u32,
+    session: SessionSnapshot,
+    journal: Vec<serde_json::Value>,
+    images: Vec<ExportImage>,
+}
+
+#[derive(Serialize)]
+struct ExportImage {
+    id: ImageId,
+    #[serde(flatten)]
+    image: ImageInput,
+}
+
+impl Store {
+    pub(crate) fn open(path: &Path) -> Result<Self, ChatError> {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let mut connection = Connection::open(path)?;
+        let schema = schema_version(&connection)?;
+
+        if schema > SCHEMA_VERSION {
+            return Err(ChatError::UnsupportedSchema { found: schema });
+        }
+
+        // Journal mode cannot change inside a transaction, so it precedes migration.
+        connection.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;",
+        )?;
+
+        if schema < SCHEMA_VERSION {
+            migrate(&mut connection)?;
+        }
+
+        Ok(Self { connection })
+    }
+
+    /// Closes the connection and reports a close failure instead of ignoring it on drop.
+    ///
+    /// Closing the last connection checkpoints the WAL and removes its sidecar files.
+    pub(crate) fn close(self) -> Result<(), ChatError> {
+        self.connection.close().map_err(|(_, error)| error.into())
+    }
+
+    pub(crate) fn load(&self, id: SessionId) -> Result<SessionSnapshot, ChatError> {
+        let json: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT snapshot FROM sessions WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let json = json.ok_or(ChatError::NotFound(id))?;
+        let mut session: SessionSnapshot = serde_json::from_str(&json)?;
+        self.replay_output(&mut session)?;
+
+        Ok(session)
+    }
+
+    /// Appends output deltas journaled after the snapshot's watermark, in journal order.
+    fn replay_output(&self, session: &mut SessionSnapshot) -> Result<(), ChatError> {
+        let mut statement = self.connection.prepare(
+            "SELECT payload FROM events WHERE session_id = ?1 AND sequence >
+             (SELECT projected_sequence FROM sessions WHERE id = ?1) ORDER BY sequence ASC",
+        )?;
+        let rows = statement.query_map([session.id.to_string()], |row| row.get::<_, String>(0))?;
+
+        for row in rows {
+            let payload = row?;
+            let delta: OutputDelta<'_> = serde_json::from_str(&payload)?;
+            let message = session
+                .messages
+                .iter_mut()
+                .find(|message| {
+                    message.role == Role::Assistant && message.run_id == Some(delta.run_id)
+                })
+                .ok_or(ChatError::Inconsistent(
+                    "journaled output has no assistant message",
+                ))?;
+            message.content.push_str(&delta.text);
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn list(&self) -> Result<Vec<SessionSummary>, ChatError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, title, updated_at_ms, paused, pending_count FROM sessions
+             ORDER BY updated_at_ms DESC, id ASC",
+        )?;
+        let summaries = statement
+            .query_map([], summary)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(summaries)
+    }
+
+    /// Sessions that held accepted, unfinished work when the previous process stopped.
+    ///
+    /// A running attempt always has its input at the head of `pending`: `start` only runs
+    /// a nonempty queue, a completed run removes its own input, and steering removes the
+    /// head only after stopping the active run. So the pending count,
+    /// which every snapshot write refreshes, is a complete filter. Unprojected output is
+    /// included as well, so its replay can never be skipped.
+    pub(crate) fn unfinished(&self) -> Result<Vec<SessionId>, ChatError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id FROM sessions WHERE pending_count > 0 OR EXISTS (
+                 SELECT 1 FROM events WHERE events.session_id = sessions.id
+                 AND events.sequence > sessions.projected_sequence)
+             ORDER BY id ASC",
+        )?;
+        let ids = statement
+            .query_map([], |row| session_id(row, 0))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(ids)
+    }
+
+    pub(crate) fn commit(
+        &mut self,
+        session: &SessionSnapshot,
+        event: &impl Serialize,
+    ) -> Result<(), ChatError> {
+        self.commit_with_images(session, event, &[], &[])
+    }
+
+    /// Commits accepted input metadata and its encoded images in the same transaction.
+    pub(crate) fn commit_with_images(
+        &mut self,
+        session: &SessionSnapshot,
+        event: &impl Serialize,
+        descriptors: &[ImageAttachment],
+        images: &[ImageInput],
+    ) -> Result<(), ChatError> {
+        if descriptors.len() != images.len() {
+            return Err(ChatError::Inconsistent(
+                "image metadata does not match encoded inputs",
+            ));
+        }
+
+        let snapshot = serde_json::to_string(session)?;
+        let payload = serde_json::to_string(event)?;
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO sessions (id, updated_at_ms, snapshot, title, paused, pending_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET updated_at_ms = excluded.updated_at_ms,
+             snapshot = excluded.snapshot, title = excluded.title, paused = excluded.paused,
+             pending_count = excluded.pending_count",
+            params![
+                session.id.to_string(),
+                i64::try_from(session.updated_at_ms).unwrap_or(i64::MAX),
+                snapshot,
+                session.title,
+                session.paused,
+                i64::try_from(session.pending.len()).unwrap_or(i64::MAX),
+            ],
+        )?;
+        transaction.execute(
+            "INSERT INTO events (session_id, payload) VALUES (?1, ?2)",
+            params![session.id.to_string(), payload],
+        )?;
+        // The snapshot already contains every earlier delta, so it absorbs them.
+        transaction.execute(
+            "UPDATE sessions SET projected_sequence = ?2 WHERE id = ?1",
+            params![session.id.to_string(), transaction.last_insert_rowid()],
+        )?;
+
+        for (descriptor, image) in descriptors.iter().zip(images) {
+            transaction.execute(
+                "INSERT INTO images (id, session_id, mime_type, data) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    descriptor.id.to_string(),
+                    session.id.to_string(),
+                    image.mime_type,
+                    image.data
+                ],
+            )?;
+        }
+
+        transaction.commit()?;
+
+        Ok(())
+    }
+
+    pub(crate) fn image(&self, session: SessionId, id: ImageId) -> Result<ImageInput, ChatError> {
+        self.connection
+            .query_row(
+                "SELECT mime_type, data FROM images WHERE session_id = ?1 AND id = ?2",
+                params![session.to_string(), id.to_string()],
+                |row| {
+                    Ok(ImageInput {
+                        mime_type: row.get(0)?,
+                        data: row.get(1)?,
+                        name: None,
+                        pages: None,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(ChatError::ImageNotFound(id))
+    }
+
+    /// Journals newly streamed text for a running attempt without rewriting its snapshot.
+    pub(crate) fn append_output(
+        &mut self,
+        session_id: SessionId,
+        run_id: RunId,
+        text: &str,
+    ) -> Result<(), ChatError> {
+        let payload = serde_json::to_string(&OutputDelta {
+            run_id,
+            text: text.into(),
+        })?;
+        self.connection.execute(
+            "INSERT INTO events (session_id, payload) VALUES (?1, ?2)",
+            params![session_id.to_string(), payload],
+        )?;
+
+        Ok(())
+    }
+
+    pub(crate) fn delete(&mut self, id: SessionId) -> Result<(), ChatError> {
+        let removed = self
+            .connection
+            .execute("DELETE FROM sessions WHERE id = ?1", [id.to_string()])?;
+
+        if removed == 0 {
+            return Err(ChatError::NotFound(id));
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn export(&self, id: SessionId) -> Result<String, ChatError> {
+        let session = self.load(id)?;
+        let mut statement = self
+            .connection
+            .prepare("SELECT payload FROM events WHERE session_id = ?1 ORDER BY sequence ASC")?;
+        let rows = statement.query_map([id.to_string()], |row| row.get::<_, String>(0))?;
+        let mut journal = Vec::new();
+
+        for row in rows {
+            journal.push(serde_json::from_str(&row?)?);
+        }
+
+        let mut images = Vec::new();
+
+        for message in &session.messages {
+            for attachment in &message.images {
+                images.push(ExportImage {
+                    id: attachment.id,
+                    image: self.image(id, attachment.id)?,
+                });
+            }
+        }
+
+        Ok(serde_json::to_string_pretty(&Export {
+            schema_version: EXPORT_VERSION,
+            session,
+            journal,
+            images,
+        })?)
+    }
+}
+
+fn schema_version(connection: &Connection) -> Result<i64, ChatError> {
+    Ok(connection.pragma_query_value(None, "user_version", |row| row.get(0))?)
+}
+
+/// Brings any older schema to [`SCHEMA_VERSION`] in one transaction.
+///
+/// Version 0 also covers a file whose earlier, non-transactional setup created the base
+/// tables before recording a version. A snapshot that cannot be decoded aborts the whole
+/// migration, leaving the database at its original version rather than hiding a session.
+fn migrate(connection: &mut Connection) -> Result<(), ChatError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Re-read under the write lock in case another process migrated meanwhile.
+    let mut version = schema_version(&transaction)?;
+
+    if version > SCHEMA_VERSION {
+        return Err(ChatError::UnsupportedSchema { found: version });
+    }
+
+    if version == 0 {
+        transaction.execute_batch(SCHEMA_V1)?;
+        version = 1;
+    }
+
+    if version == 1 {
+        transaction.execute_batch(SCHEMA_V2)?;
+        backfill_summaries(&transaction)?;
+        version = 2;
+    }
+
+    if version == 2 {
+        transaction.execute_batch(SCHEMA_V3)?;
+        version = 3;
+    }
+
+    if version == 3 {
+        transaction.execute_batch(SCHEMA_V4)?;
+        version = 4;
+    }
+
+    debug_assert_eq!(
+        version, SCHEMA_VERSION,
+        "every schema version has a migration"
+    );
+    transaction.pragma_update(None, "user_version", version)?;
+    transaction.commit()?;
+
+    Ok(())
+}
+
+fn backfill_summaries(transaction: &Transaction<'_>) -> Result<(), ChatError> {
+    let mut select = transaction.prepare("SELECT id, snapshot FROM sessions")?;
+    let mut update = transaction
+        .prepare("UPDATE sessions SET title = ?2, paused = ?3, pending_count = ?4 WHERE id = ?1")?;
+    let rows = select.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+
+    for row in rows {
+        let (id, snapshot) = row?;
+        let session: SessionSnapshot = serde_json::from_str(&snapshot)?;
+        update.execute(params![
+            id,
+            session.title,
+            session.paused,
+            i64::try_from(session.pending.len()).unwrap_or(i64::MAX),
+        ])?;
+    }
+
+    Ok(())
+}
+
+fn summary(row: &Row<'_>) -> rusqlite::Result<SessionSummary> {
+    let updated_at_ms: i64 = row.get(2)?;
+    let pending_count: i64 = row.get(4)?;
+
+    Ok(SessionSummary {
+        id: session_id(row, 0)?,
+        title: row.get(1)?,
+        updated_at_ms: u64::try_from(updated_at_ms)
+            .map_err(|error| conversion_failure(2, Type::Integer, error))?,
+        paused: row.get(3)?,
+        pending_count: usize::try_from(pending_count)
+            .map_err(|error| conversion_failure(4, Type::Integer, error))?,
+    })
+}
+
+fn session_id(row: &Row<'_>, index: usize) -> rusqlite::Result<SessionId> {
+    let text: String = row.get(index)?;
+
+    SessionId::parse(&text).map_err(|error| conversion_failure(index, Type::Text, error))
+}
+
+fn conversion_failure(
+    index: usize,
+    kind: Type,
+    error: impl std::error::Error + Send + Sync + 'static,
+) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(index, kind, Box::new(error))
+}

@@ -1,0 +1,3793 @@
+use std::{future::Future, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+
+use gpui_kit::base::motion::{Transition, transition};
+use gpui_kit::component::ThemeStyled as _;
+use gpui_kit::component::{
+    ActiveTheme, Disableable, Icon, Sizable,
+    bubble::{Bubble, BubbleContent, BubbleVariant},
+    button::{Button, ButtonVariants},
+    h_flex,
+    input::{Textarea, TextareaState},
+    marker::{Marker, MarkerContent, MarkerLoadingStyle},
+    menu::{DropdownMenu, PopupMenu, PopupMenuItem},
+    message::{Message as MessageRow, MessageAlignment, MessageContent, MessageFooter},
+    message_scroller::{MessageScroller, MessageScrollerState},
+    popover::Popover,
+    progress::{Progress, ProgressCircle},
+    speech::SpeechState,
+    text::{TextView, TextViewState, TextViewStyle},
+    v_flex,
+};
+use gpui_kit::http_client::Url;
+use gpui_kit::{
+    AnyElement, App, Context, ElementId, Entity, EventEmitter, ExternalPaths, FontWeight,
+    MouseButton, Pixels, Render, SharedString, StyleRefinement, Task, Window, assets, div,
+    prelude::*, px, relative,
+};
+use halfstep_core::{
+    ChatEngine, ChatError, ContextUsage, EngineConfig, EngineEvent, InputMode,
+    MAX_IMAGES_PER_MESSAGE, Message, MessageId, MessageStatus, ModelSelection, Provider, Role,
+    RunStatus, SessionId, SessionSnapshot, SessionSummary, WebAccess, WorkingStateKind,
+    compose_message, split_message,
+};
+use halfstep_providers::Connections;
+use tokio::runtime::Handle;
+
+use crate::{
+    AcceptSuggestion, DismissSuggestion, SendAlternate, SendMessage, Stop,
+    appearance::UiMetrics,
+    code_blocks::CodeBlocks,
+    composer_keys::{self, ChordRole, ComposerAction, HintItem, ReplyState},
+    icon_button,
+    model_picker::{self, FastModels, ModelChoices},
+    settings::{ComposerMode, Density, SendMode, Settings},
+    tooltips::tooltip,
+    ui_kit,
+};
+
+mod attachments;
+mod chat_context;
+mod context_info;
+mod dictation;
+mod export;
+mod favicons;
+mod history;
+mod image_intake;
+mod outline;
+mod pending_tray;
+mod reveal;
+mod screen_ask;
+mod screen_permission;
+mod suggestion;
+mod timestamps;
+mod web;
+
+use attachments::{PendingImage, PendingText};
+use chat_context::ChatContextEditor;
+use dictation::Dictation;
+use pending_tray::QueuedEdit;
+use screen_permission::ScreenPermission;
+use suggestion::Suggestions;
+
+/// A message's actions fade in this quickly when the pointer reaches it.
+const ACTIONS_FADE: Duration = Duration::from_millis(150);
+
+/// What the conversation puts in the panel header; see [`ChatView::header`].
+pub(crate) struct ChatHeader {
+    pub title: SharedString,
+    pub back: Option<AnyElement>,
+    pub actions: AnyElement,
+}
+
+pub(crate) enum ChatEvent {
+    OpenConnections,
+    /// A model chosen from the composer's menu, without opening Connections.
+    ModelPicked(ModelSelection),
+    /// Fast mode was turned on or off for a model from the composer.
+    FastModelsChanged(FastModels),
+}
+
+#[derive(Clone)]
+enum Screen {
+    Conversation,
+    History,
+    Context,
+    ConfirmDelete(SessionSummary),
+}
+
+struct MessageView {
+    id: MessageId,
+    /// Whether the transcript shows this message; queued input waits in the tray.
+    visible: bool,
+    /// The text shown so far; while `revealing`, a prefix of the message's content.
+    content: String,
+    /// Whether received text is still being released into `content` (see `reveal`).
+    revealing: bool,
+    /// The table or diagram the reveal is waiting on, which shows as a status meanwhile.
+    held: Option<reveal::HeldBlock>,
+    /// What `text` holds: `content` without attached text or the parentheses around citations.
+    displayed: String,
+    text: Entity<TextViewState>,
+    code_blocks: CodeBlocks,
+    /// When the message was added while the conversation was open, so its row
+    /// settles in once; history opened with the conversation shows at once.
+    appeared: Option<std::time::Instant>,
+}
+
+impl MessageView {
+    fn new(id: MessageId, visible: bool, content: &str, more: bool, cx: &mut App) -> Self {
+        // Attached text shows as cards, never laid out in the bubble.
+        let typed = split_message(content).typed;
+        let displayed = web::without_citation_parens(typed, more).into_owned();
+
+        Self {
+            id,
+            visible,
+            content: content.to_owned(),
+            revealing: false,
+            held: None,
+            text: cx.new(|cx| TextViewState::markdown(&displayed, cx)),
+            displayed,
+            code_blocks: CodeBlocks::new(|_| {}),
+            appeared: None,
+        }
+    }
+
+    /// Shows `content`, a prefix of the message when `more` text is to come.
+    fn show(&mut self, content: &str, more: bool, cx: &mut App) {
+        let displayed = web::without_citation_parens(split_message(content).typed, more);
+        let previous = std::mem::take(&mut self.displayed);
+        self.text
+            .update(cx, |state, cx| match displayed.strip_prefix(&previous) {
+                Some("") => {}
+                Some(suffix) => state.push_str(suffix, cx),
+                None => state.set_text(&displayed, cx),
+            });
+        self.displayed = displayed.into_owned();
+        self.content = content.to_owned();
+    }
+}
+
+pub(crate) struct ChatView {
+    input: Entity<TextareaState>,
+    send_mode: SendMode,
+    selection: Option<ModelSelection>,
+    model_choices: ModelChoices,
+    /// Models whose replies run in the provider's faster, pricier mode.
+    fast_models: FastModels,
+    composer_mode: ComposerMode,
+    /// Percent of the model's context at which earlier messages are summarized.
+    compact_at_percent: u8,
+    /// Provider web tools attached to replies.
+    web: WebAccess,
+    /// Standing instructions sent before every reply and with suggestions.
+    instructions: String,
+    engine: Option<ChatEngine>,
+    snapshot: Option<SessionSnapshot>,
+    sessions: Vec<SessionSummary>,
+    message_views: Vec<MessageView>,
+    /// The transcript's rows: one per message, hidden ones drawn empty.
+    scroller: Entity<MessageScrollerState>,
+    /// The outline tick under the pointer, which grows while hovered.
+    outline_hover: Option<usize>,
+    /// The transcript row under the pointer, whose actions show.
+    message_hover: Option<usize>,
+    /// The Conversations list's search, kept so reopening starts empty and focused.
+    history_search: Entity<gpui_kit::component::command::CommandState>,
+    /// The Conversations search field, which filters `history_search`.
+    history_query: Entity<gpui_kit::component::input::InputState>,
+    /// The rename dialog's field, and the conversation it renames.
+    rename_input: Entity<gpui_kit::component::input::InputState>,
+    renaming: Option<SessionId>,
+    /// A conversation whose title is being written again.
+    retitling: Option<SessionId>,
+    /// A brief confirmation, such as "Copied", and its counter, which keys its
+    /// entrance and lets only the latest one hide itself.
+    toast: Option<export::Toast>,
+    toast_task: Option<Task<()>>,
+    /// Whether times use the 24-hour clock, as the system shows them; read each frame.
+    clock_24h: bool,
+    /// Which transcript rows were last drawn in view, for the outline.
+    visible_rows: outline::SharedRows,
+    events_task: Option<Task<()>>,
+    /// Releases streamed text on `reveal::TICK`; only alive while text is held back.
+    reveal_task: Option<Task<()>>,
+    screen: Screen,
+    busy: bool,
+    error: Option<String>,
+    notice: Option<String>,
+    capturing: bool,
+    capture_task: Option<Task<()>>,
+    screen_permission: ScreenPermission,
+    pending_images: Vec<PendingImage>,
+    /// Long pasted or dropped text, sent ahead of what is typed.
+    pending_texts: Vec<PendingText>,
+    queued_edit: Option<QueuedEdit>,
+    dictation: Dictation,
+    suggestions: Suggestions,
+    chat_context: ChatContextEditor,
+    /// Whether the composer's text was empty at the last check, so the view
+    /// redraws (for the send button) only when that changes, not per keystroke.
+    draft_empty: bool,
+}
+
+impl EventEmitter<ChatEvent> for ChatView {}
+
+impl ChatView {
+    pub(crate) fn refresh_layout(&mut self, cx: &mut Context<Self>) {
+        self.scroller
+            .update(cx, |scroller, cx| scroller.remeasure(cx));
+        cx.notify();
+    }
+
+    /// The transcript's scroll state, which follows new text until the reader
+    /// scrolls up. Scrolling redraws the view, so the outline tracks the turn read.
+    fn new_scroller(count: usize, cx: &mut Context<Self>) -> Entity<MessageScrollerState> {
+        let scroller = cx.new(|cx| MessageScrollerState::new(count, cx));
+        cx.observe(&scroller, |_, _, cx| cx.notify()).detach();
+
+        scroller
+    }
+
+    pub(crate) fn new(
+        path: Option<PathBuf>,
+        connections: Connections,
+        runtime: Handle,
+        settings: &Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        favicons::install(runtime.clone(), cx);
+        let input =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder(suggestion::PLACEHOLDER));
+        let dictation = Dictation::new(cx.new(SpeechState::new), &input, window, cx);
+        let scroller = Self::new_scroller(0, cx);
+        let (history_search, history_query, rename_input) = history::new_state(window, cx);
+        let mut view = Self {
+            input,
+            send_mode: settings.send_mode,
+            selection: settings.model_selection.clone(),
+            model_choices: ModelChoices {
+                favorites: settings.favorite_models.clone(),
+                disabled: settings.disabled_providers.clone(),
+            },
+            fast_models: FastModels(settings.fast_models.clone()),
+            composer_mode: settings.composer_mode,
+            compact_at_percent: settings.compact_at_percent,
+            web: web_access(settings.web_search),
+            instructions: settings.instructions.clone(),
+            engine: None,
+            snapshot: None,
+            sessions: Vec::new(),
+            message_views: Vec::new(),
+            scroller,
+            outline_hover: None,
+            message_hover: None,
+            history_search,
+            history_query,
+            rename_input,
+            renaming: None,
+            retitling: None,
+            toast: None,
+            toast_task: None,
+            clock_24h: halfstep_macos::uses_24_hour_clock(),
+            visible_rows: outline::SharedRows::default(),
+            events_task: None,
+            reveal_task: None,
+            screen: Screen::Conversation,
+            busy: true,
+            error: None,
+            notice: None,
+            capturing: false,
+            capture_task: None,
+            screen_permission: ScreenPermission::default(),
+            pending_images: Vec::new(),
+            pending_texts: Vec::new(),
+            queued_edit: None,
+            dictation,
+            suggestions: Suggestions::new(
+                settings.suggest_next_message,
+                settings.suggestion_model,
+                Some(suggestion::Source {
+                    connections: connections.clone(),
+                    runtime: runtime.clone(),
+                }),
+            ),
+            chat_context: ChatContextEditor::new(window, cx),
+            draft_empty: true,
+        };
+        // The send button reflects whether there is anything to send; redraw only
+        // when that changes, not on every keystroke.
+        cx.observe(&view.input, |this, input, cx| {
+            let empty = input.read(cx).value().trim().is_empty();
+            if empty != this.draft_empty {
+                this.draft_empty = empty;
+                cx.notify();
+            }
+        })
+        .detach();
+        view.open_history(path, connections, runtime, cx);
+
+        view
+    }
+
+    fn open_history(
+        &mut self,
+        path: Option<PathBuf>,
+        connections: Connections,
+        runtime: Handle,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = path else {
+            self.busy = false;
+            self.error =
+                Some("The local conversation storage directory is unavailable.".to_owned());
+
+            return;
+        };
+        let compact_at_percent = self.compact_at_percent;
+        let web = self.web;
+        let instructions = self.instructions.clone();
+        let fast_models = self.fast_models.0.clone();
+        self.events_task = Some(cx.spawn(async move |view, cx| {
+            let result = async {
+                let config = EngineConfig {
+                    compact_at_percent,
+                    web,
+                    ..EngineConfig::default()
+                };
+                let engine =
+                    ChatEngine::open_with_config(path, Arc::new(connections), &runtime, config)
+                        .await?;
+                engine.set_instructions(instructions).await?;
+                engine.set_fast_models(fast_models).await?;
+                let events = engine.subscribe().await?;
+                let sessions = engine.list_sessions().await?;
+                let snapshot = match sessions.first() {
+                    Some(session) => engine.session(session.id).await?,
+                    None => engine.create_session("New conversation".to_owned()).await?,
+                };
+
+                Ok::<_, ChatError>((engine, events, sessions, snapshot))
+            }
+            .await;
+            let (engine, events, sessions, snapshot) = match result {
+                Ok(ready) => ready,
+                Err(error) => {
+                    let _ = view.update(cx, |this, cx| {
+                        this.busy = false;
+                        this.error = Some(error.to_string());
+                        cx.notify();
+                    });
+
+                    return;
+                }
+            };
+            if view
+                .update(cx, |this, cx| {
+                    this.engine = Some(engine);
+                    this.sessions = sessions;
+                    this.busy = false;
+                    this.apply_snapshot(snapshot, cx);
+                })
+                .is_err()
+            {
+                return;
+            }
+
+            while let Ok(event) = events.recv().await {
+                if view
+                    .update(cx, |this, cx| this.handle_event(event, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn set_send_mode(&mut self, mode: SendMode, cx: &mut Context<Self>) {
+        self.send_mode = mode;
+        cx.notify();
+    }
+
+    /// Summarizes earlier messages once a request fills `percent` of the model's context.
+    pub(crate) fn set_compact_at_percent(&mut self, percent: u8, cx: &mut Context<Self>) {
+        self.compact_at_percent = percent;
+
+        if let Some(engine) = self.engine.clone() {
+            cx.spawn(async move |view, cx| {
+                if let Err(error) = engine.set_compact_at_percent(percent).await {
+                    let _ = view.update(cx, |this, cx| {
+                        this.error = Some(error.to_string());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+
+        cx.notify();
+    }
+
+    /// Lets replies use the provider's own web search and page reading, from the next reply.
+    pub(crate) fn set_web_search(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let web = web_access(enabled);
+        self.web = web;
+
+        if let Some(engine) = self.engine.clone() {
+            cx.spawn(async move |view, cx| {
+                if let Err(error) = engine.set_web(web).await {
+                    let _ = view.update(cx, |this, cx| {
+                        this.error = Some(error.to_string());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// Sends `text` before every later reply in every conversation, and with suggestions.
+    pub(crate) fn set_instructions(&mut self, text: String, cx: &mut Context<Self>) {
+        self.instructions.clone_from(&text);
+
+        if let Some(engine) = self.engine.clone() {
+            cx.spawn(async move |view, cx| {
+                if let Err(error) = engine.set_instructions(text).await {
+                    let _ = view.update(cx, |this, cx| {
+                        this.error = Some(error.to_string());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn engine(&self) -> Option<ChatEngine> {
+        self.engine.clone()
+    }
+
+    pub(crate) fn pause_for_connection_change(
+        &mut self,
+        reply: async_channel::Sender<Result<(), String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = self.engine.clone();
+        let id = self
+            .snapshot
+            .as_ref()
+            .filter(|session| has_unfinished_work(session))
+            .map(|session| session.id);
+        cx.spawn(async move |_, _| {
+            let result = match (engine, id) {
+                (Some(engine), Some(id)) => engine
+                    .stop(id)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string()),
+                _ => Ok(()),
+            };
+            let _ = reply.send(result).await;
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_selection(
+        &mut self,
+        selection: Option<ModelSelection>,
+        cx: &mut Context<Self>,
+    ) {
+        self.selection = selection;
+        cx.notify();
+    }
+
+    pub(crate) fn set_model_choices(&mut self, choices: ModelChoices, cx: &mut Context<Self>) {
+        self.model_choices = choices;
+        cx.notify();
+    }
+
+    /// Turns fast mode on or off for the current model, from its next reply.
+    fn toggle_fast_mode(&mut self, cx: &mut Context<Self>) {
+        let Some(selection) = self.selection.clone() else {
+            return;
+        };
+        let on = !self.fast_models.is_on(&selection);
+        self.fast_models.set(&selection, on);
+        cx.emit(ChatEvent::FastModelsChanged(self.fast_models.clone()));
+
+        if let Some(engine) = self.engine.clone() {
+            let models = self.fast_models.0.clone();
+            cx.spawn(async move |view, cx| {
+                if let Err(error) = engine.set_fast_models(models).await {
+                    let _ = view.update(cx, |this, cx| {
+                        this.error = Some(error.to_string());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+
+        cx.notify();
+    }
+
+    fn pick_model(&mut self, selection: ModelSelection, cx: &mut Context<Self>) {
+        self.selection = Some(selection.clone());
+        self.error = None;
+        cx.emit(ChatEvent::ModelPicked(selection));
+        cx.notify();
+    }
+
+    fn model_menu(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let groups = self.model_choices.menu_groups(self.selection.as_ref());
+        let current = self.selection.clone();
+        let picker = cx.weak_entity();
+        let manager = cx.weak_entity();
+        let on_pick = Rc::new(move |selection, _: &mut Window, cx: &mut App| {
+            let _ = picker.update(cx, |this, cx| this.pick_model(selection, cx));
+        });
+        let on_manage = Rc::new(move |_: &mut Window, cx: &mut App| {
+            let _ = manager.update(cx, |_, cx| cx.emit(ChatEvent::OpenConnections));
+        });
+
+        move |menu, _, _| {
+            model_picker::build_menu(
+                menu,
+                &groups,
+                current.as_ref(),
+                on_pick.clone(),
+                on_manage.clone(),
+            )
+        }
+    }
+
+    pub(crate) fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.screen, Screen::Conversation) {
+            self.input.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    fn handle_event(&mut self, event: EngineEvent, cx: &mut Context<Self>) {
+        match event {
+            EngineEvent::SessionChanged(snapshot) => {
+                self.update_summary(&snapshot);
+                if self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|current| current.id == snapshot.id)
+                {
+                    let before = self
+                        .snapshot
+                        .as_ref()
+                        .and_then(halfstep_core::suggestion_anchor);
+                    self.offer_suggestion(before, &snapshot);
+                    self.apply_snapshot(snapshot, cx);
+                }
+            }
+            EngineEvent::SessionDeleted(id) => {
+                self.sessions.retain(|session| session.id != id);
+                if self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|current| current.id == id)
+                {
+                    self.snapshot = None;
+                    self.message_views.clear();
+                    self.scroller
+                        .update(cx, |scroller, cx| scroller.reset(0, cx));
+                }
+            }
+            EngineEvent::StorageFailed(error) => self.error = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn update_summary(&mut self, snapshot: &SessionSnapshot) {
+        let summary = SessionSummary {
+            id: snapshot.id,
+            title: snapshot.title.clone(),
+            updated_at_ms: snapshot.updated_at_ms,
+            paused: snapshot.paused,
+            pending_count: snapshot.pending.len(),
+        };
+        match self
+            .sessions
+            .iter_mut()
+            .find(|session| session.id == snapshot.id)
+        {
+            Some(existing) => *existing = summary,
+            None => self.sessions.push(summary),
+        }
+        self.sessions
+            .sort_by_key(|session| std::cmp::Reverse(session.updated_at_ms));
+    }
+
+    fn apply_snapshot(&mut self, snapshot: SessionSnapshot, cx: &mut Context<Self>) {
+        let switched = self
+            .snapshot
+            .as_ref()
+            .is_none_or(|current| current.id != snapshot.id);
+        if switched {
+            self.message_views.clear();
+            self.outline_hover = None;
+            self.message_hover = None;
+            self.visible_rows.borrow_mut().forget_overflow();
+            self.scroller
+                .update(cx, |scroller, cx| scroller.reset(0, cx));
+        }
+        // Withdrawn queued messages leave the transcript; rebuild from the first change.
+        let retained = self
+            .message_views
+            .iter()
+            .zip(&snapshot.messages)
+            .take_while(|(view, message)| view.id == message.id)
+            .count();
+        if retained < self.message_views.len() {
+            let removed = self.message_views.len() - retained;
+            self.message_views.truncate(retained);
+            self.scroller.update(cx, |scroller, cx| {
+                scroller.splice(retained..retained + removed, 0, cx)
+            });
+        }
+        let previous_count = self.message_views.len();
+
+        let mut reveal = false;
+
+        for (index, message) in snapshot.messages.iter().enumerate() {
+            let visible = in_transcript(&snapshot, message);
+            if let Some(view) = self.message_views.get_mut(index) {
+                // A message leaving the tray, or a reply hidden when stopped empty,
+                // changes height without changing text.
+                if view.visible != visible {
+                    view.visible = visible;
+                    self.scroller
+                        .update(cx, |scroller, cx| scroller.splice(index..index + 1, 1, cx));
+                }
+                // A reply that stops or fails gains its note without new text.
+                let restated = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|session| session.messages.get(index))
+                    .is_some_and(|previous| {
+                        previous.id == message.id && previous.status != message.status
+                    });
+                if restated {
+                    self.scroller.update(cx, |scroller, cx| {
+                        scroller.remeasure_items(index..index + 1, cx)
+                    });
+                }
+                if view.id != message.id || view.content == message.content {
+                    view.revealing &= paces(message);
+                    continue;
+                }
+
+                // A finished reply drains what is held; Stop and failure show it at once.
+                let extends = message.content.starts_with(&view.content);
+                let draining = view.revealing && message.status == MessageStatus::Complete;
+                if extends && (paces(message) || draining) {
+                    view.revealing = true;
+                    reveal = true;
+                    continue;
+                }
+
+                view.revealing = false;
+                view.show(
+                    &message.content,
+                    message.status == MessageStatus::Streaming,
+                    cx,
+                );
+                // Unlike a splice, this keeps a reader scrolled inside the message in place.
+                self.scroller.update(cx, |scroller, cx| {
+                    scroller.remeasure_items(index..index + 1, cx)
+                });
+            } else {
+                // A reply that starts streaming here is revealed from its first word; one
+                // already under way when its conversation opens shows what has arrived.
+                let revealing = paces(message);
+                let shown = if revealing && !switched {
+                    ""
+                } else {
+                    message.content.as_str()
+                };
+                reveal |= revealing;
+                let owner = cx.weak_entity();
+                let more = message.status == MessageStatus::Streaming || revealing;
+                self.message_views.push(MessageView {
+                    revealing,
+                    appeared: (!switched).then(std::time::Instant::now),
+                    code_blocks: CodeBlocks::new(move |cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.scroller.update(cx, |scroller, cx| {
+                                scroller.remeasure_items(index..index + 1, cx)
+                            });
+                            cx.notify();
+                        });
+                    }),
+                    ..MessageView::new(message.id, visible, shown, more, cx)
+                });
+            }
+        }
+
+        let added = self.message_views.len() - previous_count;
+        self.scroller.update(cx, |scroller, cx| {
+            scroller.splice(previous_count..previous_count, added, cx)
+        });
+        self.update_summary(&snapshot);
+        self.snapshot = Some(snapshot);
+        if reveal {
+            self.start_reveal(cx);
+        }
+        if switched {
+            self.scroller
+                .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+        }
+        cx.notify();
+    }
+
+    /// Starts the release ticker unless it is running; it stops itself once nothing
+    /// received is held back, so an idle conversation has no timer.
+    fn start_reveal(&mut self, cx: &mut Context<Self>) {
+        if self.reveal_task.is_some() {
+            return;
+        }
+
+        let executor = cx.background_executor().clone();
+        self.reveal_task = Some(cx.spawn(async move |view, cx| {
+            let mut last = executor.now();
+            loop {
+                executor.timer(reveal::TICK).await;
+                let now = executor.now();
+                let elapsed = now.saturating_duration_since(last);
+                last = now;
+
+                let more = view.update(cx, |this, cx| {
+                    let more = this.advance_reveal(elapsed, cx);
+                    if !more {
+                        this.reveal_task = None;
+                    }
+
+                    more
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Releases the text due after `elapsed`. Returns whether more is already waiting.
+    fn advance_reveal(&mut self, elapsed: Duration, cx: &mut Context<Self>) -> bool {
+        let Some(session) = &self.snapshot else {
+            return false;
+        };
+        let scroller = self.scroller.clone();
+        let mut waiting = false;
+        let mut changed = false;
+
+        for (index, view) in self.message_views.iter_mut().enumerate() {
+            if !view.revealing {
+                continue;
+            }
+            let Some(message) = session
+                .messages
+                .get(index)
+                .filter(|message| message.id == view.id)
+            else {
+                view.revealing = false;
+                continue;
+            };
+
+            let streaming = message.status == MessageStatus::Streaming;
+            let shown = view.content.len();
+            let end = reveal::next_end(&message.content, shown, streaming, elapsed);
+            let mut resized = end > shown;
+            if resized {
+                view.show(
+                    &message.content[..end],
+                    streaming || end < message.content.len(),
+                    cx,
+                );
+            }
+
+            if !streaming && end == message.content.len() {
+                view.revealing = false;
+                changed = true;
+            }
+
+            let stable = reveal::stable_end(&message.content, streaming);
+            // With nothing more to release, an unfinished table or diagram is what waits.
+            let held = (view.revealing && stable <= end)
+                .then(|| reveal::held_block(&message.content, end))
+                .flatten();
+            if held != view.held {
+                view.held = held;
+                resized = true;
+            }
+            if resized {
+                scroller.update(cx, |scroller, cx| {
+                    scroller.remeasure_items(index..index + 1, cx)
+                });
+                changed = true;
+            }
+            waiting |= view.revealing && stable > end;
+        }
+        if changed {
+            cx.notify();
+        }
+
+        waiting
+    }
+
+    /// Whether a reply, or the summary written before one, is in progress and can be stopped.
+    /// The date shown above a message: on the first message the transcript shows,
+    /// and on the first of each later day.
+    fn day_marker(&self, session: &SessionSnapshot, index: usize) -> Option<String> {
+        let message = session.messages.get(index)?;
+        let at = halfstep_macos::local_time(message.created_at_ms);
+        let previous = session.messages[..index]
+            .iter()
+            .rev()
+            .find(|earlier| in_transcript(session, earlier));
+        if previous.is_some_and(|earlier| {
+            timestamps::same_day(halfstep_macos::local_time(earlier.created_at_ms), at)
+        }) {
+            return None;
+        }
+
+        Some(timestamps::day_label(
+            at,
+            halfstep_macos::local_time(now_ms()),
+        ))
+    }
+
+    fn is_streaming(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|session| {
+            session.compacting
+                || session
+                    .runs
+                    .iter()
+                    .any(|run| run.status == RunStatus::Running)
+        })
+    }
+
+    fn is_compacting(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|session| session.compacting)
+    }
+
+    fn is_paused(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|session| session.paused)
+    }
+
+    fn reply_state(&self) -> ReplyState {
+        let waiting = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|session| !session.pending.is_empty());
+
+        if self.is_streaming() || waiting {
+            ReplyState::Working
+        } else {
+            ReplyState::Idle
+        }
+    }
+
+    /// What Return does while a reply runs; the other mode stays on the alternate
+    /// chord. Chosen in Settings.
+    pub(crate) fn set_composer_mode(&mut self, mode: ComposerMode, cx: &mut Context<Self>) {
+        self.composer_mode = mode;
+        cx.notify();
+    }
+
+    /// Sends the composer text with the mode the chord stands for.
+    pub(crate) fn submit(&mut self, role: ChordRole, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = match composer_keys::role_action(role, self.composer_mode, self.reply_state()) {
+            ComposerAction::Newline => return,
+            ComposerAction::Send => InputMode::from(self.composer_mode),
+            ComposerAction::Queue => InputMode::Queue,
+            ComposerAction::Steer => InputMode::Steer,
+        };
+        if self.busy || self.capturing {
+            return;
+        }
+        let text = self.input.read(cx).value().to_string();
+        if text.trim().is_empty() && self.pending_images.is_empty() && self.pending_texts.is_empty()
+        {
+            return;
+        }
+        let Some(selection) = self.selection.clone() else {
+            self.error = Some("Choose a connected account and model before sending.".to_owned());
+            cx.emit(ChatEvent::OpenConnections);
+            cx.notify();
+
+            return;
+        };
+        let (Some(engine), Some(session)) = (self.engine.clone(), self.snapshot.as_ref()) else {
+            return;
+        };
+        let session_id = session.id;
+        let images = self
+            .pending_images
+            .iter()
+            .map(|image| image.input.clone())
+            .collect();
+        let typed = if text.trim().is_empty() { "" } else { &text };
+        let content = compose_message(
+            self.pending_texts
+                .iter()
+                .map(|draft| (draft.name.as_str(), draft.text.as_str())),
+            typed,
+        );
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = engine
+                .submit_with_images(session_id, content, mode, selection, images)
+                .await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(_) => {
+                        this.pending_images.clear();
+                        this.pending_texts.clear();
+                        if this.input.read(cx).value().as_ref() == text {
+                            this.input
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                        }
+                        this.scroller
+                            .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn session_command(
+        &mut self,
+        operation: impl Future<Output = Result<SessionSnapshot, ChatError>> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.error = None;
+        cx.spawn(async move |view, cx| {
+            if let Err(error) = operation.await {
+                let _ = view.update(cx, |this, cx| {
+                    this.error = Some(error.to_string());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
+        let (Some(engine), Some(session)) = (self.engine.clone(), self.snapshot.as_ref()) else {
+            return;
+        };
+        let id = session.id;
+        if !has_unfinished_work(session) {
+            return;
+        }
+        self.session_command(async move { engine.stop(id).await }, cx);
+    }
+
+    fn resume(&mut self, cx: &mut Context<Self>) {
+        let Some(selection) = self.selection.clone() else {
+            self.error = Some("Choose an account and model before resuming.".to_owned());
+            cx.emit(ChatEvent::OpenConnections);
+            cx.notify();
+
+            return;
+        };
+        let (Some(engine), Some(session)) = (self.engine.clone(), self.snapshot.as_ref()) else {
+            return;
+        };
+        let id = session.id;
+        self.session_command(
+            async move { engine.resume_with_selection(id, selection).await },
+            cx,
+        );
+    }
+
+    fn steer_now(&mut self, message: MessageId, cx: &mut Context<Self>) {
+        let (Some(engine), Some(session)) = (self.engine.clone(), self.snapshot.as_ref()) else {
+            return;
+        };
+        let id = session.id;
+        self.session_command(async move { engine.steer_now(id, message).await }, cx);
+    }
+
+    fn remove_queued(&mut self, message: MessageId, cx: &mut Context<Self>) {
+        let (Some(engine), Some(session)) = (self.engine.clone(), self.snapshot.as_ref()) else {
+            return;
+        };
+        let id = session.id;
+        // Removing the row being edited also ends its hold in the engine.
+        if self
+            .queued_edit
+            .as_ref()
+            .is_some_and(|edit| edit.message() == message)
+        {
+            self.queued_edit = None;
+        }
+        self.session_command(async move { engine.remove_queued(id, message).await }, cx);
+    }
+
+    /// Unpins every source of one pinned text, so duplicates leave together.
+    fn unpin(&mut self, sources: Vec<MessageId>, cx: &mut Context<Self>) {
+        let (Some(engine), Some(session)) = (self.engine.clone(), self.snapshot.as_ref()) else {
+            return;
+        };
+        let id = session.id;
+        self.session_command(
+            async move {
+                let mut latest = engine.session(id).await?;
+
+                for source in sources {
+                    latest = engine.unpin(id, source).await?;
+                }
+
+                Ok(latest)
+            },
+            cx,
+        );
+    }
+
+    fn new_conversation(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        self.cancel_queued_edit(cx);
+        // An open conversation with nothing in it is already a new one.
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|session| session.messages.is_empty() && session.pending.is_empty())
+        {
+            self.screen = Screen::Conversation;
+            cx.notify();
+
+            return;
+        }
+        self.busy = true;
+        cx.spawn(async move |view, cx| {
+            let result = engine.create_session(history::UNTITLED.to_owned()).await;
+            let _ = view.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(snapshot) => {
+                        this.screen = Screen::Conversation;
+                        this.error = None;
+                        this.notice = None;
+                        this.apply_snapshot(snapshot, cx);
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn select_conversation(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        self.cancel_queued_edit(cx);
+        let previous = self
+            .snapshot
+            .as_ref()
+            .filter(|session| has_unfinished_work(session))
+            .map(|session| session.id);
+        self.busy = true;
+        cx.spawn(async move |view, cx| {
+            let result = async {
+                if let Some(previous) = previous.filter(|previous| *previous != id) {
+                    engine.stop(previous).await?;
+                }
+
+                engine.session(id).await
+            }
+            .await;
+            let _ = view.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(snapshot) => {
+                        this.screen = Screen::Conversation;
+                        this.error = None;
+                        this.notice = None;
+                        this.apply_snapshot(snapshot, cx);
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn delete_conversation(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        self.cancel_queued_edit(cx);
+        let selected = self.snapshot.as_ref().map(|session| session.id);
+        self.busy = true;
+        cx.spawn(async move |view, cx| {
+            let result = async {
+                engine.delete_session(id).await?;
+                let sessions = engine.list_sessions().await?;
+                let replacement = if selected == Some(id) {
+                    Some(match sessions.first() {
+                        Some(session) => engine.session(session.id).await?,
+                        None => engine.create_session("New conversation".to_owned()).await?,
+                    })
+                } else {
+                    None
+                };
+
+                Ok::<_, ChatError>((sessions, replacement))
+            }
+            .await;
+            let _ = view.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok((sessions, replacement)) => {
+                        this.sessions = sessions;
+                        if let Some(snapshot) = replacement {
+                            this.apply_snapshot(snapshot, cx);
+                        }
+                        this.screen = Screen::History;
+                        this.error = None;
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn capture_screen(&mut self, cx: &mut Context<Self>) {
+        if self.capturing || self.busy || self.pending_images.len() >= MAX_IMAGES_PER_MESSAGE {
+            return;
+        }
+        self.capturing = true;
+        self.error = None;
+        if !self.screen_permission.is_verifying() {
+            self.notice = Some("Capturing the main display once…".to_owned());
+        }
+        self.capture_task = Some(cx.spawn(async move |view, cx| {
+            let result = halfstep_macos::capture_main_display().await;
+            let _ = view.update(cx, |this, cx| {
+                this.capturing = false;
+                this.notice = None;
+                match result {
+                    Ok(capture) => {
+                        this.screen_permission.captured();
+                        this.pending_images
+                            .push(PendingImage::from_capture(capture));
+                    }
+                    Err(halfstep_macos::CaptureError::PermissionDenied) => {
+                        this.screen_permission.denied()
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Returns from Conversations or the context view to the conversation.
+    pub(crate) fn back_to_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.screen = Screen::Conversation;
+        self.focus_input(window, cx);
+        cx.notify();
+    }
+
+    /// The conversation's part of the panel header, which shares one row with the
+    /// logo and the window buttons: the screen's title, a way back from the other
+    /// screens, and the conversation's buttons.
+    pub(crate) fn header(&self, cx: &mut Context<Self>) -> ChatHeader {
+        let metrics = UiMetrics::read(cx);
+        let title = match self.screen {
+            Screen::Conversation => self
+                .snapshot
+                .as_ref()
+                .map_or("Conversation", |session| session.title.as_str()),
+            Screen::History | Screen::ConfirmDelete(_) => "Conversations",
+            Screen::Context => "Conversation context",
+        };
+        // No back button moves the title: the button that opened a screen stays
+        // selected on it, and a second click in the same place goes back, as the
+        // Settings button does. Escape goes back too.
+        let in_history = matches!(self.screen, Screen::History | Screen::ConfirmDelete(_));
+        let in_context = matches!(self.screen, Screen::Context);
+        let actions = h_flex()
+            .debug_selector(|| "chat-header-actions".to_owned())
+            .flex_shrink_0()
+            .gap(metrics.text(4.))
+            .child(
+                icon_button(
+                    "history",
+                    assets::IconName::Clock,
+                    if in_history {
+                        "Back to conversation"
+                    } else {
+                        "Conversations"
+                    },
+                )
+                .selected(in_history)
+                .disabled(self.busy)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if in_history {
+                        this.back_to_conversation(window, cx);
+                    } else {
+                        this.show_history(window, cx);
+                    }
+                })),
+            )
+            .child(
+                icon_button(
+                    "new-conversation",
+                    assets::IconName::SquarePen,
+                    "New conversation",
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(|this, _, _, cx| this.new_conversation(cx))),
+            )
+            .child(
+                div()
+                    .relative()
+                    .child(
+                        icon_button(
+                            "context",
+                            assets::IconName::ListTree,
+                            if in_context {
+                                "Back to conversation"
+                            } else {
+                                "Inspect conversation context"
+                            },
+                        )
+                        .selected(in_context)
+                        .disabled(self.snapshot.is_none())
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if in_context {
+                                    this.back_to_conversation(window, cx);
+                                } else {
+                                    this.cancel_queued_edit(cx);
+                                    this.open_context(window, cx);
+                                }
+                            },
+                        )),
+                    )
+                    // A dot on the button says this conversation has chat context.
+                    .when(self.has_chat_context(), |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top(metrics.spacing(3.))
+                                .right(metrics.spacing(3.))
+                                .size(metrics.spacing(6.))
+                                .rounded_full()
+                                .bg(cx.theme().primary),
+                        )
+                    }),
+            )
+            .into_any_element();
+
+        ChatHeader {
+            title: SharedString::from(title.to_owned()),
+            back: None,
+            actions,
+        }
+    }
+
+    /// One transcript row, laid out like a messaging app: what you sent in a
+    /// bubble at the trailing edge, replies as plain text across the column.
+    fn render_message(
+        &self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let metrics = UiMetrics::read(cx);
+        let Some(session) = &self.snapshot else {
+            return div().into_any_element();
+        };
+        let message = &session.messages[index];
+        if !in_transcript(session, message) {
+            return div().into_any_element();
+        }
+        let user = message.role == Role::User;
+        // A finished reply still draining held text reads as writing until it is all shown.
+        let writing =
+            message.status == MessageStatus::Streaming || self.message_views[index].revealing;
+        let held = self.message_views[index]
+            .held
+            .filter(|_| self.message_views[index].revealing);
+        // Before the first word shows, the reply shows a shimmering placeholder instead.
+        // Words can arrive before they show: the reveal releases them gradually and
+        // Kit parses Markdown off the main thread. Until the first parse lands the
+        // text view is empty, and swapping the placeholder for it then would
+        // collapse the row for a frame and jolt the transcript.
+        let thinking = message.role == Role::Assistant
+            && (message.status == MessageStatus::Streaming && message.content.is_empty()
+                || writing
+                    && held.is_none()
+                    && self.message_views[index]
+                        .text
+                        .read(cx)
+                        .rendered_text()
+                        .is_empty());
+        let run = message
+            .run_id
+            .and_then(|id| session.runs.iter().rfind(|run| run.id == id));
+        // A provider-run search or page read under way replaces "Thinking…", or
+        // follows the text written so far.
+        let web_step = run
+            .filter(|_| message.status == MessageStatus::Streaming)
+            .and_then(|run| run.web_activity.as_ref())
+            .map(web::status);
+        let cited = run
+            .filter(|run| message.role == Role::Assistant && !run.sources.is_empty())
+            .map(|run| run.sources.as_slice());
+        let sources =
+            cited.and_then(|cited| web::sources(index, cited, &message.content, metrics, cx));
+        let citations = cited.map(|cited| web::Citations::new(index, cited));
+        let note = match (message.role, message.status) {
+            (Role::System, _) => Some("System message"),
+            (Role::Assistant, MessageStatus::Interrupted) => Some("Stopped"),
+            (Role::Assistant, MessageStatus::Failed) => Some("Failed"),
+            _ => None,
+        };
+        let alignment = if user {
+            MessageAlignment::End
+        } else {
+            MessageAlignment::Start
+        };
+        // Attached text shows as cards, and each card's preview copies its own text.
+        let parts = split_message(&message.content);
+        let text_to_copy = parts.typed.to_owned();
+        let link_owner = cx.weak_entity();
+        let gap = metrics.spacing(8.);
+        // Chat text, in a bubble or not, is set like the rest of the interface.
+        let font_size = px(metrics.body_font_size);
+        let line_height = px(metrics.body_line_height);
+
+        let text = (!parts.typed.is_empty()).then(|| {
+            TextView::new(&self.message_views[index].text)
+                .plugin(self.message_views[index].code_blocks.clone())
+                .when_some(citations, |text, citations| text.plugin(citations))
+                .selectable(true)
+                .stream_fade(true)
+                .on_link_click(move |link, _, _, cx| {
+                    if let Some(url) = conversation_web_link(link.as_ref()) {
+                        cx.open_url(url.as_str());
+                    } else {
+                        let _ = link_owner.update(cx, |this, cx| {
+                            this.notice = Some(
+                                "Only valid HTTP and HTTPS links can be opened from a conversation."
+                                    .to_owned(),
+                            );
+                            cx.notify();
+                        });
+                    }
+                })
+                .style(TextViewStyle::default().heading_font_size(move |level, _| {
+                    metrics.text(match level {
+                        1 => 21.,
+                        2 => 18.,
+                        _ => 15.,
+                    })
+                }))
+        });
+        // A sent bubble hugs its text, but a code block fills its parent, so a bubble
+        // with code takes the full width.
+        let has_code = user && has_fenced_code(parts.typed);
+        // A message that is only code shows the code block as its bubble, without a
+        // second box around it.
+        let only_code = user && is_only_fenced_code(parts.typed);
+        let body = text.map(|text| {
+            let surface = if user && !only_code {
+                BubbleContent::new()
+                    .px(metrics.spacing(14.))
+                    .py(metrics.spacing(9.))
+            } else {
+                BubbleContent::new()
+            };
+
+            Bubble::new()
+                .with_variant(if user && !only_code {
+                    BubbleVariant::Secondary
+                } else {
+                    BubbleVariant::Ghost
+                })
+                // The sent column below caps the width; the bubble fills up to it.
+                .max_w_full()
+                .when(has_code, |bubble| bubble.w_full())
+                .content(surface.text_size(font_size).line_height(line_height))
+                .child(
+                    div()
+                        .debug_selector(move || format!("message-{index}-body"))
+                        .when(has_code, |body| body.w_full())
+                        .child(text),
+                )
+        });
+        // Attachments lead what you sent, as they do in the composer, and follow a reply.
+        let images = self.render_message_attachments(
+            session.id,
+            message.id,
+            &message.images,
+            &parts.attachments,
+            cx,
+        );
+        let (leading_images, trailing_images) = if user { (images, None) } else { (None, images) };
+
+        // Copy and the time fade in while the pointer is over the message, never
+        // while a reply is still being written; their row is always laid out, so
+        // nothing shifts. A message with a status note, such as Stopped, keeps them
+        // shown beside it, since there is something to act on.
+        let reveal = transition(
+            ElementId::from(("message-actions", index)),
+            if (self.message_hover == Some(index) || note.is_some()) && !writing {
+                1.
+            } else {
+                0.
+            },
+            Transition::new(ACTIONS_FADE).ease(ui_kit::ease_out()),
+            window,
+            cx,
+        );
+        let sent_at = timestamps::message_time(
+            halfstep_macos::local_time(message.created_at_ms),
+            halfstep_macos::local_time(now_ms()),
+            self.clock_24h,
+        );
+        let time = div()
+            .debug_selector(move || format!("message-{index}-time"))
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(sent_at);
+        let copy = (!parts.typed.is_empty()).then(|| {
+            ui_kit::copy_button(("copy", index), "Copy message", "Copied", move |_| {
+                text_to_copy.clone()
+            })
+        });
+        // The time sits on the outer side, away from the text, as the bubble does.
+        let hover_actions = h_flex()
+            .gap(metrics.spacing(6.))
+            .opacity(reveal)
+            .map(|row| {
+                if user {
+                    row.child(time).children(copy)
+                } else {
+                    row.children(copy).child(time)
+                }
+            });
+        // As tall as the copy button even before a reply has text to copy, so the
+        // row does not grow, and the transcript jump, when its first words arrive.
+        // The note leads, so it starts where the text does.
+        let actions = h_flex()
+            .min_h(ui_kit::icon_button_size(metrics))
+            .gap(metrics.spacing(6.))
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .when_some(note, |this, note| {
+                this.child(
+                    div()
+                        .debug_selector(move || format!("message-{index}-note"))
+                        .child(note),
+                )
+            })
+            .child(hover_actions);
+        let (column, reply_actions) = if user {
+            let sent = v_flex()
+                .max_w(relative(0.8))
+                // The column hugs its bubble; with code it takes its full share, or
+                // the bubble's full width would resolve against nothing.
+                .when(has_code, |sent| sent.w(relative(0.8)))
+                .min_w_0()
+                .items_end()
+                .gap(metrics.spacing(4.))
+                .children(leading_images)
+                .children(body)
+                .child(actions);
+
+            (sent, None)
+        } else {
+            let reply = v_flex()
+                .w_full()
+                .gap(gap)
+                .children(body)
+                .children(trailing_images)
+                .children(sources);
+
+            (reply, Some(actions))
+        };
+
+        let status = |id: &'static str, label: String| {
+            let selector = format!("message-{index}-{id}");
+
+            div().debug_selector(move || selector.clone()).child(
+                Marker::new()
+                    .id((id, index))
+                    .role(gpui_kit::Role::Status)
+                    .loading(true)
+                    .with_loading_style(MarkerLoadingStyle::Shimmer)
+                    .text_size(font_size)
+                    .line_height(line_height)
+                    .content(MarkerContent::new().text(label)),
+            )
+        };
+        let content = MessageContent::new()
+            .gap(gap)
+            .when(thinking, |this| {
+                let label = web_step.clone().unwrap_or_else(|| "Thinking…".to_owned());
+
+                this.child(status("thinking", label))
+            })
+            // A reply still thinking has nothing else to show yet.
+            .when(!thinking, |this| {
+                this.child(column)
+                    .when_some(held, |this, held| {
+                        this.child(status("held", held.label().to_owned()))
+                    })
+                    .when_some(web_step, |this, label| {
+                        this.child(status("web-step", label))
+                    })
+            });
+        let footer =
+            reply_actions.map(|actions| MessageFooter::new().content_inset(false).child(actions));
+
+        // A conversation opens with when it started, and a new day gets its own
+        // marker, the way chat apps date a transcript.
+        // A centered divider names the day only; each message's time is in its
+        // footer. Kit's labeled Separator paints an opaque box behind its label,
+        // which would show as a block on the glass panel.
+        let day_marker = self.day_marker(session, index).map(|label| {
+            let rule = || div().flex_1().h(px(1.)).bg(cx.theme().border);
+
+            h_flex()
+                .debug_selector(move || format!("message-{index}-day"))
+                .id(("day", index))
+                .role(gpui_kit::Role::Heading)
+                .aria_label(label.clone())
+                .w_full()
+                .items_center()
+                .gap(metrics.spacing(10.))
+                .pt(metrics.spacing(6.))
+                .pb(metrics.spacing(12.))
+                .child(rule())
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(label),
+                )
+                .child(rule())
+        });
+        let entering = self.message_views[index]
+            .appeared
+            .is_some_and(|appeared| appeared.elapsed() < ui_kit::MESSAGE_ENTER);
+        let row = div()
+            .id(("message-row", index))
+            .debug_selector(move || format!("message-{index}"))
+            .relative()
+            .w_full()
+            .py(metrics.spacing(6.))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.hover_message(index, *hovered, cx)
+            }))
+            .child(outline::track_row(self.visible_rows.clone(), index))
+            .children(day_marker)
+            .child(
+                MessageRow::new()
+                    .id(("message", index))
+                    .role(gpui_kit::Role::ListItem)
+                    .alignment(alignment)
+                    .gap(metrics.spacing(4.))
+                    .with_stack_style(StyleRefinement::default().gap(gap))
+                    .content(content)
+                    .when_some(footer, |this, footer| this.footer(footer)),
+            );
+
+        if entering {
+            ui_kit::message_enter(("message-enter", index), row, cx)
+        } else {
+            row.into_any_element()
+        }
+    }
+
+    fn hover_message(&mut self, index: usize, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            self.message_hover = Some(index);
+        } else if self.message_hover == Some(index) {
+            self.message_hover = None;
+        }
+        cx.notify();
+    }
+
+    fn render_conversation(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = UiMetrics::read(cx);
+        let has_messages = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|session| !session.messages.is_empty());
+        let control_size = metrics.control_size();
+        let jump_surface = cx.theme().secondary.opacity(0.94);
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .relative()
+            .overflow_hidden()
+            .child(outline::track_viewport(self.visible_rows.clone()))
+            .when(has_messages, |this| {
+                this.child(
+                    MessageScroller::new(
+                        "transcript",
+                        self.scroller.clone(),
+                        cx.processor(|this, index, window, cx| {
+                            this.render_message(index, window, cx)
+                        }),
+                    )
+                    // No scrollbar: the outline rail moves through the transcript.
+                    .scrollbar(false)
+                    // Each visible row spaces itself, so hidden rows take no room.
+                    .with_list_style(StyleRefinement::default().py_0())
+                    // Text keeps the panel margin; the outline's column is at the trailing edge.
+                    .with_row_style(
+                        StyleRefinement::default()
+                            .pl(outline::transcript_leading(metrics))
+                            .pr(outline::transcript_trailing(metrics))
+                            .pb_0(),
+                    )
+                    // The composer's surface and a shadow, so the button reads as
+                    // floating over the text that scrolls under it.
+                    .with_jump_button_renderer(move |button| {
+                        button
+                            .debug_selector(|| "jump-to-latest".to_owned())
+                            .with_size(control_size)
+                            .bg(jump_surface)
+                            .shadow_sm()
+                    }),
+                )
+            })
+            .children(self.render_outline(window, cx))
+            .child(outline::settle_rows(
+                self.visible_rows.clone(),
+                cx.weak_entity(),
+            ))
+            .when(!has_messages, |this| {
+                this.child(
+                    v_flex()
+                        .size_full()
+                        .justify_center()
+                        .px(metrics.spacing(24.))
+                        .gap(metrics.spacing(12.))
+                        .child(
+                            div()
+                                .text_size(px(24.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(if self.engine.is_none() && self.busy {
+                                    "Opening local history…"
+                                } else {
+                                    "Room for your next thought."
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(
+                                    "Your conversations stay on this Mac until you delete them.",
+                                ),
+                        )
+                        .when(self.selection.is_none(), |this| {
+                            this.child(
+                                div().mt_2().child(
+                                    Button::new("connect-account")
+                                        .outline()
+                                        .with_size(metrics.control_size())
+                                        .label("Connect an account")
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            cx.emit(ChatEvent::OpenConnections)
+                                        })),
+                                ),
+                            )
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_composer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = UiMetrics::read(cx);
+        let attachments = self.render_pending_attachments(cx);
+        let inset = ComposerInset::new(metrics, attachments.is_some());
+        let paste_target = cx.weak_entity();
+        let streaming = self.is_streaming();
+        let paused = self.is_paused();
+        let reply_state = self.reply_state();
+        let tray = self.render_pending_tray(cx);
+        let has_pending = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|session| !session.pending.is_empty());
+        let model = self
+            .selection
+            .as_ref()
+            .map(|selection| {
+                format!(
+                    "{} · {}",
+                    provider_label(selection.provider),
+                    crate::model_names::display_name(selection)
+                )
+            })
+            .unwrap_or_else(|| "Choose a model".to_owned());
+        // The menu groups models by provider, so the label names only the model and
+        // truncates at the space the row leaves it.
+        let model_label = self
+            .selection
+            .as_ref()
+            .map(crate::model_names::display_name)
+            .unwrap_or_else(|| model.clone());
+        let model_menu = self.model_menu(cx);
+        let fast_mode = self.selection.as_ref().and_then(|selection| {
+            let view = cx.weak_entity();
+            model_picker::fast_mode_button(
+                selection,
+                self.fast_models.is_on(selection),
+                move |_, cx| {
+                    let _ = view.update(cx, |this, cx| this.toggle_fast_mode(cx));
+                },
+                cx,
+            )
+        });
+        let mut hint_items = composer_keys::hint(self.send_mode, self.composer_mode);
+        let keys = hint_tooltip(&hint_items, cx);
+        self.suggestion_hint(&mut hint_items, cx);
+        let ghost = self.render_suggestion(cx);
+        let input_label = match self.visible_suggestion(cx) {
+            Some(text) => format!("Message to Halfstep. Suggested: {text}. Tab to accept."),
+            None => "Message to Halfstep".to_owned(),
+        };
+        // The pending tray shows queued messages, so the hint does not count them.
+        let hint = if self.is_compacting() {
+            self.render_key_hint(&[], Some("Summarizing earlier messages to make room…"), cx)
+        } else if paused && has_pending {
+            self.render_key_hint(&hint_items, Some("Paused"), cx)
+        } else {
+            self.render_key_hint(&hint_items, None, cx)
+        };
+        let usage = self
+            .snapshot
+            .as_ref()
+            .map_or_else(ContextUsage::default, |session| {
+                session.context_usage(
+                    self.selection
+                        .as_ref()
+                        .and_then(halfstep_providers::context_window),
+                    self.compact_at_percent,
+                    &self.instructions,
+                )
+            });
+        let context = ContextReadout::new(&usage);
+        let send_label = match (reply_state, self.composer_mode) {
+            (ReplyState::Idle, _) => "Send message",
+            (ReplyState::Working, ComposerMode::Queue) => "Queue message",
+            (ReplyState::Working, ComposerMode::Steer) => "Steer response",
+        };
+        // Beside Send: the menu groups models by provider, so the button names only
+        // the model and truncates when the row is short.
+        let model_picker = tooltip(
+            "choose-model-tooltip",
+            model.clone(),
+            model_picker::shrinkable_dropdown(
+                "choose-model-menu",
+                gpui_kit::Anchor::BottomRight,
+                ui_kit::sized_like_icon_row(
+                    Button::new("choose-model")
+                        .debug_selector(|| "composer-model-button".to_owned())
+                        .ghost()
+                        .with_size(metrics.control_size())
+                        .when(metrics.density == Density::Compact, |button| {
+                            button.compact()
+                        }),
+                    metrics,
+                )
+                // Snug padding, so a lightning beside it reads as part of the group
+                // even when no hover fill shows the buttons' edges.
+                .px(metrics.spacing(8.))
+                .max_w_full()
+                .min_w_0()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .gap(metrics.spacing(4.))
+                        .child(
+                            div()
+                                .debug_selector(|| "composer-model-label".to_owned())
+                                .min_w_0()
+                                .truncate()
+                                .child(model_label),
+                        )
+                        .child(
+                            Icon::new(assets::IconName::ChevronDown)
+                                .xsmall()
+                                .flex_none()
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                )
+                .accessibility_label(format!("Model: {model}. Choose a model")),
+                model_menu,
+            ),
+        )
+        // Hugs the button, so the tooltip centers on it; it still shrinks and
+        // truncates the name when the row is short.
+        .flex()
+        .min_w_0();
+
+        v_flex()
+            .w_full()
+            .px(metrics.panel_gutter())
+            .pb(metrics.spacing(12.))
+            // As much room above the composer as below its hint, so the transcript
+            // does not seem to run into it.
+            .pt(metrics.spacing(12.))
+            .gap(metrics.spacing(8.))
+            .children(tray)
+            .child(
+                v_flex()
+                    .debug_selector(|| "composer-border".to_owned())
+                    .w_full()
+                    .px(inset.horizontal)
+                    .py(inset.vertical)
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary.opacity(0.94))
+                    .drag_over::<ExternalPaths>(|style, _, _, cx| {
+                        style.border_color(cx.theme().ring)
+                    })
+                    .children(attachments)
+                    .child(
+                        div()
+                            .debug_selector(|| "composer-input".to_owned())
+                            .mx(-inset.editor_horizontal)
+                            .mt(inset.editor_top)
+                            .capture_any_mouse_down(|event, window, _| {
+                                if event.button == MouseButton::Left {
+                                    // Editor focus alone does not make a nonactivating NSPanel key.
+                                    window.activate_window();
+                                }
+                            })
+                            .key_context(match self.send_mode {
+                                SendMode::CommandEnter => "SendOnCommand",
+                                SendMode::Enter => "SendOnEnter",
+                            })
+                            .relative()
+                            .child(
+                                // Tab and Escape act on the suggestion only while it shows.
+                                div()
+                                    .when(ghost.is_some(), |this| this.key_context("Suggesting"))
+                                    .child(
+                                        Textarea::new(&self.input)
+                                            .with_size(metrics.control_size())
+                                            // Typed text matches the transcript's.
+                                            .text_size(px(metrics.body_font_size))
+                                            .line_height(px(metrics.body_line_height))
+                                            .h(composer_editor_height(metrics))
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .aria_label(input_label)
+                                            .on_paste(move |item, window, cx| {
+                                                paste_target
+                                                    .update(cx, |this, cx| {
+                                                        this.paste_attachments(item, window, cx)
+                                                    })
+                                                    .unwrap_or(false)
+                                            }),
+                                    ),
+                            )
+                            .children(ghost),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .mt(inset.toolbar_top)
+                            .justify_between()
+                            .gap(metrics.spacing(8.))
+                            .child(
+                                h_flex()
+                                    .debug_selector(|| "composer-tools".to_owned())
+                                    .flex_none()
+                                    // Optical alignment: the first glyph, not its
+                                    // ghost button, lines up with the text.
+                                    .ml(inset.glyph_shift)
+                                    .child(
+                                        icon_button(
+                                            "attach-image",
+                                            assets::IconName::Paperclip,
+                                            "Attach images, PDFs or text files",
+                                        )
+                                        // Text files attach past the image limit.
+                                        .disabled(self.busy || self.capturing)
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.choose_images(window, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        icon_button(
+                                            "capture-screen",
+                                            assets::IconName::Scan,
+                                            "Attach a screenshot of the main display",
+                                        )
+                                        .disabled(!self.can_attach())
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.capture_screen(cx)),
+                                        ),
+                                    )
+                                    .children(self.dictation_button(cx)),
+                            )
+                            .child(
+                                h_flex()
+                                    .debug_selector(|| "composer-actions".to_owned())
+                                    .min_w_0()
+                                    .gap(metrics.spacing(4.))
+                                    .child(
+                                        h_flex().min_w_0().children(fast_mode).child(model_picker),
+                                    )
+                                    .when(paused && has_pending, |this| {
+                                        this.child(
+                                            Button::new("resume")
+                                                .ghost()
+                                                .with_size(metrics.control_size())
+                                                .label("Resume")
+                                                .on_click(
+                                                    cx.listener(|this, _, _, cx| this.resume(cx)),
+                                                ),
+                                        )
+                                    })
+                                    .when(streaming, |this| {
+                                        this.child(
+                                            icon_button(
+                                                "stop",
+                                                assets::IconName::Square,
+                                                "Stop response (⌘.)",
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                                        )
+                                    })
+                                    .child(tooltip(
+                                        "send-tooltip",
+                                        keys,
+                                        ui_kit::sized_like_icon_button(
+                                            Button::new("send")
+                                                .debug_selector(|| "composer-send".to_owned())
+                                                .primary()
+                                                .icon(assets::IconName::ArrowUp),
+                                            metrics,
+                                        )
+                                        .disabled(
+                                            self.busy
+                                                || self.capturing
+                                                || self.engine.is_none()
+                                                || !self.has_draft(cx),
+                                        )
+                                        .accessibility_label(send_label)
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.submit(ChordRole::Primary, window, cx)
+                                            }),
+                                        ),
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .gap(metrics.spacing(8.))
+                    .child(hint)
+                    .child(context_ring(context, metrics, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// The key hint under the composer, with an optional status before it. Keys are
+    /// drawn by the UI kit, as keycaps or text per the user's setting.
+    fn render_key_hint(
+        &self,
+        items: &[HintItem],
+        status: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let metrics = UiMetrics::read(cx);
+        let entries = items.iter().enumerate().map(|(index, item)| {
+            h_flex()
+                .flex_none()
+                .gap(metrics.spacing(4.))
+                .when(index > 0 || status.is_some(), |this| this.child("·"))
+                .child(ui_kit::key_hint(item.keystroke, cx))
+                .child(item.label)
+        });
+
+        let spoken = match (status, items.is_empty()) {
+            (Some(status), true) => status.to_owned(),
+            (Some(status), false) => format!("{status} · {}", composer_keys::hint_text(items)),
+            (None, _) => composer_keys::hint_text(items),
+        };
+
+        h_flex()
+            .id("composer-hint")
+            .debug_selector(|| "composer-hint".to_owned())
+            .aria_label(spoken)
+            .min_w_0()
+            .overflow_hidden()
+            .gap(metrics.spacing(4.))
+            .text_size(metrics.text(11.))
+            .text_color(cx.theme().muted_foreground)
+            .when_some(status, |this, status| this.child(status.to_owned()))
+            .children(entries)
+            .into_any_element()
+    }
+
+    fn render_delete(&self, target: &SessionSummary, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = UiMetrics::read(cx);
+        let id = target.id;
+
+        v_flex().flex_1().justify_center().px(metrics.spacing(24.)).gap(metrics.spacing(12.))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Delete “{}”?", short_title(&target.title))))
+            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Deletes the saved conversation, messages, and working context. This cannot be undone."))
+            .child(h_flex().gap(metrics.spacing(8.))
+                .child(Button::new("cancel-delete").outline().with_size(metrics.control_size()).label("Cancel").disabled(self.busy)
+                    .on_click(cx.listener(|this, _, _, cx| { this.screen = Screen::History; cx.notify(); })))
+                .child(Button::new("confirm-delete").danger().with_size(metrics.control_size()).label("Delete conversation").disabled(self.busy)
+                    .on_click(cx.listener(move |this, _, _, cx| this.delete_conversation(id, cx)))))
+            .into_any_element()
+    }
+
+    fn render_context(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = UiMetrics::read(cx);
+        let Some(session) = &self.snapshot else {
+            return div().into_any_element();
+        };
+        // Retired Correction records are no longer sent, so they are not listed either.
+        // Pins with the same text, which older builds could create, show once, as
+        // the request sends them.
+        let mut pins: Vec<(&str, Vec<MessageId>)> = Vec::new();
+
+        for item in session
+            .working_state
+            .iter()
+            .filter(|item| item.kind == WorkingStateKind::Pin)
+        {
+            match pins.iter_mut().find(|(text, _)| *text == item.content) {
+                Some((_, sources)) => sources.push(item.source_message_id),
+                None => pins.push((&item.content, vec![item.source_message_id])),
+            }
+        }
+
+        let has_pins = !pins.is_empty();
+        let state_rows = pins
+            .into_iter()
+            .enumerate()
+            .map(|(index, (text, sources))| {
+                h_flex()
+                    .id(("working-state", index))
+                    .w_full()
+                    .justify_between()
+                    .gap(metrics.spacing(12.))
+                    .py(metrics.spacing(8.))
+                    .child(div().flex_1().min_w_0().text_sm().child(text.to_owned()))
+                    .child(
+                        Button::new(("unpin", index))
+                            .ghost()
+                            .with_size(metrics.control_size())
+                            .label("Unpin")
+                            .accessibility_label("Unpin message, keep it in conversation history")
+                            .disabled(self.busy)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.unpin(sources.clone(), cx)),
+                            ),
+                    )
+            })
+            .collect::<Vec<_>>();
+        let latest = session.runs.last();
+        let summary = session.compactions.last();
+        let summarized_count: usize = session
+            .compactions
+            .iter()
+            .map(|compaction| compaction.message_ids.len())
+            .sum();
+        let intro = if summary.is_some() {
+            "Earlier exchanges are included automatically. The oldest no longer fit, so they are sent as the summary below; the originals stay in your history."
+        } else {
+            "Earlier exchanges are included automatically, so there is nothing to select. When the context fills, the oldest are summarized."
+        };
+        // What the last reply was sent with, beyond the messages.
+        let mut request_rows = Vec::new();
+        if let Some(run) = latest {
+            if let Some(layers) = included_layers(&run.context) {
+                request_rows.push(("Also sent", layers.to_owned()));
+            }
+            if run.context.summarized_through.is_some() {
+                request_rows.push(("Earlier messages", "Included as a summary".to_owned()));
+            }
+            if run.context.resumed_partial {
+                request_rows.push(("Continued", "From a retained partial answer".to_owned()));
+            }
+        }
+        let info = ui_kit::settings_section(
+            "Conversation Info",
+            [context_info::render(
+                &context_info::ConversationInfo::new(session),
+                request_rows,
+                cx,
+            )],
+            cx,
+        );
+        let summary_section = summary.map(|summary| {
+            ui_kit::settings_section(
+                "Summary of Earlier Messages",
+                [
+                    ui_kit::detail_row(
+                        "Covers",
+                        counted(summarized_count, "message", "messages"),
+                        cx,
+                    ),
+                    ui_kit::detail_row(
+                        "Written by",
+                        crate::model_names::display_name(&summary.selection),
+                        cx,
+                    ),
+                    div()
+                        .id("context-summary")
+                        .py(metrics.spacing(8.))
+                        .text_sm()
+                        .child(summary.summary.clone())
+                        .into_any_element(),
+                ],
+                cx,
+            )
+        });
+        let export_menu = |id: &'static str, label: &'static str, save: bool| {
+            let view = cx.weak_entity();
+
+            Button::new(id)
+                .outline()
+                .with_size(metrics.control_size())
+                .label(label)
+                .dropdown_caret(true)
+                .dropdown_menu(move |mut menu, _, _| {
+                    for format in export::ExportFormat::ALL {
+                        let view = view.clone();
+                        menu = menu.item(PopupMenuItem::new(format.label()).on_click(
+                            move |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    if save {
+                                        this.save_export(format, window, cx)
+                                    } else {
+                                        this.copy_export(format, window, cx)
+                                    }
+                                });
+                            },
+                        ));
+                    }
+
+                    menu
+                })
+        };
+        let export = ui_kit::setting_row(
+            "Conversation export",
+            "Markdown to read or share; JSON with the full context and history. Save writes only where you choose.",
+            Some(
+                h_flex()
+                    .gap(metrics.spacing(8.))
+                    .child(export_menu("export-copy", "Copy", false))
+                    .child(export_menu("export-save", "Save…", true))
+                    .into_any_element(),
+            ),
+            cx,
+        );
+
+        v_flex()
+            .id("context-inspector")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(metrics.panel_gutter())
+                    .pt(metrics.spacing(8.))
+                    .pb(metrics.spacing(20.))
+                    .gap(metrics.spacing(20.))
+                    .child(ui_kit::caption(intro, cx))
+                    .child(ui_kit::settings_section(
+                        "This Conversation",
+                        [self.render_chat_context(window, cx)],
+                        cx,
+                    ))
+                    .child(info)
+                    .children(summary_section)
+                    .when(has_pins, |this| {
+                        this.child(ui_kit::settings_section("Pinned Messages", state_rows, cx))
+                    })
+                    .child(ui_kit::settings_section("Export", [export], cx)),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for ChatView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let metrics = UiMetrics::read(cx);
+        self.sync_suggestion(window, cx);
+        self.clock_24h = halfstep_macos::uses_24_hour_clock();
+        let error = self
+            .error
+            .as_ref()
+            .or_else(|| {
+                self.snapshot
+                    .as_ref()
+                    .and_then(|session| session.last_error.as_ref())
+            })
+            .cloned();
+
+        let toast = self.toast.clone().map(|toast| {
+            let pill = h_flex()
+                .debug_selector(|| "toast".to_owned())
+                .popover_style(cx)
+                .rounded_full()
+                .px(metrics.spacing(12.))
+                .py(metrics.spacing(6.))
+                .gap(metrics.spacing(6.))
+                .text_sm()
+                .child(
+                    Icon::new(assets::IconName::Check)
+                        .xsmall()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(toast.text);
+
+            if toast.leaving {
+                ui_kit::leave_below(("toast-leave", toast.key), pill, cx)
+            } else {
+                ui_kit::screen_enter_from(("toast", toast.key), ui_kit::EnterFrom::Below, pill, cx)
+            }
+        });
+
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .on_action(cx.listener(|this, _: &SendMessage, window, cx| {
+                this.submit(ChordRole::Primary, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SendAlternate, window, cx| {
+                this.submit(ChordRole::Alternate, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
+            // Escape leaves Conversations and the context view; a typed search is
+            // cleared first, and a delete confirmation returns to the list.
+            .capture_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
+                        return;
+                    }
+                    match this.screen {
+                        Screen::Conversation => return,
+                        Screen::ConfirmDelete(_) => this.show_history(window, cx),
+                        Screen::History if !this.history_query.read(cx).value().is_empty() => {
+                            this.history_query
+                                .update(cx, |query, cx| query.set_value("", window, cx));
+                            this.history_search.update(cx, |list, cx| {
+                                list.set_query("", window, cx);
+                                list.set_selected_index(None, window, cx);
+                            });
+                        }
+                        Screen::History | Screen::Context => this.back_to_conversation(window, cx),
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .on_action(cx.listener(|this, _: &AcceptSuggestion, window, cx| {
+                this.accept_suggestion(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &DismissSuggestion, _, cx| this.dismiss_suggestion(cx)),
+            )
+            .child(match &self.screen {
+                Screen::Conversation => ui_kit::screen_enter(
+                    "screen-conversation",
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        // Images dropped anywhere on the conversation attach to the draft.
+                        .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                            this.attach_paths(paths.paths().to_vec(), window, cx)
+                        }))
+                        .child(self.render_conversation(window, cx))
+                        .child(self.render_composer(cx)),
+                    cx,
+                ),
+                Screen::History => {
+                    ui_kit::screen_enter("screen-history", self.render_history(window, cx), cx)
+                }
+                Screen::Context => {
+                    ui_kit::screen_enter("screen-context", self.render_context(window, cx), cx)
+                }
+                Screen::ConfirmDelete(target) => {
+                    ui_kit::screen_enter("screen-delete", self.render_delete(target, cx), cx)
+                }
+            })
+            // Bottom left, over whatever is there, and only as wide as its text.
+            .relative()
+            .children(toast.map(|toast| {
+                div()
+                    .absolute()
+                    .left(metrics.panel_gutter())
+                    .bottom(metrics.spacing(16.))
+                    .child(toast)
+            }))
+            .when_some(error, |this, error| {
+                this.child(
+                    div()
+                        .px(metrics.spacing(16.))
+                        .pb(metrics.spacing(12.))
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(error),
+                )
+            })
+            .children(self.render_screen_permission(cx))
+            .when_some(self.notice.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .px(metrics.spacing(16.))
+                        .pb(metrics.spacing(8.))
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(notice),
+                )
+            })
+    }
+}
+
+/// The key hint as one line, with keys named per the user's setting, for the send
+/// button's tooltip.
+fn hint_tooltip(items: &[HintItem], cx: &App) -> String {
+    items
+        .iter()
+        .map(|item| format!("{} {}", ui_kit::key_label(item.keystroke, cx), item.label))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Whether Markdown text is a single fenced code block and nothing else.
+fn is_only_fenced_code(text: &str) -> bool {
+    let lines: Vec<&str> = text.trim().lines().map(str::trim_start).collect();
+    let is_fence = |line: &str| line.starts_with("```") || line.starts_with("~~~");
+    let fences = lines.iter().filter(|line| is_fence(line)).count();
+
+    fences == 2
+        && lines.first().is_some_and(|line| is_fence(line))
+        && lines.last().is_some_and(|line| is_fence(line))
+}
+
+/// Whether Markdown text has a fenced code block (``` or ~~~ opening a line).
+fn has_fenced_code(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+
+        line.starts_with("```") || line.starts_with("~~~")
+    })
+}
+
+fn short_title(title: &str) -> String {
+    let mut chars = title.chars();
+    let prefix: String = chars.by_ref().take(34).collect();
+
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+/// Waiting for its turn: pending, and no run has started answering it yet. Started
+/// but unfinished inputs belong to Stop and Resume instead.
+fn is_queued(session: &SessionSnapshot, message: MessageId) -> bool {
+    let started = session
+        .runs
+        .iter()
+        .any(|run| run.inputs().contains(&message));
+
+    !started
+        && session
+            .pending
+            .iter()
+            .any(|pending| pending.message_id == message)
+}
+
+/// Whether the transcript shows this message. Queued input waits in the pending
+/// tray until a run starts answering it.
+fn in_transcript(session: &SessionSnapshot, message: &Message) -> bool {
+    !is_queued(session, message.id) && !is_empty_stopped_reply(message)
+}
+
+/// Whether new text in this message is paced in rather than shown as it arrives.
+fn paces(message: &Message) -> bool {
+    message.role == Role::Assistant && message.status == MessageStatus::Streaming
+}
+
+/// A reply stopped before its first word, as steering in quick succession leaves.
+fn is_empty_stopped_reply(message: &Message) -> bool {
+    message.role == Role::Assistant
+        && message.status == MessageStatus::Interrupted
+        && message.content.is_empty()
+        && message.images.is_empty()
+}
+
+/// Milliseconds since the Unix epoch, as messages record when they were sent.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+fn has_unfinished_work(session: &SessionSnapshot) -> bool {
+    !session.pending.is_empty()
+        || session
+            .runs
+            .iter()
+            .any(|run| run.status == RunStatus::Running)
+}
+
+/// Which of the user's standing instructions and chat context a request carried.
+fn included_layers(context: &halfstep_core::ContextManifest) -> Option<&'static str> {
+    match (
+        context.instructions_bytes > 0,
+        context.chat_context_bytes > 0,
+    ) {
+        (true, true) => Some("Your instructions and chat context included"),
+        (true, false) => Some("Your instructions included"),
+        (false, true) => Some("Chat context included"),
+        (false, false) => None,
+    }
+}
+
+fn web_access(enabled: bool) -> WebAccess {
+    if enabled {
+        WebAccess::Search
+    } else {
+        WebAccess::Off
+    }
+}
+
+fn provider_label(provider: Provider) -> &'static str {
+    match provider {
+        Provider::ChatGpt => "ChatGPT",
+        Provider::OpenAi => "OpenAI API",
+        Provider::Anthropic => "Anthropic",
+        Provider::OpenRouter => "OpenRouter",
+    }
+}
+
+fn conversation_web_link(link: &str) -> Option<Url> {
+    if link
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control() || character == '\\')
+    {
+        return None;
+    }
+
+    let (scheme, authority_and_path) = link.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+
+    if authority_and_path.is_empty() || authority_and_path.starts_with('/') {
+        return None;
+    }
+
+    let url = Url::parse(link).ok()?;
+
+    matches!(url.scheme(), "http" | "https")
+        .then_some(url)
+        .filter(Url::has_host)
+}
+
+#[cfg(test)]
+mod alignment_tests {
+    use super::*;
+    use gpui_kit::component::Theme;
+    use gpui_kit::{
+        AppContext, Bounds, ClipboardItem, Point, TestAppContext, VisualTestContext, WindowBounds,
+        WindowOptions, size,
+    };
+
+    pub(super) fn fixture(window: &mut Window, cx: &mut Context<ChatView>) -> ChatView {
+        let session: SessionSnapshot = serde_json::from_value(serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000001",
+            "title": "Alignment fixture",
+            "created_at_ms": 0,
+            "updated_at_ms": 0,
+            "paused": false,
+            "last_error": null,
+            "messages": [{
+                "id": "00000000-0000-0000-0000-000000000002",
+                "role": "Assistant",
+                "content": "A plain answer.",
+                "status": "Complete",
+                "created_at_ms": 0,
+                "run_id": null
+            }],
+            "pending": [], "runs": [], "working_state": []
+        }))
+        .expect("valid saved conversation fixture");
+
+        fixture_with(session, window, cx)
+    }
+
+    pub(super) fn fixture_with(
+        session: SessionSnapshot,
+        window: &mut Window,
+        cx: &mut Context<ChatView>,
+    ) -> ChatView {
+        let message_views = session
+            .messages
+            .iter()
+            .map(|message| {
+                MessageView::new(
+                    message.id,
+                    in_transcript(&session, message),
+                    &message.content,
+                    false,
+                    cx,
+                )
+            })
+            .collect::<Vec<_>>();
+        let input = cx.new(|cx| TextareaState::new(window, cx));
+        let dictation = Dictation::new(cx.new(SpeechState::new), &input, window, cx);
+        let (history_search, history_query, rename_input) = history::new_state(window, cx);
+
+        ChatView {
+            input,
+            send_mode: SendMode::Enter,
+            selection: Some(ModelSelection {
+                model: "gpt-6.1-sol".to_owned(),
+                ..ModelSelection::default()
+            }),
+            model_choices: ModelChoices::default(),
+            fast_models: FastModels::default(),
+            composer_mode: ComposerMode::Steer,
+            compact_at_percent: halfstep_core::DEFAULT_COMPACT_AT_PERCENT,
+            web: WebAccess::Off,
+            instructions: String::new(),
+            engine: None,
+            snapshot: Some(session),
+            sessions: Vec::new(),
+            scroller: ChatView::new_scroller(message_views.len(), cx),
+            outline_hover: None,
+            message_hover: None,
+            history_search,
+            history_query,
+            rename_input,
+            renaming: None,
+            retitling: None,
+            toast: None,
+            toast_task: None,
+            clock_24h: true,
+            visible_rows: outline::SharedRows::default(),
+            message_views,
+            events_task: None,
+            reveal_task: None,
+            screen: Screen::Conversation,
+            busy: false,
+            error: None,
+            notice: None,
+            capturing: false,
+            capture_task: None,
+            screen_permission: ScreenPermission::default(),
+            pending_images: Vec::new(),
+            pending_texts: Vec::new(),
+            queued_edit: None,
+            dictation,
+            suggestions: Suggestions::new(false, crate::settings::SuggestionModel::Fast, None),
+            chat_context: ChatContextEditor::new(window, cx),
+            draft_empty: true,
+        }
+    }
+
+    #[gpui::test]
+    fn the_transcript_is_dated_once_per_day(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let day = 86_400_000_i64;
+        let message = |id: u8, role: &str, at: i64| {
+            serde_json::json!({
+                "id": format!("00000000-0000-0000-0000-0000000000{id:02}"),
+                "role": role,
+                "content": "Hello.",
+                "status": "Complete",
+                "created_at_ms": at,
+                "run_id": null
+            })
+        };
+        let session: SessionSnapshot = serde_json::from_value(serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000001",
+            "title": "Dated fixture",
+            "created_at_ms": 0,
+            "updated_at_ms": 0,
+            "paused": false,
+            "last_error": null,
+            "messages": [
+                message(2, "User", 10 * day),
+                message(3, "Assistant", 10 * day + 60_000),
+                message(4, "User", 12 * day),
+            ],
+            "pending": [], "runs": [], "working_state": []
+        }))
+        .expect("valid saved conversation fixture");
+        let (window, _) = cx
+            .update(|cx| {
+                cx.set_global(UiMetrics::default());
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: Point::default(),
+                            size: size(px(520.), px(900.)),
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| cx.new(|cx| fixture_with(session, window, cx)),
+                )
+            })
+            .expect("open dated fixture");
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+        for _ in 0..3 {
+            window_cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+
+        assert!(
+            window_cx.debug_bounds("message-0-day").is_some(),
+            "the first message is dated"
+        );
+        assert!(
+            window_cx.debug_bounds("message-1-day").is_none(),
+            "a reply the same day is not"
+        );
+        assert!(
+            window_cx.debug_bounds("message-2-day").is_some(),
+            "a later day is"
+        );
+    }
+
+    #[gpui::test]
+    fn a_stopped_reply_leads_its_footer_with_the_status(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let session: SessionSnapshot = serde_json::from_value(serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000001",
+            "title": "Stopped fixture",
+            "created_at_ms": 0, "updated_at_ms": 0, "paused": false, "last_error": null,
+            "messages": [
+                {"id": "00000000-0000-0000-0000-000000000002", "role": "User", "content": "Hi",
+                 "status": "Complete", "created_at_ms": 0, "run_id": null},
+                {"id": "00000000-0000-0000-0000-000000000003", "role": "Assistant", "content": "Hey!",
+                 "status": "Interrupted", "created_at_ms": 0, "run_id": null}
+            ],
+            "pending": [], "runs": [], "working_state": []
+        }))
+        .expect("valid stopped conversation fixture");
+        let (window, _) = cx
+            .update(|cx| {
+                cx.set_global(UiMetrics::default());
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: Point::default(),
+                            size: size(px(520.), px(640.)),
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| cx.new(|cx| fixture_with(session, window, cx)),
+                )
+            })
+            .expect("open stopped fixture");
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+        for _ in 0..3 {
+            window_cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+
+        let body = window_cx
+            .debug_bounds("message-1-body")
+            .expect("reply rendered");
+        let note = window_cx
+            .debug_bounds("message-1-note")
+            .expect("status rendered");
+        let time = window_cx
+            .debug_bounds("message-1-time")
+            .expect("time rendered");
+
+        assert!(
+            (note.left() - body.left()).abs() <= px(0.5),
+            "Stopped starts where the reply's text does: {note:?} {body:?}"
+        );
+        assert!(time.left() > note.right(), "then the actions: {time:?}");
+    }
+
+    #[gpui::test]
+    fn a_sent_message_with_code_gets_a_wide_bubble(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let session: SessionSnapshot = serde_json::from_value(serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000001",
+            "title": "Code bubble fixture",
+            "created_at_ms": 0,
+            "updated_at_ms": 0,
+            "paused": false,
+            "last_error": null,
+            "messages": [{
+                "id": "00000000-0000-0000-0000-000000000002",
+                "role": "User",
+                "content": "test\n```json\n{\"a\": 1}\n```",
+                "status": "Complete",
+                "created_at_ms": 0,
+                "run_id": null
+            }],
+            "pending": [], "runs": [], "working_state": []
+        }))
+        .expect("valid saved conversation fixture");
+        let (window, _) = cx
+            .update(|cx| {
+                cx.set_global(UiMetrics::default());
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: Point::default(),
+                            size: size(px(520.), px(640.)),
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| cx.new(|cx| fixture_with(session, window, cx)),
+                )
+            })
+            .expect("open code bubble fixture");
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+        for _ in 0..3 {
+            window_cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+
+        let row = window_cx.debug_bounds("message-0").expect("row rendered");
+        let body = window_cx
+            .debug_bounds("message-0-body")
+            .expect("bubble body rendered");
+
+        assert!(
+            body.size.width > row.size.width * 0.6,
+            "the bubble takes most of the row instead of squeezing the code: {body:?} in {row:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn chat_readouts_share_one_rendered_left_edge(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        for density in [Density::Comfortable, Density::Compact] {
+            for body_font_size in [14., 32.] {
+                let (window, _view) = cx.update(|cx| {
+                    cx.set_global(UiMetrics {
+                        density,
+                        body_font_size,
+                        ..UiMetrics::default()
+                    });
+                    Theme::update(cx, |theme| theme.font_size = px(body_font_size));
+                    gpui_kit::open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                                origin: Point::default(),
+                                size: size(px(440.), px(1200.)),
+                            })),
+                            ..Default::default()
+                        },
+                        cx,
+                        |window, cx| cx.new(|cx| fixture(window, cx)),
+                    )
+                    .expect("open chat alignment fixture")
+                });
+                let mut window_cx = VisualTestContext::from_window(window, cx);
+                for _ in 0..3 {
+                    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+                }
+                let metrics = UiMetrics {
+                    density,
+                    body_font_size,
+                    ..UiMetrics::default()
+                };
+                let reply = window_cx
+                    .debug_bounds("message-0-body")
+                    .expect("assistant reply rendered");
+
+                // The controls share the panel's margin, under the header's logo.
+                for selector in ["composer-border", "composer-hint"] {
+                    let bounds = window_cx
+                        .debug_bounds(selector)
+                        .unwrap_or_else(|| panic!("{selector} rendered"));
+
+                    assert_eq!(
+                        bounds.left(),
+                        metrics.panel_gutter(),
+                        "{selector} must sit at the panel margin in {density:?} at {body_font_size}pt"
+                    );
+                }
+
+                // The fast mode toggle, the model and Send share the composer's
+                // tool row, in that order, centered on one line; the toggle and
+                // the model touch, so they read as one group. The model button
+                // hugs the name, so the tooltip centers on it.
+                let composer = window_cx
+                    .debug_bounds("composer-border")
+                    .expect("composer rendered");
+                let button = window_cx
+                    .debug_bounds("composer-model-button")
+                    .expect("model button rendered");
+                let fast = window_cx
+                    .debug_bounds("composer-fast-mode")
+                    .expect("the fixture's model offers fast mode");
+                let send = window_cx
+                    .debug_bounds("composer-send")
+                    .expect("send rendered");
+                assert!(
+                    fast.right() <= button.left() && button.right() < send.left(),
+                    "lightning, model, then Send: {fast:?} {button:?} {send:?}"
+                );
+                assert!(
+                    button.left() - fast.right() <= px(0.5),
+                    "the lightning sits against the model, one group: {fast:?} {button:?}"
+                );
+                for (name, bounds) in [("lightning", fast), ("model", button)] {
+                    assert!(
+                        (bounds.center().y - send.center().y).abs() <= px(0.5),
+                        "the {name} is centered on Send's line: {bounds:?} {send:?}"
+                    );
+                }
+                assert!(
+                    button.size.width < composer.size.width / 2.,
+                    "the model button hugs its name: {button:?}"
+                );
+
+                // The transcript is the second column, after the outline's; layout
+                // snaps it to the pixel grid.
+                assert!(
+                    (reply.left() - outline::transcript_leading(metrics)).abs() <= px(0.5),
+                    "the reply starts after the outline column in {density:?} at {body_font_size}pt: {reply:?}"
+                );
+
+                let button = window_cx
+                    .debug_bounds("composer-model-button")
+                    .expect("model button rendered");
+                let label = window_cx
+                    .debug_bounds("composer-model-label")
+                    .expect("model label rendered");
+
+                assert!(
+                    label.left() > button.left(),
+                    "model label needs left padding"
+                );
+                assert!(
+                    label.right() < button.right(),
+                    "model label needs right padding"
+                );
+
+                let composer = window_cx
+                    .debug_bounds("composer-border")
+                    .expect("composer rendered");
+                let context = window_cx
+                    .debug_bounds("composer-context")
+                    .expect("context ring rendered");
+
+                assert_eq!(
+                    context.right(),
+                    composer.right(),
+                    "context ring must align with the composer's trailing edge"
+                );
+            }
+        }
+    }
+
+    /// Draws the composer with `display_name` selected, checks that its row stays one
+    /// line, and returns the label's width.
+    fn model_label_layout(display_name: &str, cx: &mut TestAppContext) -> f32 {
+        let display_name = display_name.to_owned();
+        let (window, _view) = cx.update(|cx| {
+            cx.set_global(UiMetrics::default());
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(440.), px(800.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut view = fixture(window, cx);
+                        view.selection = Some(ModelSelection {
+                            provider: Provider::Anthropic,
+                            model: "model-under-test".to_owned(),
+                            display_name: Some(display_name.clone()),
+                            account_id: None,
+                        });
+
+                        view
+                    })
+                },
+            )
+            .expect("open model label fixture")
+        });
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+        for _ in 0..3 {
+            window_cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        let button = window_cx
+            .debug_bounds("composer-model-button")
+            .expect("model button rendered");
+        let label = window_cx
+            .debug_bounds("composer-model-label")
+            .expect("model label rendered");
+        let send = window_cx
+            .debug_bounds("composer-send")
+            .expect("send rendered");
+        let tools = window_cx
+            .debug_bounds("composer-tools")
+            .expect("composer tools rendered");
+
+        assert!(
+            label.right() < button.right(),
+            "label stays inside its button"
+        );
+        assert!(
+            tools.right() < button.left() && button.right() <= send.left(),
+            "the model button fits between the tools and Send: {tools:?} {button:?} {send:?}"
+        );
+        assert!(
+            (button.center().y - send.center().y).abs() <= px(0.5),
+            "the model stays on Send's line"
+        );
+
+        f32::from(label.size.width)
+    }
+
+    #[gpui::test]
+    fn the_model_label_uses_the_room_its_row_has(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        let cut_before = model_label_layout("Claude Opus 5.5 Extended", cx);
+        let longer = model_label_layout("Claude Opus 5.5 Extended Thinking", cx);
+        let too_long = model_label_layout(
+            "Claude Opus 5.5 Extended Thinking Preview with a very long provider suffix",
+            cx,
+        );
+
+        assert!(
+            longer > cut_before,
+            "a name past 24 characters must not be cut while there is room"
+        );
+        assert!(
+            too_long >= longer,
+            "a name with no room left is truncated, not wrapped"
+        );
+    }
+
+    #[gpui::test]
+    fn context_ring_opens_its_details_inside_the_panel(cx: &mut TestAppContext) {
+        let (mut window_cx, _view) = open_queue_fixture(cx);
+        draw(&mut window_cx);
+        let ring = window_cx
+            .debug_bounds("composer-context")
+            .expect("context ring rendered");
+        assert!(window_cx.debug_bounds("context-popover").is_none());
+
+        window_cx.simulate_click(ring.center(), Default::default());
+        window_cx.run_until_parked();
+        draw(&mut window_cx);
+        let popover = window_cx
+            .debug_bounds("context-popover")
+            .expect("clicking the ring opens its details");
+
+        assert!(
+            popover.bottom() <= ring.top(),
+            "details open above the ring"
+        );
+        assert!(
+            popover.right() <= ring.right() + px(1.) && popover.left() >= px(0.),
+            "details stay inside the panel: {popover:?} for ring {ring:?}"
+        );
+    }
+
+    #[test]
+    fn context_readout_reports_model_tokens_and_mentions_images_only_when_close() {
+        let text = ContextReadout::new(&ContextUsage {
+            estimated_tokens: 42_100,
+            window_tokens: 922_000,
+            compact_at_tokens: 829_800,
+            image_bytes: 1024 * 1024,
+            image_budget_bytes: 20 * 1024 * 1024,
+            summarized: false,
+        });
+        let images = ContextReadout::new(&ContextUsage {
+            estimated_tokens: 1_000,
+            window_tokens: 128_000,
+            compact_at_tokens: 115_200,
+            image_bytes: 18 * 1024 * 1024,
+            image_budget_bytes: 20 * 1024 * 1024,
+            summarized: true,
+        });
+        let empty = ContextReadout::new(&ContextUsage::default());
+
+        assert_eq!(text.label, "Context 5% full");
+        assert_eq!(text.tokens, "≈43K of 922K tokens used");
+        assert_eq!(text.images, None, "a small screenshot is not worth a line");
+        assert_eq!(images.percent.round(), 1.);
+        assert_eq!(
+            images.images.as_deref(),
+            Some("Images use 18 of the 20 MB allowed per request")
+        );
+        assert_eq!(
+            images.label,
+            "Context 1% full, including a summary of earlier messages"
+        );
+        assert_eq!(empty.percent, 0.);
+    }
+
+    #[test]
+    fn counts_and_token_amounts_read_naturally() {
+        assert_eq!(counted(1, "image", "images"), "1 image");
+        assert_eq!(counted(0, "image", "images"), "0 images");
+        assert_eq!(counted(2, "message", "messages"), "2 messages");
+        assert_eq!(compact_count(850), "850");
+        assert_eq!(compact_count(42_100), "43K");
+        assert_eq!(compact_count(1_000_000), "1M");
+        assert_eq!(compact_count(1_050_000), "1.05M");
+        assert_eq!(compact_count(1_500_000), "1.5M");
+    }
+
+    fn open_queue_fixture(cx: &mut TestAppContext) -> (VisualTestContext, Entity<ChatView>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(UiMetrics::default());
+        });
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(440.), px(1200.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| fixture_with(pending_tray::tests::queued_session(), window, cx))
+                },
+            )
+            .expect("open queue fixture")
+        });
+
+        (VisualTestContext::from_window(window, cx), view)
+    }
+
+    fn draw(window_cx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            window_cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+    }
+
+    #[gpui::test]
+    fn queued_messages_wait_in_the_tray_until_their_run_starts(cx: &mut TestAppContext) {
+        let (mut window_cx, view) = open_queue_fixture(cx);
+        draw(&mut window_cx);
+
+        assert!(window_cx.debug_bounds("message-0").is_some());
+        for hidden in ["message-2", "message-3"] {
+            assert!(
+                window_cx.debug_bounds(hidden).is_none(),
+                "{hidden} is queued, not sent"
+            );
+        }
+        assert!(window_cx.debug_bounds("pending-tray").is_some());
+        assert!(window_cx.debug_bounds("queued-row-0").is_some());
+        assert!(window_cx.debug_bounds("queued-row-1").is_some());
+
+        window_cx.update(|_, cx| {
+            view.update(cx, |chat, cx| {
+                let mut session = chat.snapshot.clone().expect("fixture session");
+                pending_tray::tests::start_run(&mut session, 2);
+                chat.apply_snapshot(session, cx);
+            })
+        });
+        draw(&mut window_cx);
+
+        assert!(
+            window_cx.debug_bounds("message-2").is_some(),
+            "the first queued message moves into the transcript when its run starts"
+        );
+        assert!(window_cx.debug_bounds("message-3").is_none());
+        assert!(window_cx.debug_bounds("queued-row-0").is_some());
+        assert!(
+            window_cx.debug_bounds("queued-row-1").is_none(),
+            "only the started message leaves the tray"
+        );
+    }
+
+    #[gpui::test]
+    fn sent_messages_sit_in_trailing_bubbles_and_replies_span_the_column(cx: &mut TestAppContext) {
+        let (mut window_cx, _view) = open_queue_fixture(cx);
+        draw(&mut window_cx);
+        let composer = window_cx
+            .debug_bounds("composer-border")
+            .expect("composer rendered");
+        let sent = window_cx
+            .debug_bounds("message-0-body")
+            .expect("sent message rendered");
+        let reply = window_cx
+            .debug_bounds("message-1-body")
+            .expect("reply rendered");
+
+        assert!(
+            sent.left() > composer.left() + composer.size.width / 2.,
+            "a short message hugs the trailing edge: {sent:?}"
+        );
+        assert!(
+            sent.right() < composer.right(),
+            "its text sits inside the bubble's padding"
+        );
+        assert!(
+            (reply.left() - outline::transcript_leading(UiMetrics::default())).abs() <= px(0.5),
+            "a reply starts at the transcript column's leading edge: {reply:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_message_shows_its_actions_while_the_pointer_is_over_it(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+
+        let (mut window_cx, view) = open_queue_fixture(cx);
+        draw(&mut window_cx);
+        let sent = window_cx
+            .debug_bounds("message-0")
+            .expect("sent message rendered");
+        let time = window_cx
+            .debug_bounds("message-0-time")
+            .expect("its time is laid out before it shows");
+        let composer = window_cx
+            .debug_bounds("composer-border")
+            .expect("composer rendered");
+
+        assert!(
+            time.right() <= sent.right() && time.top() > sent.top(),
+            "the time sits under the bubble"
+        );
+
+        window_cx.simulate_mouse_move(sent.center(), None, Modifiers::default());
+        draw(&mut window_cx);
+        assert_eq!(
+            view.read_with(&window_cx, |chat, _| chat.message_hover),
+            Some(0)
+        );
+
+        window_cx.simulate_mouse_move(composer.center(), None, Modifiers::default());
+        draw(&mut window_cx);
+        assert_eq!(
+            view.read_with(&window_cx, |chat, _| chat.message_hover),
+            None
+        );
+    }
+
+    #[gpui::test]
+    fn queued_messages_edit_in_place_and_late_edits_are_kept(cx: &mut TestAppContext) {
+        let (mut window_cx, view) = open_queue_fixture(cx);
+        let third = view.read_with(&window_cx, |chat, _| {
+            chat.snapshot.as_ref().expect("fixture session").messages[2].id
+        });
+
+        window_cx.update(|window, cx| {
+            view.update(cx, |chat, cx| chat.begin_queued_edit(third, window, cx))
+        });
+        draw(&mut window_cx);
+        assert!(window_cx.debug_bounds("queued-edit").is_some());
+        assert_eq!(
+            view.read_with(&window_cx, |chat, cx| {
+                let edit = chat.queued_edit.as_ref().expect("editing");
+                (edit.message(), chat.has_draft(cx))
+            }),
+            (third, false),
+            "editing happens in the row, not in the composer"
+        );
+
+        window_cx.update(|_, cx| view.update(cx, |chat, cx| chat.cancel_queued_edit(cx)));
+        draw(&mut window_cx);
+        assert!(window_cx.debug_bounds("queued-edit").is_none());
+
+        window_cx.update(|window, cx| {
+            view.update(cx, |chat, cx| {
+                chat.keep_unsent_edit("Late edit", window, cx)
+            })
+        });
+        let (draft, notice) = view.read_with(&window_cx, |chat, cx| {
+            (chat.input.read(cx).value().to_string(), chat.notice.clone())
+        });
+        assert_eq!(
+            draft, "Late edit",
+            "an empty composer receives the late edit"
+        );
+        assert_eq!(
+            notice.as_deref(),
+            Some("Already sent; your edit is in the composer.")
+        );
+
+        window_cx.update(|window, cx| {
+            view.update(cx, |chat, cx| {
+                chat.keep_unsent_edit("Second late edit", window, cx)
+            })
+        });
+        let (draft, notice) = view.read_with(&window_cx, |chat, cx| {
+            (chat.input.read(cx).value().to_string(), chat.notice.clone())
+        });
+        assert_eq!(draft, "Late edit", "an existing draft is never overwritten");
+        assert_eq!(
+            notice.as_deref(),
+            Some("Already sent; your edit was copied.")
+        );
+        assert_eq!(
+            window_cx
+                .update(|_, cx| cx.read_from_clipboard())
+                .and_then(|item| item.text()),
+            Some("Second late edit".to_owned())
+        );
+    }
+
+    /// Draws the composer at the default metrics, with or without one draft card.
+    fn composer_layout(
+        cx: &mut TestAppContext,
+        with_card: bool,
+    ) -> (VisualTestContext, Entity<ChatView>, Bounds<Pixels>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(UiMetrics::default());
+        });
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(520.), px(900.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| fixture(window, cx)),
+            )
+            .expect("open composer attachment fixture")
+        });
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+
+        if with_card {
+            window_cx.update(|_, cx| {
+                view.update(cx, |chat, cx| {
+                    chat.pending_images.push(PendingImage::sample(2048, 1324));
+                    cx.notify();
+                })
+            });
+        }
+        for _ in 0..3 {
+            window_cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+
+        let composer = window_cx
+            .debug_bounds("composer-border")
+            .expect("composer rendered");
+
+        (window_cx, view, composer)
+    }
+
+    #[gpui::test]
+    fn pasting_images_adds_drafts_and_text_falls_through(cx: &mut TestAppContext) {
+        let (mut window_cx, view, _) = composer_layout(cx, false);
+        let png = gpui_kit::Image::from_bytes(
+            gpui_kit::ImageFormat::Png,
+            include_bytes!("../tests/fixtures/image_context.png").to_vec(),
+        );
+        let tiff = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Tiff, b"II*\0".to_vec());
+
+        let paste = |item: ClipboardItem, window_cx: &mut VisualTestContext| {
+            window_cx.update(|window, cx| {
+                view.update(cx, |chat, cx| chat.paste_attachments(&item, window, cx))
+            })
+        };
+        let consumed_png = paste(ClipboardItem::new_image(&png), &mut window_cx);
+        let consumed_tiff = paste(ClipboardItem::new_image(&tiff), &mut window_cx);
+        let consumed_text = paste(ClipboardItem::new_string("hello".into()), &mut window_cx);
+        let drafts = view.read_with(&window_cx, |chat, _| chat.pending_images.len());
+
+        assert!(
+            consumed_png && consumed_tiff,
+            "image pastes never insert text"
+        );
+        assert!(!consumed_text, "plain text goes to the editor");
+        assert_eq!(drafts, 1, "only the PNG becomes a draft");
+    }
+
+    #[gpui::test]
+    fn pasting_long_text_adds_a_card_that_opens_its_preview(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, component::WindowExt as _};
+
+        let (mut window_cx, view, _) = composer_layout(cx, false);
+        let long = "let x = 1;\n".repeat(400);
+
+        let consumed = window_cx.update(|window, cx| {
+            view.update(cx, |chat, cx| {
+                chat.paste_attachments(&ClipboardItem::new_string(long.clone()), window, cx)
+            })
+        });
+        draw(&mut window_cx);
+        let (cards, typed, has_draft) = view.read_with(&window_cx, |chat, cx| {
+            (
+                chat.pending_texts.len(),
+                chat.input.read(cx).value().to_string(),
+                chat.has_draft(cx),
+            )
+        });
+
+        assert!(consumed, "long text never reaches the editor");
+        assert_eq!((cards, typed.as_str(), has_draft), (1, "", true));
+
+        let card = window_cx
+            .debug_bounds("draft-card-0")
+            .expect("text card rendered");
+        window_cx.simulate_click(card.center(), Modifiers::default());
+        window_cx.run_until_parked();
+
+        assert!(window_cx.update(|window, cx| window.has_active_dialog(cx)));
+    }
+
+    #[gpui::test]
+    fn text_and_image_cards_share_one_strip(cx: &mut TestAppContext) {
+        let (mut window_cx, view, _) = composer_layout(cx, true);
+
+        window_cx.update(|_, cx| {
+            view.update(cx, |chat, cx| {
+                chat.pending_texts
+                    .push(PendingText::sample("fn main() {}\n"));
+                cx.notify();
+            })
+        });
+        draw(&mut window_cx);
+        let image = window_cx.debug_bounds("draft-card-0").expect("image card");
+        let text = window_cx.debug_bounds("draft-card-1").expect("text card");
+
+        assert_eq!(text.top(), image.top(), "one row");
+        assert_eq!(text.size.height, image.size.height, "same card height");
+        assert!(text.left() > image.right(), "text follows the image");
+    }
+
+    #[gpui::test]
+    fn a_late_edit_with_attached_text_restores_its_card(cx: &mut TestAppContext) {
+        let (mut window_cx, view) = open_queue_fixture(cx);
+        let edit = compose_message([("notes.md", "# Notes")], "What changed?");
+
+        window_cx.update(|window, cx| {
+            view.update(cx, |chat, cx| chat.keep_unsent_edit(&edit, window, cx))
+        });
+        let (typed, cards) = view.read_with(&window_cx, |chat, cx| {
+            (
+                chat.input.read(cx).value().to_string(),
+                chat.pending_texts
+                    .iter()
+                    .map(|draft| (draft.name.clone(), draft.text.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        });
+
+        assert_eq!(typed, "What changed?");
+        assert_eq!(cards, vec![("notes.md".to_owned(), "# Notes".to_owned())]);
+    }
+
+    #[gpui::test]
+    fn removing_a_draft_never_opens_its_preview(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, component::WindowExt as _, point};
+
+        let (mut window_cx, view, _) = composer_layout(cx, true);
+        let card = window_cx
+            .debug_bounds("draft-card-0")
+            .expect("draft card rendered");
+        // Near the lower edge of the 20 pt remove disc, over the card, where Kit's
+        // disc alone would pass the click through to the card's preview.
+        let overlap = point(card.right() - px(12.), card.top() + px(19.));
+
+        window_cx.simulate_mouse_move(overlap, None, Modifiers::default());
+        window_cx.update(|window, cx| window.draw(cx).clear(cx));
+        window_cx.simulate_click(overlap, Modifiers::default());
+        window_cx.run_until_parked();
+        let drafts = view.read_with(&window_cx, |chat, _| chat.pending_images.len());
+        let previewing = window_cx.update(|window, cx| window.has_active_dialog(cx));
+
+        assert_eq!(drafts, 0, "the click removed the draft");
+        assert!(!previewing, "and did not also open its preview");
+    }
+
+    #[gpui::test]
+    fn a_draft_chip_hugs_a_short_title(cx: &mut TestAppContext) {
+        let (mut window_cx, _, _) = composer_layout(cx, true);
+        let rem = window_cx.update(|window, _| window.rem_size());
+
+        let card = window_cx
+            .debug_bounds("draft-card-0")
+            .expect("draft card rendered");
+        // Kit's chip is 14.5 rem wide; the 6 pt remove overhang is outside it.
+        let chip = card.size.width - px(6.);
+
+        assert!(chip < rem * 14.5 - px(16.), "chip is {chip:?} wide");
+        assert!(chip > rem * 5., "chip still fits its title: {chip:?}");
+    }
+
+    #[gpui::test]
+    fn composer_text_card_and_first_glyph_share_one_leading_edge(cx: &mut TestAppContext) {
+        let (mut window_cx, _, composer) = composer_layout(cx, true);
+        let metrics = UiMetrics::default();
+        let inset = ComposerInset::new(metrics, true);
+        let border = px(1.);
+        let leading = composer.left() + border + inset.horizontal;
+
+        let attachments = window_cx
+            .debug_bounds("composer-attachments")
+            .expect("attachment row rendered");
+        let editor = window_cx
+            .debug_bounds("composer-input")
+            .expect("editor rendered");
+        let tools = window_cx
+            .debug_bounds("composer-tools")
+            .expect("toolbar rendered");
+        // Kit's editor insets its text by `input_px`.
+        let text_left = editor.left() + inset.editor_horizontal;
+        let glyph_left = tools.left()
+            + (crate::ui_kit::icon_button_size(metrics) - crate::ui_kit::icon_glyph_size(metrics))
+                / 2.;
+
+        assert!(
+            (attachments.left() - leading).abs() < px(0.5),
+            "card {attachments:?}"
+        );
+        assert!(
+            (text_left - leading).abs() < px(0.5),
+            "text at {text_left:?}"
+        );
+        assert!(
+            (glyph_left - leading).abs() < px(0.5),
+            "glyph at {glyph_left:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn the_first_line_or_draft_card_starts_at_the_composer_top_inset(cx: &mut TestAppContext) {
+        let metrics = UiMetrics::default();
+        let border = px(1.);
+
+        let (mut window_cx, _, composer) = composer_layout(cx, false);
+        let inset = ComposerInset::new(metrics, false);
+        let editor = window_cx
+            .debug_bounds("composer-input")
+            .expect("editor rendered");
+        let text_top = editor.top() + metrics.control_size().input_py();
+        let top = text_top - composer.top() - border;
+
+        assert!(
+            (top - inset.vertical).abs() < px(0.5),
+            "text {top:?} below the edge"
+        );
+
+        let (mut window_cx, _, composer) = composer_layout(cx, true);
+        let inset = ComposerInset::new(metrics, true);
+
+        let attachments = window_cx
+            .debug_bounds("composer-attachments")
+            .expect("attachment row rendered");
+        let editor = window_cx
+            .debug_bounds("composer-input")
+            .expect("editor rendered");
+        // The strip starts at the remove control's overhang, then the card.
+        let card_top = attachments.top() + px(6.) - composer.top() - border;
+        let gap = editor.top() + metrics.control_size().input_py() - attachments.bottom();
+
+        assert!(
+            (card_top - inset.vertical).abs() < px(0.5),
+            "card at {card_top:?}"
+        );
+        // Only the editor's own inset separates them.
+        assert!(
+            gap <= metrics.control_size().input_py() + px(0.5),
+            "card to text {gap:?}"
+        );
+    }
+}
+
+/// Where the composer's contents sit: the text, the first card and the first
+/// toolbar glyph share one leading edge, with a little more room at the sides
+/// than above and below.
+struct ComposerInset {
+    horizontal: Pixels,
+    vertical: Pixels,
+    /// The editor's own inset, which Kit sets from the control size; the
+    /// editor is pulled out by this much so its text starts at `horizontal`.
+    editor_horizontal: Pixels,
+    /// Offset of the editor box, so its text starts `vertical` below the edge
+    /// or a fixed gap below the attachment strip.
+    editor_top: Pixels,
+    toolbar_top: Pixels,
+    /// Pulls the toolbar back by how far an icon button's glyph sits inside it.
+    glyph_shift: Pixels,
+}
+
+impl ComposerInset {
+    fn new(metrics: UiMetrics, has_attachments: bool) -> Self {
+        let size = metrics.control_size();
+        let editor_top = if has_attachments {
+            (metrics.spacing(6.) - size.input_py()).max(px(0.))
+        } else {
+            -size.input_py()
+        };
+
+        Self {
+            horizontal: metrics.spacing(12.),
+            vertical: metrics.spacing(10.),
+            editor_horizontal: size.input_px(),
+            editor_top,
+            toolbar_top: (metrics.spacing(4.) - size.input_py()).max(px(0.)),
+            glyph_shift: -(crate::ui_kit::icon_button_size(metrics)
+                - crate::ui_kit::icon_glyph_size(metrics))
+                / 2.,
+        }
+    }
+}
+
+/// Room for three lines of typed text, two when compact, plus the editor's inset.
+fn composer_editor_height(metrics: UiMetrics) -> Pixels {
+    let lines = match metrics.density {
+        Density::Comfortable => 3.,
+        Density::Compact => 2.,
+    };
+
+    px(metrics.body_line_height) * lines + metrics.control_size().input_py() * 2.
+}
+
+/// Percent full at which the context ring switches from secondary to primary text color.
+const CONTEXT_NEARLY_FULL: f32 = 80.;
+
+/// What the context ring shows, says to VoiceOver, and details in its popover.
+#[derive(Debug, Clone, PartialEq)]
+struct ContextReadout {
+    /// Estimated tokens over the model's input limit, 0 to 100.
+    percent: f32,
+    label: String,
+    /// "42% full".
+    headline: String,
+    /// "≈54K of 922K tokens used".
+    tokens: String,
+    /// Shown only when images use at least half of their separate per-request limit.
+    images: Option<String>,
+}
+
+impl ContextReadout {
+    fn new(usage: &ContextUsage) -> Self {
+        let ratio = |used: usize, limit: usize| match limit {
+            0 => 0.,
+            // A display ratio needs no more than f32 precision.
+            limit => used as f32 / limit as f32,
+        };
+        let percent = (ratio(usage.estimated_tokens, usage.window_tokens) * 100.).clamp(0., 100.);
+        let headline = format!("{percent:.0}% full");
+        let label = if usage.summarized {
+            format!("Context {headline}, including a summary of earlier messages")
+        } else {
+            format!("Context {headline}")
+        };
+        let images = (ratio(usage.image_bytes, usage.image_budget_bytes) >= 0.5).then(|| {
+            format!(
+                "Images use {} of the {} MB allowed per request",
+                usage.image_bytes.div_ceil(1024 * 1024),
+                usage.image_budget_bytes / (1024 * 1024)
+            )
+        });
+
+        Self {
+            percent,
+            label,
+            headline,
+            tokens: format!(
+                "≈{} of {} tokens used",
+                compact_count(usage.estimated_tokens),
+                compact_count(usage.window_tokens)
+            ),
+            images,
+        }
+    }
+}
+
+/// The ring at the trailing end of the hint row, opening a popover with the details.
+fn context_ring(readout: ContextReadout, metrics: UiMetrics, cx: &App) -> impl IntoElement {
+    let color = if readout.percent >= CONTEXT_NEARLY_FULL {
+        cx.theme().foreground
+    } else {
+        cx.theme().muted_foreground
+    };
+    let trigger = Button::new("context-usage")
+        .ghost()
+        .debug_selector(|| "composer-context".to_owned())
+        .size(metrics.text(20.))
+        .p_0()
+        .accessibility_label(readout.label.clone())
+        .child(
+            ProgressCircle::new("context-usage-ring")
+                .value(readout.percent)
+                .color(color)
+                .size(metrics.text(12.)),
+        );
+
+    Popover::new("context-usage-popover")
+        // Opens above the ring, right-aligned, so it stays inside the panel's edge.
+        .anchor(gpui_kit::Anchor::BottomRight)
+        .trigger(trigger)
+        .content(move |_, _, cx| {
+            v_flex()
+                .debug_selector(|| "context-popover".to_owned())
+                .w(metrics.text(240.))
+                .gap(metrics.spacing(6.))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Context window"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(readout.headline.clone()),
+                )
+                .child(Progress::new("context-usage-bar").value(readout.percent))
+                .child(div().text_xs().child(readout.tokens.clone()))
+                .when_some(readout.images.clone(), |this, images| {
+                    this.child(div().text_xs().child(images))
+                })
+        })
+}
+
+/// A count with its noun, such as "1 image" or "3 images".
+fn counted(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
+
+/// A token count abbreviated for a narrow readout: 850, 42K, 1M, 1.05M.
+fn compact_count(count: usize) -> String {
+    let scaled = |value: usize, unit: usize, suffix: &str| {
+        let whole = value / unit;
+        let hundredths = (value % unit) * 100 / unit;
+
+        match hundredths {
+            0 => format!("{whole}{suffix}"),
+            _ if hundredths.is_multiple_of(10) => format!("{whole}.{}{suffix}", hundredths / 10),
+            _ => format!("{whole}.{hundredths:02}{suffix}"),
+        }
+    };
+
+    match count {
+        0..1_000 => count.to_string(),
+        1_000..1_000_000 => format!("{}K", count.div_ceil(1_000)),
+        _ => scaled(count, 1_000_000, "M"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::conversation_web_link;
+
+    #[test]
+    fn only_code_means_one_fence_and_nothing_around_it() {
+        assert!(super::is_only_fenced_code("```json\n{}\n```"));
+        assert!(super::is_only_fenced_code("\n~~~\na\n~~~\n"));
+        assert!(!super::is_only_fenced_code("look:\n```json\n{}\n```"));
+        assert!(!super::is_only_fenced_code("```a\n1\n```\n```b\n2\n```"));
+    }
+
+    #[test]
+    fn fenced_code_is_found_at_any_indent_but_not_inline() {
+        assert!(super::has_fenced_code("look:\n```json\n{}\n```"));
+        assert!(super::has_fenced_code("  ~~~\ncode\n~~~"));
+        assert!(!super::has_fenced_code("use `inline` code"));
+        assert!(!super::has_fenced_code("plain text"));
+    }
+
+    #[test]
+    fn web_links_accept_explicit_http_schemes_and_normalize_case() {
+        let link = conversation_web_link("HTTPS://Example.COM/docs?q=one%20two#section")
+            .expect("explicit HTTPS URL is allowed");
+
+        assert_eq!(
+            link.as_str(),
+            "https://example.com/docs?q=one%20two#section"
+        );
+        assert!(conversation_web_link("http://localhost:3000/docs").is_some());
+        assert!(conversation_web_link("https://[::1]/").is_some());
+    }
+
+    #[test]
+    fn other_schemes_and_malformed_links_are_refused_not_repaired() {
+        for link in [
+            "file:///Users/example/secret.txt",
+            "FiLe:///tmp/example",
+            "vscode://file/tmp/example",
+            "shortcuts://run-shortcut?name=Example",
+            "mailto:person@example.com",
+            "javascript:alert(1)",
+            "data:text/html,example",
+            "",
+            "example.com",
+            "//example.com/path",
+            "/relative/path",
+            "#section",
+            "https:example.com",
+            "https://",
+            "https:///example.com",
+            "https://example.com:invalid",
+            "https://[broken]/",
+            " https://example.com",
+            "https://example.com ",
+            "https://exa mple.com",
+            "https://example.com/line\nbreak",
+            "https://example.com/\u{0000}",
+            "https://example.com/\u{2003}",
+            "https://example.com\\path",
+            "http%3A//example.com",
+        ] {
+            assert!(
+                conversation_web_link(link).is_none(),
+                "must reject {link:?}"
+            );
+        }
+    }
+}

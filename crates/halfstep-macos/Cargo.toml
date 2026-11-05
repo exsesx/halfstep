@@ -1,0 +1,25 @@
+[package]
+name = "halfstep-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+async-channel.workspace = true
+block2.workspace = true
+global-hotkey.workspace = true
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSAccessibility", "NSAccessibilityProtocols", "NSAppearance", "NSApplication", "NSButton", "NSCell", "NSColor", "NSControl", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSFont", "NSFontDescriptor", "NSGlassEffectView", "NSGraphics", "NSImage", "NSImageCell", "NSImageView", "NSMenu", "NSParagraphStyle", "NSMenuItem", "NSPanel", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSScreen", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSText", "NSTextField", "NSUserInterfaceItemIdentification", "NSView", "NSVisualEffectView", "NSWindow", "NSWorkspace", "libc", "objc2-core-foundation", "objc2-quartz-core"] }
+objc2-core-foundation = { workspace = true, features = ["std", "CFData", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-graphics = { workspace = true, features = ["CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGDirectDisplay", "CGImage", "CGPDFDocument", "CGPDFPage", "CGWindow"] }
+objc2-foundation = { workspace = true, features = ["block2", "NSArray", "NSBundle", "NSCalendar", "NSData", "NSDate", "NSDateFormatter", "NSDictionary", "NSDistributedNotificationCenter", "NSEnumerator", "NSError", "NSFileManager", "NSFormatter", "NSGeometry", "NSLocale", "NSNotification", "NSOperation", "NSString", "NSTimer", "NSURL", "NSValue"] }
+objc2-image-io = { workspace = true, features = ["CGImageDestination", "CGImageSource", "objc2-core-graphics"] }
+objc2-quartz-core = { workspace = true, features = ["CALayer", "CAMetalLayer", "objc2-core-foundation"] }
+objc2-screen-capture-kit = { workspace = true, features = ["SCError", "SCScreenshotManager", "SCShareableContent", "SCStream", "block2", "libc", "objc2-core-foundation", "objc2-core-graphics"] }
+raw-window-handle = { workspace = true, features = ["std"] }
+resvg.workspace = true
+
+[lints]
+workspace = true

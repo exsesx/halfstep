@@ -1,0 +1,52 @@
+[workspace]
+members = [
+    "apps/desktop",
+    "crates/halfstep-core",
+    "crates/halfstep-macos",
+    "crates/halfstep-providers",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+async-channel = "2.5"
+base64 = "0.23"
+bezel-mermaid = "=0.2.24"
+block2 = "0.6.2"
+futures-core = "0.3"
+futures-util = "0.3"
+global-hotkey = "0.9"
+gpui-kit = "=0.9.0"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+markdown = "1.0"
+objc2 = "0.6.3"
+objc2-app-kit = { version = "0.3.2", default-features = false }
+objc2-core-foundation = { version = "0.3.2", default-features = false }
+objc2-core-graphics = { version = "0.3.2", default-features = false }
+objc2-foundation = { version = "0.3.2", default-features = false }
+objc2-image-io = { version = "0.3.2", default-features = false }
+objc2-quartz-core = { version = "0.3.2", default-features = false }
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false }
+raw-window-handle = "0.6.2"
+resvg = { version = "=0.46.0", default-features = false }
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+uuid = { version = "1.29", features = ["v4", "serde"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

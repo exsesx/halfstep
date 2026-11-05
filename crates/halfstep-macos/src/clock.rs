@@ -1,0 +1,78 @@
+//! Local calendar time, for timestamps shown in the interface.
+
+use objc2_foundation::{
+    NSCalendar, NSCalendarIdentifierGregorian, NSCalendarUnit, NSDate, NSDateFormatter, NSLocale,
+    ns_string,
+};
+
+/// A moment as the Gregorian calendar shows it in the user's current time zone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalTime {
+    pub year: i32,
+    /// 1 to 12.
+    pub month: u32,
+    /// 1 to 31.
+    pub day: u32,
+    /// 1 is Sunday, as Foundation numbers Gregorian weekdays.
+    pub weekday: u32,
+    pub hour: u32,
+    pub minute: u32,
+}
+
+/// The local time of `unix_ms`, milliseconds since the Unix epoch.
+///
+/// The calendar is always Gregorian, so day arithmetic on the result holds
+/// whatever calendar the user prefers; the time zone is the system's current one.
+pub fn local_time(unix_ms: u64) -> LocalTime {
+    // SAFETY: NSCalendarIdentifierGregorian is an immutable Foundation constant.
+    let identifier = unsafe { NSCalendarIdentifierGregorian };
+    let calendar =
+        NSCalendar::calendarWithIdentifier(identifier).unwrap_or_else(NSCalendar::currentCalendar);
+    // Milliseconds stay exact in an f64 for the next 285,000 years.
+    let date = NSDate::dateWithTimeIntervalSince1970(unix_ms as f64 / 1000.);
+    let part = |unit| {
+        let value = calendar.component_fromDate(unit, &date);
+
+        u32::try_from(value).unwrap_or_default()
+    };
+
+    LocalTime {
+        year: i32::try_from(calendar.component_fromDate(NSCalendarUnit::Year, &date))
+            .unwrap_or_default(),
+        month: part(NSCalendarUnit::Month),
+        day: part(NSCalendarUnit::Day),
+        weekday: part(NSCalendarUnit::Weekday),
+        hour: part(NSCalendarUnit::Hour),
+        minute: part(NSCalendarUnit::Minute),
+    }
+}
+
+/// Whether the user's locale, or the "24-hour time" choice in System Settings,
+/// shows times on a 24-hour clock. Read it when drawing: the choice can change at
+/// any time. Without an answer from Foundation, the 24-hour clock.
+pub fn uses_24_hour_clock() -> bool {
+    let locale = NSLocale::currentLocale();
+    // "j" asks for the locale's preferred hour field; a 12-hour clock adds "a",
+    // the AM/PM marker.
+    let format =
+        NSDateFormatter::dateFormatFromTemplate_options_locale(ns_string!("j"), 0, Some(&locale));
+
+    format.is_none_or(|format| !format.to_string().contains('a'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_time_reads_a_whole_calendar_date() {
+        // 2026-11-03 00:00 UTC: November 2 or 3 in every time zone.
+        let time = local_time(1_793_664_000_000);
+
+        assert_eq!(time.year, 2026);
+        assert_eq!(time.month, 11);
+        assert!((2..=3).contains(&time.day), "{time:?}");
+        assert!((1..=7).contains(&time.weekday));
+        assert!(time.hour < 24 && time.minute < 60);
+    }
+}

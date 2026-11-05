@@ -1,0 +1,187 @@
+//! What a conversation is for, written on its Context screen and sent before every
+//! later reply in it.
+
+use gpui_kit::Focusable as _;
+use gpui_kit::component::{
+    Sizable,
+    input::{InputEvent, Textarea, TextareaState},
+};
+use gpui_kit::{AnyElement, Context, Entity, Subscription, Window, prelude::*};
+use halfstep_core::SessionId;
+
+use super::{ChatView, Screen};
+use crate::appearance::UiMetrics;
+
+// Kit draws a placeholder without wrapping, so it breaks its own lines.
+const PLACEHOLDER: &str =
+    "For example: I'm migrating a Go service from Postgres 15 to 17.\nFlag breaking changes and skip basics.";
+
+/// The chat context field, loaded from the conversation when the Context screen
+/// opens and saved when it loses focus.
+pub(super) struct ChatContextEditor {
+    input: Entity<TextareaState>,
+    /// The conversation whose context the field holds.
+    session: Option<SessionId>,
+    _events: Subscription,
+}
+
+impl ChatContextEditor {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<ChatView>) -> Self {
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(3, 10)
+                .placeholder(PLACEHOLDER)
+        });
+        let events = cx.subscribe_in(&input, window, |this, _, event, _, cx| {
+            if let InputEvent::Blur = event {
+                this.save_chat_context(cx);
+            }
+        });
+
+        Self {
+            input,
+            session: None,
+            _events: events,
+        }
+    }
+}
+
+impl ChatView {
+    /// Shows the Context screen with the open conversation's saved chat context.
+    pub(super) fn open_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.snapshot else {
+            return;
+        };
+        let text = session.chat_context.clone().unwrap_or_default();
+
+        self.chat_context.session = Some(session.id);
+        self.chat_context
+            .input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+        self.screen = Screen::Context;
+        cx.notify();
+    }
+
+    /// Saves the field when it differs from the conversation's chat context.
+    fn save_chat_context(&mut self, cx: &mut Context<Self>) {
+        let (Some(engine), Some(id)) = (self.engine.clone(), self.chat_context.session) else {
+            return;
+        };
+        let text = self.chat_context.input.read(cx).value().trim().to_owned();
+        let saved = self
+            .snapshot
+            .as_ref()
+            .filter(|session| session.id == id)
+            .and_then(|session| session.chat_context.as_deref())
+            .unwrap_or_default();
+
+        if text == saved {
+            return;
+        }
+
+        // The saved conversation arrives as an engine event, like other changes.
+        cx.spawn(async move |view, cx| {
+            if let Err(error) = engine.set_chat_context(id, Some(text)).await {
+                let _ = view.update(cx, |this, cx| {
+                    this.error = Some(error.to_string());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn render_chat_context(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ring = crate::ui_kit::keyboard_focused(
+            "chat-context-focus",
+            &self.chat_context.input.focus_handle(cx),
+            window,
+            cx,
+        );
+        let metrics = UiMetrics::read(cx);
+
+        crate::ui_kit::setting_row(
+            "Chat context",
+            "Every reply in this conversation sees this. Changes apply from the next reply.",
+            None,
+            cx,
+        )
+        .child(crate::ui_kit::framed_field(
+            Textarea::new(&self.chat_context.input)
+                .with_size(metrics.control_size())
+                .bordered(false)
+                .disabled(self.busy)
+                .aria_label("Chat context"),
+            ring,
+            cx,
+        ))
+        .into_any_element()
+    }
+
+    /// Whether the open conversation has chat context, which the toolbar shows.
+    pub(super) fn has_chat_context(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|session| session.chat_context.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat_view::alignment_tests::fixture;
+    use gpui::{TestAppContext, VisualTestContext};
+    use gpui_kit::{AppContext, Bounds, Point, WindowBounds, WindowOptions, px, size};
+
+    #[gpui::test]
+    fn the_context_screen_shows_the_saved_chat_context(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(UiMetrics::default());
+        });
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(440.), px(800.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        let mut view = fixture(window, cx);
+                        if let Some(session) = &mut view.snapshot {
+                            session.chat_context = Some("Postgres 17 migration".to_owned());
+                        }
+
+                        view
+                    })
+                },
+            )
+            .expect("open chat context fixture")
+        });
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+
+        window_cx.update(|window, cx| {
+            view.update(cx, |chat, cx| chat.open_context(window, cx));
+        });
+        window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        window_cx.update(|_, cx| {
+            let chat = view.read(cx);
+
+            assert!(matches!(chat.screen, Screen::Context));
+            assert!(chat.has_chat_context());
+            assert_eq!(
+                chat.chat_context.input.read(cx).value().as_ref(),
+                "Postgres 17 migration"
+            );
+        });
+    }
+}

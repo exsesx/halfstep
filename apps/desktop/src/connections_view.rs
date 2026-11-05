@@ -1,0 +1,1561 @@
+use std::{collections::HashMap, fs, future::Future, io, path::PathBuf};
+
+use gpui_kit::Focusable as _;
+use gpui_kit::component::{
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt,
+    button::{Button, ButtonCustomVariant, ButtonVariants},
+    dialog::{DialogAction, DialogFooter},
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    list::ListItem,
+    scroll::ScrollableElement,
+    switch::Switch,
+    v_flex,
+};
+use gpui_kit::{
+    AnyElement, Context, Entity, EventEmitter, FontWeight, Render, Task, Window, assets, div,
+    prelude::*,
+};
+use halfstep_core::{ModelSelection, Provider, ProviderError};
+use halfstep_providers::{
+    AvailableModel, ConnectionStatus, Connections, PendingLogin, SavedAccount,
+};
+use serde::{Deserialize, Serialize};
+use tokio::{runtime::Handle, task::AbortHandle};
+
+use crate::{
+    appearance::UiMetrics,
+    model_names,
+    model_picker::{ModelChoices, PROVIDERS, provider_name, same_model},
+    tooltips::tooltip,
+    ui_kit::{hover_fill, icon_button, pressed_fill, sized_like_icon_button},
+};
+
+pub(crate) const MANAGE_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
+
+/// Unstarred catalog rows drawn at once; search narrows longer catalogs.
+const LISTED_MODELS: usize = 60;
+
+/// Height of the models scroll box at comfortable density: about eight rows.
+const MODEL_LIST_HEIGHT: f32 = 320.;
+
+pub(crate) enum ConnectionsEvent {
+    ModelSelected(ModelSelection),
+    SelectionCleared,
+    /// Stars or provider switches changed; saved in settings, never with credentials.
+    ChoicesChanged(ModelChoices),
+    PauseRequested(async_channel::Sender<Result<(), String>>),
+}
+
+fn model_selection(
+    provider: Provider,
+    model: &AvailableModel,
+    status: &ConnectionStatus,
+) -> ModelSelection {
+    ModelSelection {
+        provider,
+        model: model.id.clone(),
+        display_name: Some(model.name.clone()),
+        account_id: account_id(status).map(str::to_owned),
+    }
+}
+
+fn account_id(status: &ConnectionStatus) -> Option<&str> {
+    match status {
+        ConnectionStatus::ChatGpt { account, .. } => Some(account.id.as_str()),
+        _ => None,
+    }
+}
+
+fn has_credential(status: &ConnectionStatus) -> bool {
+    !matches!(status, ConnectionStatus::Disconnected)
+}
+
+/// A provider's live catalog. A ChatGPT catalog belongs to the account that loaded it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Catalog {
+    account_id: Option<String>,
+    models: Vec<AvailableModel>,
+}
+
+/// What a status change made unusable, so the owner can be told.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Invalidated {
+    selection: bool,
+    choices: bool,
+    catalog: bool,
+}
+
+/// Loaded catalogs saved beside the settings, so Connections lists models at launch
+/// without fetching them. It holds model IDs, names, and the ChatGPT account each
+/// list belongs to, never credentials. A status check drops a saved catalog whose
+/// account or key is gone, as it does a live one.
+pub(crate) struct CatalogCache {
+    path: PathBuf,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+struct SavedCatalog {
+    provider: Provider,
+    account_id: Option<String>,
+    models: Vec<SavedModel>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+struct SavedModel {
+    id: String,
+    name: String,
+}
+
+impl CatalogCache {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// The saved catalogs. A missing or unreadable file is an empty cache: the next
+    /// refresh replaces it.
+    fn load(&self) -> HashMap<Provider, Catalog> {
+        let Ok(bytes) = fs::read(&self.path) else {
+            return HashMap::new();
+        };
+        let Ok(saved) = serde_json::from_slice::<Vec<SavedCatalog>>(&bytes) else {
+            return HashMap::new();
+        };
+
+        saved
+            .into_iter()
+            .map(|catalog| {
+                let models = catalog
+                    .models
+                    .into_iter()
+                    .map(|model| AvailableModel {
+                        id: model.id,
+                        name: model.name,
+                    })
+                    .collect();
+
+                (
+                    catalog.provider,
+                    Catalog {
+                        account_id: catalog.account_id,
+                        models,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn save(&self, catalogs: &HashMap<Provider, Catalog>) -> io::Result<()> {
+        let saved: Vec<_> = PROVIDERS
+            .into_iter()
+            .filter_map(|provider| {
+                let catalog = catalogs.get(&provider)?;
+
+                Some(SavedCatalog {
+                    provider,
+                    account_id: catalog.account_id.clone(),
+                    models: catalog
+                        .models
+                        .iter()
+                        .map(|model| SavedModel {
+                            id: model.id.clone(),
+                            name: model.name.clone(),
+                        })
+                        .collect(),
+                })
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&saved)?;
+        let parent = self.path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "cache path has no directory")
+        })?;
+        fs::create_dir_all(parent)?;
+        let pending = self.path.with_extension("json.tmp");
+        fs::write(&pending, bytes)?;
+
+        fs::rename(pending, &self.path)
+    }
+}
+
+/// Connection state apart from the view, so status changes are testable without GPUI.
+#[derive(Default)]
+struct ConnectionState {
+    statuses: HashMap<Provider, ConnectionStatus>,
+    catalogs: HashMap<Provider, Catalog>,
+    selection: Option<ModelSelection>,
+    choices: ModelChoices,
+}
+
+impl ConnectionState {
+    fn status(&self, provider: Provider) -> &ConnectionStatus {
+        self.statuses
+            .get(&provider)
+            .unwrap_or(&ConnectionStatus::Disconnected)
+    }
+
+    fn is_listed(&self, provider: Provider) -> bool {
+        self.choices.is_enabled(provider) && self.status(provider).is_connected()
+    }
+
+    /// Records a freshly read status. Losing the credential, or a different ChatGPT
+    /// account, drops that provider's catalog, current model, and stars.
+    fn apply_status(&mut self, provider: Provider, status: ConnectionStatus) -> Invalidated {
+        let connected = has_credential(&status);
+        let account = account_id(&status).map(str::to_owned);
+        let usable = |selection: &ModelSelection| {
+            selection.provider != provider
+                || (connected && (provider != Provider::ChatGpt || selection.account_id == account))
+        };
+        let mut invalidated = Invalidated::default();
+
+        if self
+            .catalogs
+            .get(&provider)
+            .is_some_and(|catalog| !connected || catalog.account_id != account)
+        {
+            self.catalogs.remove(&provider);
+            invalidated.catalog = true;
+        }
+
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| !usable(selection))
+        {
+            self.selection = None;
+            invalidated.selection = true;
+        }
+
+        invalidated.choices = self.choices.retain_favorites(usable);
+        self.statuses.insert(provider, status);
+
+        invalidated
+    }
+
+    fn load_catalog(&mut self, provider: Provider, models: Vec<AvailableModel>) -> bool {
+        let status = self.status(provider).clone();
+        let mut renamed = false;
+
+        if let Some(selection) = self.selection.as_mut()
+            && selection.provider == provider
+            && let Some(model) = models.iter().find(|model| model.id == selection.model)
+            && selection.display_name.as_deref() != Some(model.name.as_str())
+        {
+            selection.display_name = Some(model.name.clone());
+            renamed = true;
+        }
+
+        self.catalogs.insert(
+            provider,
+            Catalog {
+                account_id: account_id(&status).map(str::to_owned),
+                models,
+            },
+        );
+
+        renamed
+    }
+
+    /// Starred models first, then the loaded catalogs of providers that are on, all
+    /// filtered by `query`. Returns the rows and how many unstarred models matched.
+    fn model_rows(&self, query: &str) -> (Vec<ModelSelection>, usize) {
+        let query = query.trim().to_lowercase();
+        let matches = |selection: &ModelSelection| {
+            query.is_empty()
+                || model_names::display_name(selection)
+                    .to_lowercase()
+                    .contains(&query)
+                || selection.model.to_lowercase().contains(&query)
+                || provider_name(selection.provider)
+                    .to_lowercase()
+                    .contains(&query)
+        };
+        let mut rows: Vec<_> = PROVIDERS
+            .into_iter()
+            .filter(|provider| self.choices.is_enabled(*provider))
+            .flat_map(|provider| {
+                self.choices
+                    .favorites
+                    .iter()
+                    .filter(move |favorite| favorite.provider == provider)
+            })
+            .filter(|favorite| matches(favorite))
+            .cloned()
+            .collect();
+        let unstarred: Vec<_> = PROVIDERS
+            .into_iter()
+            .filter(|provider| self.is_listed(*provider))
+            .flat_map(|provider| {
+                let status = self.status(provider);
+                self.catalogs
+                    .get(&provider)
+                    .into_iter()
+                    .flat_map(|catalog| catalog.models.iter())
+                    .map(move |model| model_selection(provider, model, status))
+            })
+            .filter(|selection| !self.choices.is_favorite(selection) && matches(selection))
+            .collect();
+        let matched = unstarred.len();
+
+        rows.extend(unstarred.into_iter().take(LISTED_MODELS));
+
+        (rows, matched)
+    }
+}
+
+pub(crate) struct ConnectionsView {
+    connections: Connections,
+    runtime: Handle,
+    state: ConnectionState,
+    /// Where loaded catalogs are saved; `None` keeps them for this launch only.
+    catalog_cache: Option<CatalogCache>,
+    status_loaded: bool,
+    accounts: Vec<SavedAccount>,
+    /// The provider whose key field or sign-in is open.
+    setup: Option<Provider>,
+    key_input: Entity<InputState>,
+    search: Entity<InputState>,
+    /// Whether the key and search fields were focused with Tab, read once per
+    /// render; only then do they show a focus ring.
+    key_ring: bool,
+    search_ring: bool,
+    catalog_errors: Vec<(Provider, String)>,
+    busy: bool,
+    signing_in: bool,
+    message: Option<String>,
+    error: Option<String>,
+    operation: Option<AbortHandle>,
+    bridge: Option<Task<()>>,
+}
+
+impl EventEmitter<ConnectionsEvent> for ConnectionsView {}
+
+impl ConnectionsView {
+    pub(crate) fn new(
+        connections: Connections,
+        runtime: Handle,
+        initial_selection: Option<ModelSelection>,
+        choices: ModelChoices,
+        catalog_cache: Option<CatalogCache>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Paste your API key")
+        });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models"));
+        cx.subscribe_in(&key_input, window, |this, _, event, window, cx| {
+            if let InputEvent::PressEnter { .. } = event
+                && let Some(provider) = this.setup
+            {
+                this.save_key(provider, window, cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&search, |_, _, event, cx| {
+            if let InputEvent::Change = event {
+                cx.notify();
+            }
+        })
+        .detach();
+
+        Self {
+            connections,
+            runtime,
+            state: ConnectionState {
+                selection: initial_selection.filter(|selection| !selection.model.is_empty()),
+                choices,
+                catalogs: catalog_cache
+                    .as_ref()
+                    .map(CatalogCache::load)
+                    .unwrap_or_default(),
+                ..ConnectionState::default()
+            },
+            catalog_cache,
+            status_loaded: false,
+            accounts: vec![],
+            setup: None,
+            key_input,
+            search,
+            key_ring: false,
+            search_ring: false,
+            catalog_errors: vec![],
+            busy: false,
+            signing_in: false,
+            message: None,
+            error: None,
+            operation: None,
+            bridge: None,
+        }
+    }
+
+    pub(crate) fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let connections = self.connections.clone();
+        self.run(
+            async move { connections.overview().await },
+            |this, overview, _, cx| {
+                for (provider, status) in overview.statuses {
+                    let invalidated = this.state.apply_status(provider, status);
+                    this.publish(invalidated, cx);
+                }
+                this.status_loaded = true;
+                this.accounts = overview.accounts;
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Mirrors a model chosen elsewhere, such as the composer's menu.
+    pub(crate) fn set_selection(
+        &mut self,
+        selection: Option<ModelSelection>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.selection = selection;
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_pending(&mut self, cx: &mut Context<Self>) {
+        if let Some(operation) = self.operation.take() {
+            operation.abort();
+        }
+        self.bridge = None;
+        self.busy = false;
+        self.signing_in = false;
+        cx.notify();
+    }
+
+    fn run<T: Send + 'static>(
+        &mut self,
+        future: impl Future<Output = Result<T, ProviderError>> + Send + 'static,
+        complete: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(operation) = self.operation.take() {
+            operation.abort();
+        }
+        self.busy = true;
+        self.error = None;
+        self.message = None;
+        let task = self.runtime.spawn(future);
+        self.operation = Some(task.abort_handle());
+        self.bridge = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.operation = None;
+                this.busy = false;
+                match result {
+                    Ok(Ok(value)) => complete(this, value, window, cx),
+                    Ok(Err(error)) => {
+                        this.signing_in = false;
+                        this.error = Some(error.message);
+                    }
+                    Err(error) if error.is_cancelled() => this.signing_in = false,
+                    Err(_) => {
+                        this.signing_in = false;
+                        this.error =
+                            Some("The connection action was interrupted. Try again.".into());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn mutate<T: Send + 'static>(
+        &mut self,
+        future: impl Future<Output = Result<T, ProviderError>> + Send + 'static,
+        complete: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (sender, receiver) = async_channel::bounded(1);
+        cx.emit(ConnectionsEvent::PauseRequested(sender));
+        self.run(
+            async move {
+                receiver
+                    .recv()
+                    .await
+                    .map_err(|_| ProviderError {
+                        message:
+                            "Could not pause the conversation before changing this connection."
+                                .into(),
+                        retryable: false,
+                    })?
+                    .map_err(|message| ProviderError {
+                        message,
+                        retryable: false,
+                    })?;
+
+                future.await
+            },
+            complete,
+            window,
+            cx,
+        );
+    }
+
+    fn publish(&self, invalidated: Invalidated, cx: &mut Context<Self>) {
+        if invalidated.catalog {
+            self.save_catalogs();
+        }
+        if invalidated.selection {
+            cx.emit(ConnectionsEvent::SelectionCleared);
+        }
+        if invalidated.choices {
+            cx.emit(ConnectionsEvent::ChoicesChanged(self.state.choices.clone()));
+        }
+    }
+
+    /// Saves the loaded catalogs. A failed write only costs a fetch next launch, so
+    /// it is not reported.
+    fn save_catalogs(&self) {
+        if let Some(cache) = &self.catalog_cache {
+            let _ = cache.save(&self.state.catalogs);
+        }
+    }
+
+    fn apply_status(
+        &mut self,
+        provider: Provider,
+        status: ConnectionStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let invalidated = self.state.apply_status(provider, status);
+        self.status_loaded = true;
+        self.publish(invalidated, cx);
+    }
+
+    fn open_setup(
+        &mut self,
+        provider: Option<Provider>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.setup != provider {
+            self.key_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.setup = provider;
+        cx.notify();
+    }
+
+    /// The switch on a provider row. Turning on a provider without a credential opens
+    /// its key field or sign-in; turning one off hides its models and keeps the key.
+    fn switch_provider(
+        &mut self,
+        provider: Provider,
+        on: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let connected = has_credential(self.state.status(provider));
+        self.message = None;
+        self.error = None;
+
+        if on {
+            self.state.choices.set_enabled(provider, true);
+            if !connected {
+                self.open_setup(Some(provider), window, cx);
+            }
+        } else if !connected && self.setup == Some(provider) {
+            self.open_setup(None, window, cx);
+        } else {
+            self.state.choices.set_enabled(provider, false);
+            if self.setup == Some(provider) {
+                self.open_setup(None, window, cx);
+            }
+            if self
+                .state
+                .selection
+                .as_ref()
+                .is_some_and(|selection| selection.provider == provider)
+            {
+                self.state.selection = None;
+                cx.emit(ConnectionsEvent::SelectionCleared);
+            }
+        }
+
+        cx.emit(ConnectionsEvent::ChoicesChanged(self.state.choices.clone()));
+        cx.notify();
+    }
+
+    fn choose_model(&mut self, selection: ModelSelection, cx: &mut Context<Self>) {
+        self.state.selection = Some(selection.clone());
+        self.message = None;
+        cx.emit(ConnectionsEvent::ModelSelected(selection));
+        cx.notify();
+    }
+
+    fn toggle_favorite(&mut self, selection: &ModelSelection, cx: &mut Context<Self>) {
+        self.state.choices.toggle_favorite(selection);
+        cx.emit(ConnectionsEvent::ChoicesChanged(self.state.choices.clone()));
+        cx.notify();
+    }
+
+    /// Fetches the live catalogs of `providers`. One provider's failure does not hide
+    /// the others' models.
+    fn load_models(
+        &mut self,
+        providers: Vec<Provider>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if providers.is_empty() {
+            self.message = Some("Turn on a connected provider to load its models.".into());
+            cx.notify();
+
+            return;
+        }
+
+        let connections = self.connections.clone();
+        self.run(
+            async move {
+                let mut results = Vec::with_capacity(providers.len());
+                for provider in providers {
+                    results.push((provider, connections.models(provider).await));
+                }
+
+                Ok(results)
+            },
+            |this, results, _, cx| {
+                let mut count = 0;
+                this.catalog_errors.clear();
+
+                for (provider, result) in results {
+                    match result {
+                        Ok(models) => {
+                            count += models.len();
+                            if this.state.load_catalog(provider, models)
+                                && let Some(selection) = this.state.selection.clone()
+                            {
+                                cx.emit(ConnectionsEvent::ModelSelected(selection));
+                            }
+                        }
+                        Err(error) => this.catalog_errors.push((provider, error.message)),
+                    }
+                }
+                this.save_catalogs();
+
+                this.message = Some(if count == 0 && this.catalog_errors.is_empty() {
+                    "No models were returned. Check account access and try again.".into()
+                } else {
+                    "Star the models you want in the composer's model menu.".into()
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn listed_providers(&self) -> Vec<Provider> {
+        PROVIDERS
+            .into_iter()
+            .filter(|provider| self.state.is_listed(*provider))
+            .collect()
+    }
+
+    fn save_key(&mut self, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.key_input.read(cx).value().to_string();
+        if key.trim().is_empty() {
+            self.error = Some("Paste an API key before saving.".into());
+            cx.notify();
+
+            return;
+        }
+
+        self.key_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        let connections = self.connections.clone();
+        self.mutate(
+            async move { connections.save_api_key(provider, key).await },
+            move |this, status, window, cx| {
+                // A new key may reach a different account, so its old catalog is dropped.
+                this.state.catalogs.remove(&provider);
+                this.save_catalogs();
+                this.apply_status(provider, status, cx);
+                this.open_setup(None, window, cx);
+                this.message = Some(format!(
+                    "{} key saved in Keychain. Refresh models to load its catalog.",
+                    provider_name(provider)
+                ));
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn start_login(&mut self, new_account: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let connections = self.connections.clone();
+        self.signing_in = true;
+        self.mutate(
+            async move {
+                if new_account {
+                    connections.begin_add_chatgpt_account().await
+                } else {
+                    connections.begin_chatgpt_login().await
+                }
+            },
+            |this, pending, window, cx| {
+                cx.open_url(&pending.authorization_url);
+                this.wait_for_login(pending, window, cx);
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn wait_for_login(
+        &mut self,
+        pending: PendingLogin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let connections = self.connections.clone();
+        self.mutate(
+            async move {
+                let status = pending.finish().await?;
+                let accounts = connections.accounts().await?;
+                let notice = connections.needs_plan_notice().await?;
+
+                Ok((status, accounts, notice))
+            },
+            |this, (status, accounts, notice), window, cx| {
+                this.signing_in = false;
+                this.accounts = accounts;
+                this.apply_status(Provider::ChatGpt, status, cx);
+                this.open_setup(None, window, cx);
+                if notice {
+                    this.show_plan_notice(window, cx);
+                } else if this.state.status(Provider::ChatGpt).is_connected() {
+                    this.load_models(vec![Provider::ChatGpt], window, cx);
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn show_plan_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let owner = owner.clone();
+            dialog.title("You're using your ChatGPT plan")
+                .close_button(false)
+                .overlay_closable(false)
+                .child("Eligible requests in Halfstep use your ChatGPT plan or credits balance. You can manage usage in ChatGPT settings.")
+                .footer(DialogFooter::new().child(DialogAction::new().child(Button::new("acknowledge-chatgpt-plan").with_size(UiMetrics::read(cx).control_size()).primary().label("Got it"))))
+                .on_ok(move |_, window, cx| {
+                    let _ = owner.update(cx, |this, cx| {
+                        let connections = this.connections.clone();
+                        this.mutate(async move { connections.acknowledge_plan_notice().await }, |this, (), window, cx| this.load_models(vec![Provider::ChatGpt], window, cx), window, cx);
+                    });
+
+                    true
+                })
+        });
+    }
+
+    fn choose_account(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .accounts
+            .iter()
+            .any(|account| account.active && account.id == id)
+        {
+            return;
+        }
+
+        let connections = self.connections.clone();
+        self.mutate(
+            async move {
+                let status = connections.select_account(&id).await?;
+                let accounts = connections.accounts().await?;
+
+                Ok((status, accounts))
+            },
+            |this, (status, accounts), window, cx| {
+                this.accounts = accounts;
+                this.apply_status(Provider::ChatGpt, status, cx);
+                if this.state.status(Provider::ChatGpt).is_connected() {
+                    this.load_models(vec![Provider::ChatGpt], window, cx);
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn disconnect(&mut self, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
+        let connections = self.connections.clone();
+        self.mutate(
+            async move {
+                let result = connections.disconnect(provider).await;
+                let status = connections.status(provider).await?;
+                let accounts = connections.accounts().await?;
+
+                Ok((status, accounts, result.err()))
+            },
+            move |this, (status, accounts, error), _, cx| {
+                this.accounts = accounts;
+                this.error = error.map(|error| error.message);
+                this.apply_status(provider, status, cx);
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn status_line(&self, provider: Provider, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = UiMetrics::read(cx);
+        let status = self.state.status(provider);
+        let muted = cx.theme().muted_foreground;
+        let text = match status {
+            _ if !self.status_loaded => String::new(),
+            ConnectionStatus::Disconnected => "Not connected".into(),
+            ConnectionStatus::ApiKeySaved => "Connected with an API key".into(),
+            ConnectionStatus::ChatGpt {
+                account,
+                plan_enabled: true,
+            } => format!("Using ChatGPT plan · {}", account.label),
+            ConnectionStatus::ChatGpt { .. } => status.label(),
+        };
+
+        h_flex()
+            .gap(metrics.spacing(4.))
+            .min_w_0()
+            .when(self.status_loaded && status.is_connected(), |row| {
+                row.child(
+                    Icon::new(assets::IconName::CircleCheck)
+                        .xsmall()
+                        .flex_none()
+                        .text_color(cx.theme().success),
+                )
+            })
+            .child(div().text_xs().text_color(muted).truncate().child(text))
+            .into_any_element()
+    }
+
+    fn provider_row(&self, index: usize, provider: Provider, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = UiMetrics::read(cx);
+        let name = provider_name(provider);
+        let status = self.state.status(provider);
+        let connected = has_credential(status);
+        let setup = self.setup == Some(provider);
+        let on = setup || (connected && self.state.choices.is_enabled(provider));
+
+        v_flex()
+            .id(("provider-row", index))
+            .px(metrics.spacing(12.))
+            .py(metrics.spacing(8.))
+            .gap(metrics.spacing(8.))
+            .when(index > 0, |row| {
+                row.border_t_1().border_color(cx.theme().border)
+            })
+            .child(
+                h_flex()
+                    .gap(metrics.spacing(8.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(name))
+                            .child(self.status_line(provider, cx)),
+                    )
+                    .when(connected, |row| {
+                        row.child(
+                            Button::new(("disconnect-provider", index))
+                                .ghost()
+                                .small()
+                                .label(if provider == Provider::ChatGpt {
+                                    "Sign out"
+                                } else {
+                                    "Remove key"
+                                })
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.disconnect(provider, window, cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        Switch::new(("provider-switch", index))
+                            .with_size(metrics.control_size())
+                            .accessibility_label(format!("Use {name}"))
+                            .checked(on)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, on, window, cx| {
+                                this.switch_provider(provider, *on, window, cx)
+                            })),
+                    ),
+            )
+            .when(setup && provider != Provider::ChatGpt, |row| {
+                row.child(self.key_setup(provider, cx))
+            })
+            .when(
+                provider == Provider::ChatGpt && (setup || connected),
+                |row| row.child(self.chatgpt_controls(connected, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn key_setup(&self, provider: Provider, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = UiMetrics::read(cx);
+
+        v_flex()
+            .gap(metrics.spacing(6.))
+            .child(
+                h_flex()
+                    .gap(metrics.spacing(8.))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.key_input)
+                                .with_size(metrics.control_size())
+                                .focus_bordered(self.key_ring)
+                                .id("provider-api-key")
+                                .disabled(self.busy)
+                                .aria_label(format!("{} API key", provider_name(provider))),
+                        ),
+                    )
+                    .child(
+                        Button::new("save-provider-key")
+                            .primary()
+                            .with_size(metrics.control_size())
+                            .label("Save")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.save_key(provider, window, cx)
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Billed separately by this provider."),
+            )
+            .into_any_element()
+    }
+
+    fn chatgpt_controls(&self, connected: bool, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = UiMetrics::read(cx);
+
+        v_flex()
+            .gap(metrics.spacing(8.))
+            .when(!connected, |controls| {
+                controls.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Eligible requests use your ChatGPT plan or credits balance. Halfstep does not import your ChatGPT conversations or memory."),
+                )
+            })
+            .when(self.accounts.len() > 1, |controls| {
+                controls.child(
+                    h_flex()
+                        .gap(metrics.spacing(4.))
+                        .flex_wrap()
+                        .children(self.accounts.iter().map(|account| {
+                            let id = account.id.clone();
+                            Button::new(format!("chatgpt-account-{}", account.id))
+                                .outline()
+                                .small()
+                                .label(account.label.clone())
+                                .selected(account.active)
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.choose_account(id.clone(), window, cx)
+                                }))
+                        })),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap(metrics.spacing(8.))
+                    .flex_wrap()
+                    .when(!connected, |row| {
+                        row.child(
+                            Button::new("continue-chatgpt")
+                                .primary()
+                                .with_size(metrics.control_size())
+                                .label("Continue with ChatGPT")
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_login(false, window, cx)
+                                })),
+                        )
+                    })
+                    .when(connected, |row| {
+                        row.child(
+                            Button::new("add-chatgpt-account")
+                                .ghost()
+                                .small()
+                                .label("Add account")
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_login(true, window, cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("manage-chatgpt-usage")
+                            .link()
+                            .small()
+                            .label("Manage usage")
+                            .on_click(|_, _, cx| cx.open_url(MANAGE_USAGE_URL)),
+                    ),
+            )
+            .when(self.signing_in, |controls| {
+                controls.child(
+                    h_flex()
+                        .gap(metrics.spacing(12.))
+                        .items_center()
+                        .child(div().text_xs().child("Finish signing in in your browser."))
+                        .child(
+                            Button::new("cancel-chatgpt-login")
+                                .ghost()
+                                .small()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cancel_pending(cx);
+                                    this.refresh(window, cx);
+                                })),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// One model in the list: the whole row uses the model, the current model has a
+    /// check in a leading column like the composer's menu, and the star sits at the
+    /// trailing edge. Rows under Starred name their provider, since providers mix there.
+    fn model_row(
+        &self,
+        index: usize,
+        selection: ModelSelection,
+        starred: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let metrics = UiMetrics::read(cx);
+        let name = model_names::display_name(&selection);
+        let provider = provider_name(selection.provider);
+        let current = self
+            .state
+            .selection
+            .as_ref()
+            .is_some_and(|current| same_model(current, &selection));
+        let star_label = if starred { "Unstar" } else { "Star" };
+        // Starred and unstarred share one neutral color; only the fill differs.
+        let star_color = cx.theme().muted_foreground;
+        let star = selection.clone();
+
+        let star_button = sized_like_icon_button(
+            Button::new(("model-star", index))
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .foreground(star_color)
+                        .hover(hover_fill(cx))
+                        .active(pressed_fill(cx)),
+                )
+                .icon(
+                    Icon::new(if starred {
+                        assets::IconName::StarFill
+                    } else {
+                        assets::IconName::Star
+                    })
+                    .text_color(star_color),
+                )
+                .accessibility_label(format!("{star_label} {name}"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    // The row behind the star would otherwise also use the model.
+                    cx.stop_propagation();
+                    this.toggle_favorite(&star, cx);
+                })),
+            metrics,
+        );
+
+        ListItem::new(("model-row", index))
+            .h(metrics.spacing(36.))
+            .px(metrics.spacing(8.))
+            .rounded_md()
+            .text_sm()
+            .accessibility_label(format!("Use {name} from {provider}"))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.spacing(8.))
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .w(metrics.text(16.))
+                            .justify_center()
+                            .when(current, |slot| {
+                                slot.child(Icon::new(assets::IconName::Check).xsmall())
+                            }),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .when(starred, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(provider),
+                        )
+                    })
+                    .child(tooltip(
+                        ("model-star-tooltip", index),
+                        star_label,
+                        star_button,
+                    )),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.choose_model(selection.clone(), cx)))
+            .into_any_element()
+    }
+
+    fn model_group_heading(&self, heading: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = UiMetrics::read(cx);
+
+        div()
+            .px(metrics.spacing(8.))
+            .pt(metrics.spacing(8.))
+            .pb(metrics.spacing(4.))
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(cx.theme().muted_foreground)
+            .child(heading)
+            .into_any_element()
+    }
+
+    /// The models list sits in a fixed-height scroll box, so searching changes what
+    /// the box shows and never the height of the panel around it.
+    fn models_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = UiMetrics::read(cx);
+        let muted = cx.theme().muted_foreground;
+        let query = self.search.read(cx).value().to_string();
+        let (rows, matched) = self.state.model_rows(&query);
+        let listed = self.listed_providers();
+        let hidden = matched.saturating_sub(LISTED_MODELS);
+        let empty = if listed.is_empty() {
+            "Turn on a connected provider to list its models."
+        } else if query.trim().is_empty() {
+            "Refresh models to load the catalogs of the providers that are on."
+        } else {
+            "No models match this search."
+        };
+
+        let mut list = v_flex().p(metrics.spacing(4.));
+        let mut group = None;
+
+        if rows.is_empty() {
+            list = list.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(metrics.spacing(16.))
+                    .text_xs()
+                    .text_color(muted)
+                    .child(empty),
+            );
+        }
+
+        // Starred rows come first, then each provider's catalog in provider order.
+        for (index, selection) in rows.into_iter().enumerate() {
+            let starred = self.state.choices.is_favorite(&selection);
+            let heading = if starred {
+                "Starred"
+            } else {
+                provider_name(selection.provider)
+            };
+
+            if group != Some(heading) {
+                group = Some(heading);
+                list = list.child(self.model_group_heading(heading, cx));
+            }
+
+            list = list.child(self.model_row(index, selection, starred, cx));
+        }
+
+        if hidden > 0 {
+            list = list.child(
+                div()
+                    .px(metrics.spacing(8.))
+                    .py(metrics.spacing(8.))
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!("{hidden} more models. Search to narrow the list.")),
+            );
+        }
+
+        v_flex()
+            .gap(metrics.spacing(8.))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap(metrics.spacing(12.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Models"),
+                    )
+                    .child(
+                        icon_button(
+                            "load-provider-models",
+                            assets::IconName::RefreshCw,
+                            "Refresh models",
+                        )
+                        .disabled(self.busy || listed.is_empty())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let providers = this.listed_providers();
+                            this.load_models(providers, window, cx)
+                        })),
+                    ),
+            )
+            .child(
+                Input::new(&self.search)
+                    .with_size(metrics.control_size())
+                    .focus_bordered(self.search_ring)
+                    .id("model-search")
+                    .cleanable(true)
+                    .aria_label("Search models"),
+            )
+            .children(self.catalog_errors.iter().map(|(provider, error)| {
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(format!("{}: {error}", provider_name(*provider)))
+            }))
+            .child(
+                div()
+                    .id("model-list")
+                    .h(metrics.spacing(MODEL_LIST_HEIGHT))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .overflow_hidden()
+                    .child(list.size_full().overflow_y_scrollbar()),
+            )
+            .into_any_element()
+    }
+}
+
+impl Drop for ConnectionsView {
+    fn drop(&mut self) {
+        if let Some(operation) = self.operation.take() {
+            operation.abort();
+        }
+    }
+}
+
+impl Render for ConnectionsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let metrics = UiMetrics::read(cx);
+        self.key_ring = crate::ui_kit::keyboard_focused(
+            "api-key-focus",
+            &self.key_input.focus_handle(cx),
+            window,
+            cx,
+        );
+        self.search_ring = crate::ui_kit::keyboard_focused(
+            "model-search-focus",
+            &self.search.focus_handle(cx),
+            window,
+            cx,
+        );
+        let rows: Vec<_> = PROVIDERS
+            .into_iter()
+            .enumerate()
+            .map(|(index, provider)| self.provider_row(index, provider, cx))
+            .collect();
+
+        v_flex().id("connections-body").flex_1().min_h_0().overflow_y_scroll().px(metrics.spacing(20.)).pb(metrics.spacing(20.)).gap(metrics.spacing(16.))
+            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Turn on the providers you use, then star models to list them in the composer's model menu."))
+            .child(v_flex().rounded_lg().border_1().border_color(cx.theme().border).children(rows))
+            .child(self.models_section(cx))
+            .when(self.busy && !self.signing_in, |view| view.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Connecting…")))
+            .when_some(self.message.as_ref(), |view, message| view.child(div().text_xs().child(message.clone())))
+            .when_some(self.error.as_ref(), |view, error| view.child(div().text_xs().text_color(cx.theme().danger).child(error.clone())))
+            .child(div().text_size(metrics.text(11.)).text_color(cx.theme().muted_foreground).child("Credentials are saved in this Mac's Keychain. Connecting does not send a chat message."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chatgpt_status(id: &str) -> ConnectionStatus {
+        ConnectionStatus::ChatGpt {
+            account: SavedAccount {
+                id: id.into(),
+                label: "Test account".into(),
+                active: true,
+                connected: true,
+            },
+            plan_enabled: true,
+        }
+    }
+
+    fn chatgpt_model(id: &str, account: &str) -> ModelSelection {
+        ModelSelection {
+            provider: Provider::ChatGpt,
+            model: id.into(),
+            display_name: Some("Account model".into()),
+            account_id: Some(account.into()),
+        }
+    }
+
+    fn catalog(account: Option<&str>, ids: &[&str]) -> Catalog {
+        Catalog {
+            account_id: account.map(str::to_owned),
+            models: ids
+                .iter()
+                .map(|id| AvailableModel {
+                    id: (*id).into(),
+                    name: (*id).into(),
+                })
+                .collect(),
+        }
+    }
+
+    fn test_cache() -> CatalogCache {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        CatalogCache::new(std::env::temp_dir().join(format!(
+            "halfstep-catalogs-{}-{sequence}/model-catalogs.json",
+            std::process::id()
+        )))
+    }
+
+    #[test]
+    fn saved_catalogs_load_at_the_next_launch_with_their_accounts() {
+        let cache = test_cache();
+        let mut catalogs = HashMap::new();
+        catalogs.insert(
+            Provider::ChatGpt,
+            catalog(Some("account-a"), &["gpt-6.1-sol", "gpt-6-luna"]),
+        );
+        catalogs.insert(Provider::Anthropic, catalog(None, &["claude-opus-5-5"]));
+
+        assert!(cache.load().is_empty(), "no file is an empty cache");
+
+        cache.save(&catalogs).expect("save catalogs");
+        let loaded = cache.load();
+
+        assert_eq!(loaded, catalogs);
+        fs::remove_dir_all(cache.path.parent().unwrap()).expect("test cleanup");
+    }
+
+    #[test]
+    fn an_unreadable_cache_is_empty_and_a_saved_catalog_of_another_account_is_dropped() {
+        let cache = test_cache();
+        fs::create_dir_all(cache.path.parent().unwrap()).unwrap();
+        fs::write(&cache.path, b"not json").unwrap();
+
+        assert!(cache.load().is_empty());
+
+        let mut catalogs = HashMap::new();
+        catalogs.insert(
+            Provider::ChatGpt,
+            catalog(Some("account-a"), &["gpt-6.1-sol"]),
+        );
+        cache.save(&catalogs).unwrap();
+        let mut state = ConnectionState {
+            catalogs: cache.load(),
+            ..ConnectionState::default()
+        };
+
+        let invalidated = state.apply_status(Provider::ChatGpt, chatgpt_status("account-b"));
+
+        assert!(invalidated.catalog);
+        assert!(state.catalogs.is_empty());
+        fs::remove_dir_all(cache.path.parent().unwrap()).expect("test cleanup");
+    }
+
+    #[test]
+    fn refreshing_the_same_account_preserves_its_catalog_choice_and_stars() {
+        let mut state = ConnectionState {
+            selection: Some(chatgpt_model("account-model", "account-a")),
+            ..ConnectionState::default()
+        };
+        state
+            .choices
+            .toggle_favorite(&chatgpt_model("account-model", "account-a"));
+        state.catalogs.insert(
+            Provider::ChatGpt,
+            catalog(Some("account-a"), &["account-model"]),
+        );
+
+        let invalidated = state.apply_status(Provider::ChatGpt, chatgpt_status("account-a"));
+
+        assert_eq!(invalidated, Invalidated::default());
+        assert_eq!(
+            state
+                .selection
+                .as_ref()
+                .map(|selection| selection.model.as_str()),
+            Some("account-model")
+        );
+        assert_eq!(state.choices.favorites.len(), 1);
+        assert!(state.catalogs.contains_key(&Provider::ChatGpt));
+    }
+
+    #[test]
+    fn account_changes_invalidate_cached_model_access_and_that_accounts_stars() {
+        let mut state = ConnectionState::default();
+        state
+            .statuses
+            .insert(Provider::ChatGpt, chatgpt_status("account-a"));
+        state.selection = Some(chatgpt_model("account-a-model", "account-a"));
+        state
+            .choices
+            .toggle_favorite(&chatgpt_model("account-a-model", "account-a"));
+        state.catalogs.insert(
+            Provider::ChatGpt,
+            catalog(Some("account-a"), &["account-a-model"]),
+        );
+
+        let invalidated = state.apply_status(Provider::ChatGpt, chatgpt_status("account-b"));
+
+        assert_eq!(
+            invalidated,
+            Invalidated {
+                selection: true,
+                choices: true,
+                catalog: true,
+            }
+        );
+        assert!(state.selection.is_none());
+        assert!(state.choices.favorites.is_empty());
+        assert!(!state.catalogs.contains_key(&Provider::ChatGpt));
+    }
+
+    #[test]
+    fn removing_a_key_drops_only_that_providers_models() {
+        let mut state = ConnectionState::default();
+        let anthropic = ModelSelection {
+            provider: Provider::Anthropic,
+            model: "claude-test".into(),
+            ..ModelSelection::default()
+        };
+        let openai = ModelSelection {
+            provider: Provider::OpenAi,
+            model: "openai-test".into(),
+            ..ModelSelection::default()
+        };
+        state.selection = Some(openai.clone());
+        state.choices.toggle_favorite(&anthropic);
+        state.choices.toggle_favorite(&openai);
+        state
+            .catalogs
+            .insert(Provider::Anthropic, catalog(None, &["claude-test"]));
+
+        let invalidated = state.apply_status(Provider::Anthropic, ConnectionStatus::Disconnected);
+
+        assert_eq!(
+            invalidated,
+            Invalidated {
+                selection: false,
+                choices: true,
+                catalog: true,
+            }
+        );
+        assert_eq!(state.selection, Some(openai.clone()));
+        assert_eq!(state.choices.favorites, [openai]);
+        assert!(state.catalogs.is_empty());
+    }
+
+    #[test]
+    fn the_merged_list_puts_stars_first_and_skips_switched_off_providers() {
+        let mut state = ConnectionState::default();
+        state
+            .statuses
+            .insert(Provider::Anthropic, ConnectionStatus::ApiKeySaved);
+        state
+            .statuses
+            .insert(Provider::OpenRouter, ConnectionStatus::ApiKeySaved);
+        state.catalogs.insert(
+            Provider::Anthropic,
+            catalog(None, &["claude-a", "claude-b"]),
+        );
+        state
+            .catalogs
+            .insert(Provider::OpenRouter, catalog(None, &["router-a"]));
+        state.choices.toggle_favorite(&ModelSelection {
+            provider: Provider::Anthropic,
+            model: "claude-b".into(),
+            display_name: Some("claude-b".into()),
+            account_id: None,
+        });
+        state.choices.set_enabled(Provider::OpenRouter, false);
+
+        let (rows, matched) = state.model_rows("");
+
+        let ids: Vec<_> = rows.iter().map(|row| row.model.as_str()).collect();
+        assert_eq!(ids, ["claude-b", "claude-a"]);
+        assert_eq!(matched, 1);
+
+        let (rows, _) = state.model_rows("CLAUDE-A");
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model, "claude-a");
+    }
+
+    #[test]
+    fn loading_a_catalog_refreshes_the_current_models_name_and_account() {
+        let mut state = ConnectionState::default();
+        state
+            .statuses
+            .insert(Provider::ChatGpt, chatgpt_status("account-a"));
+        let mut selection = chatgpt_model("gpt-6.1-sol", "account-a");
+        selection.display_name = None;
+        state.selection = Some(selection);
+
+        let renamed = state.load_catalog(
+            Provider::ChatGpt,
+            vec![AvailableModel {
+                id: "gpt-6.1-sol".into(),
+                name: "GPT 6.1 Sol".into(),
+            }],
+        );
+
+        assert!(renamed);
+        assert_eq!(
+            state
+                .selection
+                .as_ref()
+                .and_then(|selection| selection.display_name.as_deref()),
+            Some("GPT 6.1 Sol")
+        );
+        let (rows, _) = state.model_rows("");
+        assert_eq!(rows[0].account_id.as_deref(), Some("account-a"));
+    }
+
+    #[test]
+    fn long_catalogs_are_capped_but_counted() {
+        let mut state = ConnectionState::default();
+        state
+            .statuses
+            .insert(Provider::OpenRouter, ConnectionStatus::ApiKeySaved);
+        let ids: Vec<String> = (0..LISTED_MODELS + 5)
+            .map(|index| format!("model-{index}"))
+            .collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        state
+            .catalogs
+            .insert(Provider::OpenRouter, catalog(None, &ids));
+
+        let (rows, matched) = state.model_rows("");
+
+        assert_eq!(rows.len(), LISTED_MODELS);
+        assert_eq!(matched, LISTED_MODELS + 5);
+    }
+}

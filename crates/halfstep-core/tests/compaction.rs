@@ -1,0 +1,488 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_channel::{Receiver, Sender};
+use halfstep_core::{
+    Backend, BackendError, BackendFuture, ChatEngine, ChatRequest, ChatStream,
+    DEFAULT_COMPACT_AT_PERCENT, EngineConfig, EngineEvent, FailureKind, InputMode, ModelSelection,
+    Provider, Role, SessionId, SessionSnapshot, StreamEvent,
+};
+use tokio::runtime::Handle;
+
+/// Small enough that a few kilobyte-sized turns overflow it.
+const BUDGET: usize = 8 * 1024;
+
+struct TestDb(PathBuf);
+
+impl TestDb {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(format!(
+            "halfstep-compaction-{}.sqlite",
+            uuid::Uuid::new_v4()
+        )))
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+    }
+}
+
+struct Attempt {
+    request: ChatRequest,
+    output: Sender<Result<StreamEvent, BackendError>>,
+}
+
+impl Attempt {
+    fn summarizing(&self) -> bool {
+        self.request.messages.first().is_some_and(|message| {
+            message.role == Role::System && message.content.contains("compact a conversation")
+        })
+    }
+
+    fn sends(&self, text: &str) -> bool {
+        self.request
+            .messages
+            .iter()
+            .any(|message| message.content.contains(text))
+    }
+
+    async fn reply(&self, text: &str) {
+        self.output
+            .send(Ok(StreamEvent::TextDelta(text.to_owned())))
+            .await
+            .expect("active stream accepts text");
+        self.output
+            .send(Ok(StreamEvent::Completed {
+                finish_reason: Some("stop".to_owned()),
+            }))
+            .await
+            .expect("active stream accepts its terminator");
+    }
+}
+
+struct TestBackend {
+    requests: Sender<Attempt>,
+    window: Option<usize>,
+}
+
+impl Backend for TestBackend {
+    fn stream(&self, request: ChatRequest) -> BackendFuture<'_> {
+        Box::pin(async move {
+            let (output, receiver) = async_channel::bounded(8);
+            self.requests
+                .send(Attempt { request, output })
+                .await
+                .map_err(|_| BackendError::new(FailureKind::Interrupted, "test closed"))?;
+            let stream = futures_util::stream::unfold(receiver, |receiver| async move {
+                receiver.recv().await.ok().map(|event| (event, receiver))
+            });
+
+            Ok(Box::pin(stream) as ChatStream)
+        })
+    }
+
+    fn context_window(&self, _selection: &ModelSelection) -> Option<usize> {
+        self.window
+    }
+}
+
+/// How a fixture bounds its requests.
+enum Limit {
+    /// An explicit engine cap of [`BUDGET`] bytes over an unknown model window.
+    Capped,
+    /// No engine cap; the backend reports this many input tokens for the model.
+    ModelWindow(usize),
+}
+
+struct Fixture {
+    engine: ChatEngine,
+    requests: Receiver<Attempt>,
+    events: Receiver<EngineEvent>,
+    session: SessionId,
+}
+
+impl Fixture {
+    async fn open(database: &TestDb) -> Self {
+        Self::open_with(database, Limit::Capped).await
+    }
+
+    async fn open_with(database: &TestDb, limit: Limit) -> Self {
+        let (requests, receiver) = async_channel::bounded(8);
+        let (cap, window) = match limit {
+            Limit::Capped => (Some(BUDGET), None),
+            Limit::ModelWindow(tokens) => (None, Some(tokens)),
+        };
+        let engine = ChatEngine::open_with_config(
+            &database.0,
+            Arc::new(TestBackend { requests, window }),
+            &Handle::current(),
+            EngineConfig {
+                context_budget_bytes: cap,
+                ..EngineConfig::default()
+            },
+        )
+        .await
+        .expect("open fixture storage");
+        let events = engine.subscribe().await.expect("subscribe");
+        let session = engine
+            .create_session("Compaction".to_owned())
+            .await
+            .expect("create session")
+            .id;
+
+        Self {
+            engine,
+            requests: receiver,
+            events,
+            session,
+        }
+    }
+
+    async fn send(&self, text: &str, mode: InputMode) {
+        self.engine
+            .submit(self.session, text.to_owned(), mode, model())
+            .await
+            .expect("accept input");
+    }
+
+    async fn attempt(&self) -> Attempt {
+        tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
+            .await
+            .expect("provider attempt is scheduled")
+            .expect("test backend stays open")
+    }
+
+    async fn wait_for(&self, condition: impl Fn(&SessionSnapshot) -> bool) -> SessionSnapshot {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let EngineEvent::SessionChanged(session) =
+                    self.events.recv().await.expect("worker stays open")
+                    && condition(&session)
+                {
+                    return session;
+                }
+            }
+        })
+        .await
+        .expect("expected transition occurs")
+    }
+
+    /// Sends four kilobyte-sized turns; the fifth input no longer fits verbatim.
+    async fn fill(&self) {
+        for turn in 1..=4 {
+            self.send(&turn_text("question", turn), InputMode::Queue)
+                .await;
+            let attempt = self.attempt().await;
+            assert!(!attempt.summarizing(), "turn {turn} still fits");
+            attempt.reply(&turn_text("answer", turn)).await;
+            self.wait_for(|state| state.pending.is_empty()).await;
+        }
+
+        self.send(&turn_text("question", 5), InputMode::Queue).await;
+    }
+}
+
+fn model() -> ModelSelection {
+    ModelSelection {
+        provider: Provider::OpenAi,
+        model: "fixture-model".to_owned(),
+        account_id: None,
+        display_name: None,
+    }
+}
+
+fn turn_text(kind: &str, turn: usize) -> String {
+    format!("{kind}-{turn} {}", "x".repeat(1_000))
+}
+
+#[tokio::test]
+async fn overflowing_context_summarizes_the_oldest_exchanges_instead_of_pausing() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    fixture.fill().await;
+    let before = fixture
+        .engine
+        .session(fixture.session)
+        .await
+        .expect("load")
+        .context_usage(None, DEFAULT_COMPACT_AT_PERCENT, "");
+
+    let summarizing = fixture.attempt().await;
+    assert!(summarizing.summarizing());
+    assert!(summarizing.sends("question-1") && summarizing.sends("answer-3"));
+    assert!(
+        !summarizing.sends("answer-4"),
+        "the most recent exchange stays verbatim"
+    );
+    assert!(fixture.wait_for(|state| state.compacting).await.compacting);
+    summarizing
+        .reply("SUMMARY-MARKER: turns one to three")
+        .await;
+
+    let reply = fixture.attempt().await;
+    assert!(!reply.summarizing());
+    assert!(reply.sends("SUMMARY-MARKER"));
+    assert!(reply.sends("answer-4") && reply.sends("question-5"));
+    assert!(
+        !reply.sends("question-1"),
+        "summarized turns are not resent"
+    );
+    reply.reply(&turn_text("answer", 5)).await;
+    let finished = fixture.wait_for(|state| state.pending.is_empty()).await;
+
+    assert!(!finished.paused && !finished.compacting);
+    assert_eq!(finished.compactions.len(), 1);
+    assert_eq!(
+        finished.compactions[0].through_run, finished.runs[2].id,
+        "the summary covers the first three runs"
+    );
+    assert_eq!(finished.messages.len(), 10, "history keeps every message");
+    assert_eq!(
+        finished.runs[4].context.summarized_through,
+        Some(finished.runs[2].id)
+    );
+    let after = finished.context_usage(None, DEFAULT_COMPACT_AT_PERCENT, "");
+    assert!(after.summarized);
+    assert!(
+        after.estimated_tokens < before.estimated_tokens,
+        "{after:?} vs {before:?}"
+    );
+    fixture.engine.shutdown().await.expect("shutdown");
+    drop(fixture);
+
+    let reopened = Fixture::open(&database).await;
+    let restored = reopened
+        .engine
+        .session(finished.id)
+        .await
+        .expect("reload compacted session");
+    assert_eq!(restored.compactions, finished.compactions);
+    reopened.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn stopping_a_summary_pauses_and_resume_writes_it_again() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    fixture.fill().await;
+    let first = fixture.attempt().await;
+    assert!(first.summarizing());
+
+    let stopped = fixture
+        .engine
+        .stop(fixture.session)
+        .await
+        .expect("stop summary");
+
+    assert!(stopped.paused && !stopped.compacting);
+    assert!(stopped.compactions.is_empty());
+    assert_eq!(stopped.pending.len(), 1, "the input stays queued");
+    // Canceled output is dropped, whether or not the aborted stream still listens.
+    let _ = first
+        .output
+        .send(Ok(StreamEvent::TextDelta("STALE SUMMARY".to_owned())))
+        .await;
+
+    fixture
+        .engine
+        .resume(fixture.session)
+        .await
+        .expect("resume");
+    let second = fixture.attempt().await;
+    assert!(second.summarizing());
+    second.reply("FRESH SUMMARY").await;
+    let reply = fixture.attempt().await;
+
+    assert!(reply.sends("FRESH SUMMARY") && !reply.sends("STALE SUMMARY"));
+    fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn failed_summary_pauses_with_an_actionable_error_and_unchanged_history() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    fixture.fill().await;
+    let summarizing = fixture.attempt().await;
+
+    summarizing
+        .output
+        .send(Err(BackendError::new(
+            FailureKind::UsageLimit,
+            "Usage limit reached.",
+        )))
+        .await
+        .expect("send failure");
+    let failed = fixture.wait_for(|state| state.last_error.is_some()).await;
+
+    assert!(failed.paused && !failed.compacting);
+    assert!(failed.compactions.is_empty());
+    assert_eq!(failed.pending.len(), 1);
+    assert_eq!(
+        failed.messages.len(),
+        9,
+        "no assistant placeholder was added"
+    );
+    let error = failed.last_error.expect("error text");
+    assert!(
+        error.contains("could not summarize earlier messages"),
+        "{error}"
+    );
+    assert!(error.contains("Usage limit reached."), "{error}");
+    assert_eq!(
+        failed.last_failure.map(|failure| failure.kind),
+        Some(FailureKind::UsageLimit)
+    );
+    fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn steering_during_a_summary_waits_for_it_and_answers_every_new_input() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    fixture.fill().await;
+    let summarizing = fixture.attempt().await;
+
+    fixture.send("steer-now", InputMode::Steer).await;
+    assert!(
+        fixture.requests.try_recv().is_err(),
+        "steering does not restart the summary"
+    );
+    summarizing.reply("SUMMARY").await;
+    let reply = fixture.attempt().await;
+
+    assert!(reply.sends("question-5") && reply.sends("steer-now"));
+    reply.reply("both answered").await;
+    let finished = fixture.wait_for(|state| state.pending.is_empty()).await;
+    assert_eq!(finished.runs.last().map(|run| run.inputs().len()), Some(2));
+    fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn input_too_large_for_any_summary_still_pauses() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    fixture.send("short", InputMode::Queue).await;
+    fixture.attempt().await.reply("short reply").await;
+    fixture.wait_for(|state| state.pending.is_empty()).await;
+
+    fixture.send(&"y".repeat(BUDGET), InputMode::Queue).await;
+    let blocked = fixture.wait_for(|state| state.last_error.is_some()).await;
+
+    assert!(blocked.paused);
+    assert!(blocked.compactions.is_empty());
+    assert!(
+        fixture.requests.try_recv().is_err(),
+        "no summary is attempted when it cannot help"
+    );
+    fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn restart_during_a_summary_pauses_without_a_partial_summary() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    fixture.fill().await;
+    let summarizing = fixture.attempt().await;
+    assert!(summarizing.summarizing());
+    let in_flight = fixture
+        .engine
+        .session(fixture.session)
+        .await
+        .expect("capture crash fixture");
+    assert!(in_flight.compacting);
+
+    fixture
+        .engine
+        .shutdown()
+        .await
+        .expect("release first worker");
+    rusqlite::Connection::open(&database.0)
+        .expect("open fixture database")
+        .execute(
+            "UPDATE sessions SET snapshot = ?1 WHERE id = ?2",
+            rusqlite::params![
+                serde_json::to_string(&in_flight).expect("serialize fixture"),
+                in_flight.id.to_string()
+            ],
+        )
+        .expect("restore the durable state from mid-summary");
+    let reopened = Fixture::open(&database).await;
+    let recovered = reopened
+        .engine
+        .session(in_flight.id)
+        .await
+        .expect("load recovered session");
+
+    assert!(recovered.paused && !recovered.compacting);
+    assert!(recovered.compactions.is_empty());
+    assert_eq!(recovered.pending.len(), 1);
+    assert!(
+        reopened.requests.try_recv().is_err(),
+        "recovery starts no provider work"
+    );
+    reopened.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn the_model_window_sets_the_budget_when_the_engine_has_no_cap() {
+    let database = TestDb::new();
+    // 90% of 3,000 tokens at three bytes each is 8,100 bytes, just under the capped budget.
+    let fixture = Fixture::open_with(&database, Limit::ModelWindow(3_000)).await;
+    fixture.fill().await;
+
+    let summarizing = fixture.attempt().await;
+
+    assert!(summarizing.summarizing());
+    let usage = fixture
+        .engine
+        .session(fixture.session)
+        .await
+        .expect("load")
+        .context_usage(Some(3_000), DEFAULT_COMPACT_AT_PERCENT, "");
+    assert_eq!(usage.window_tokens, 3_000);
+    assert_eq!(usage.compact_at_tokens, 2_700);
+    assert!(
+        usage.estimated_tokens > usage.compact_at_tokens,
+        "{usage:?}"
+    );
+    fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_lower_threshold_summarizes_sooner_from_the_next_request() {
+    let database = TestDb::new();
+    // 90% of 5,000 tokens is 13,500 bytes, room for six turns; 50% is 7,500 bytes.
+    let fixture = Fixture::open_with(&database, Limit::ModelWindow(5_000)).await;
+    fixture.fill().await;
+    let fifth = fixture.attempt().await;
+    assert!(
+        !fifth.summarizing(),
+        "five turns fit at the default threshold"
+    );
+    fifth.reply(&turn_text("answer", 5)).await;
+    fixture.wait_for(|state| state.pending.is_empty()).await;
+
+    fixture
+        .engine
+        .set_compact_at_percent(50)
+        .await
+        .expect("change threshold");
+    fixture
+        .send(&turn_text("question", 6), InputMode::Queue)
+        .await;
+
+    assert!(fixture.attempt().await.summarizing());
+    let usage = fixture
+        .engine
+        .session(fixture.session)
+        .await
+        .expect("load")
+        .context_usage(Some(5_000), 50, "");
+    assert_eq!(usage.compact_at_tokens, 2_500);
+    fixture.engine.shutdown().await.expect("shutdown");
+}

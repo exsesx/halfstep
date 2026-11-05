@@ -1,0 +1,1210 @@
+use std::{collections::HashMap, sync::Arc};
+
+use gpui_kit::component::{
+    ActiveTheme, Disableable, Sizable, WindowExt,
+    button::{Button, ButtonGroup, ButtonVariants},
+    dialog::DialogEntrance,
+    h_flex, v_flex,
+};
+use gpui_kit::{
+    App, AppContext, Bounds, Context, Entity, FocusHandle, FontWeight, Image, ImageFormat,
+    ImageSource, KeyDownEvent, MouseButton, ObjectFit, Path, PathBuilder, Pixels, Point, Render,
+    RenderImage, ScrollEvent, SharedString, Size, Window, assets, canvas, div, img, point,
+    prelude::*, px, size,
+};
+
+use halfstep_macos::PdfPageImage;
+
+use crate::{appearance::UiMetrics, tooltips::tooltip};
+
+const MAX_ZOOM: f32 = 8.;
+const ZOOM_STEP: f32 = 1.25;
+/// Dialog padding around the header and image, in comfortable points.
+const DIALOG_PADDING: f32 = 12.;
+/// Narrowest image area, so the header row fits beside a small image.
+const MIN_VIEWPORT_WIDTH: f32 = 320.;
+/// Shortest image area, so a very wide strip stays easy to scroll and zoom.
+const MIN_VIEWPORT_HEIGHT: f32 = 64.;
+/// First-frame guess at the header row height, replaced by the measured one.
+const ESTIMATED_HEADER_HEIGHT: f32 = 32.;
+/// Gap between the header row and the image, in comfortable points.
+const HEADER_GAP: f32 = 8.;
+/// The dialog surface's border width (`border_1`), inside its set width.
+const DIALOG_BORDER: f32 = 1.;
+/// Pixels on the long edge of a previewed PDF page: sharp at fit on a Retina window,
+/// and readable when zoomed.
+const PDF_PAGE_EDGE: usize = 2000;
+
+/// Previews an attached image under `title`, its name.
+pub(crate) fn show(
+    title: SharedString,
+    image: Arc<Image>,
+    image_size: Size<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open(title, image.into(), image_size, window, cx);
+}
+
+/// Previews an image drawn in memory, such as a diagram. The preview owns it
+/// and removes it from the sprite atlas when it closes.
+pub(crate) fn show_rendered(
+    title: SharedString,
+    image: Arc<RenderImage>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let pixels = image.size(0);
+    let image_size = size(px(pixels.width.0 as f32), px(pixels.height.0 as f32));
+    let viewer = open(title, image.clone().into(), image_size, window, cx);
+    cx.observe_release_in(&viewer, window, move |_, window, _| {
+        let _ = window.drop_image(image);
+    })
+    .detach();
+}
+
+/// Previews a PDF in the app, a page at a time. Pages are drawn on the Mac as they are
+/// shown, so the PDF never leaves memory and the dialog follows the window's
+/// screen-sharing setting. Its first page is drawn before the dialog opens.
+pub(crate) fn show_pdf(
+    title: SharedString,
+    data: Arc<Vec<u8>>,
+    pages: usize,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let drawing = cx.background_spawn({
+        let data = data.clone();
+        async move { halfstep_macos::pdf_page_image(&data, 1, PDF_PAGE_EDGE, true) }
+    });
+    window
+        .spawn(cx, async move |cx| {
+            let Some(first) = drawing.await else {
+                return;
+            };
+            let _ = cx.update(|window, cx| {
+                let (image, image_size) = page_source(first);
+                let viewer = open(title, image.clone(), image_size, window, cx);
+                viewer.update(cx, |viewer, _| {
+                    viewer.viewport = ImageViewport::page(image_size);
+                    viewer.pdf = Some(PdfPages {
+                        data,
+                        count: pages.max(1),
+                        current: 1,
+                        frame: image_size,
+                        drawn: HashMap::from([(1, (image, image_size))]),
+                    });
+                });
+            });
+        })
+        .detach();
+}
+
+/// A drawn page as an image source and its size in image pixels.
+fn page_source(page: PdfPageImage) -> (ImageSource, Size<Pixels>) {
+    let image_size = size(px(page.width as f32), px(page.height as f32));
+    let image = Arc::new(Image::from_bytes(ImageFormat::Png, page.png));
+
+    (image.into(), image_size)
+}
+
+/// A previewed PDF: its bytes, and the pages drawn so far.
+struct PdfPages {
+    data: Arc<Vec<u8>>,
+    count: usize,
+    /// Counted from 1.
+    current: usize,
+    /// The first page's size, which sizes the frame for every page: trimmed pages
+    /// differ, and a frame that followed them would jump while paging.
+    frame: Size<Pixels>,
+    drawn: HashMap<usize, (ImageSource, Size<Pixels>)>,
+}
+
+fn open(
+    title: SharedString,
+    image: ImageSource,
+    image_size: Size<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ImagePreview> {
+    // Key, not active: activating Halfstep would take the menu bar from the app
+    // in front. Trackpad pinch only reaches the active app, so the preview zooms
+    // with Command-scroll, + and - and its buttons instead.
+    window.activate_window();
+    let viewer = cx.new(|cx| ImagePreview::new(title, image, image_size, cx));
+    let focus = viewer.read(cx).focus.clone();
+    let dialog_viewer = viewer.clone();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let layout = dialog_viewer.read(cx).layout(window, cx);
+
+        // The preview's own header carries the title and Done, so the dialog
+        // adds no title row, footer row or close button around the image.
+        // A plain fade in and out: the preview appears where it rests.
+        dialog
+            .centered()
+            .entrance(DialogEntrance::Fade)
+            .close_button(false)
+            .p(layout.padding)
+            .width(layout.dialog_width)
+            .child(dialog_viewer.clone())
+    });
+    focus.focus(window, cx);
+
+    viewer
+}
+
+/// Dialog and image sizes derived from the window, so the dark area hugs the
+/// image instead of letterboxing it in a fixed-height box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PreviewLayout {
+    padding: Pixels,
+    dialog_width: Pixels,
+    viewport: Size<Pixels>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ImageViewport {
+    image_size: Size<Pixels>,
+    bounds: Bounds<Pixels>,
+    /// A multiple of fit, keeping the lower limit useful at every window size.
+    zoom: f32,
+    pan: Point<Pixels>,
+    /// Fit means the full width, scrolling down a tall image, as a document page reads.
+    fit_width: bool,
+    /// Waiting for the first bounds to start at the image's top edge.
+    start_at_top: bool,
+}
+
+impl ImageViewport {
+    fn new(image_size: Size<Pixels>) -> Self {
+        Self {
+            image_size,
+            bounds: Bounds::default(),
+            zoom: 1.,
+            pan: Point::default(),
+            fit_width: false,
+            start_at_top: false,
+        }
+    }
+
+    /// A document page: fitted to the width and shown from its top.
+    fn page(image_size: Size<Pixels>) -> Self {
+        Self {
+            fit_width: true,
+            start_at_top: true,
+            ..Self::new(image_size)
+        }
+    }
+
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>) -> bool {
+        if self.bounds == bounds {
+            return false;
+        }
+
+        self.bounds = bounds;
+        if self.start_at_top && bounds.size.height > px(0.) {
+            self.start_at_top = false;
+            self.pan.y = px(f32::MAX);
+        }
+        self.clamp_pan();
+
+        true
+    }
+
+    fn scale(&self) -> f32 {
+        let width = self.bounds.size.width / self.image_size.width;
+        let fit = if self.fit_width {
+            width
+        } else {
+            width.min(self.bounds.size.height / self.image_size.height)
+        };
+
+        fit * self.zoom
+    }
+
+    fn image_bounds(&self) -> Bounds<Pixels> {
+        let image_size = self.displayed_size();
+
+        Bounds {
+            origin: point(
+                (self.bounds.size.width - image_size.width) / 2.,
+                (self.bounds.size.height - image_size.height) / 2.,
+            ) + self.pan,
+            size: image_size,
+        }
+    }
+
+    fn displayed_size(&self) -> Size<Pixels> {
+        let scale = self.scale();
+
+        size(
+            self.image_size.width * scale,
+            self.image_size.height * scale,
+        )
+    }
+
+    /// Returns whether anything moved, so callers can skip a redraw.
+    fn zoom_by(&mut self, factor: f32, anchor: Point<Pixels>) -> bool {
+        let previous_scale = self.scale();
+        if previous_scale <= 0. || !factor.is_finite() || factor <= 0. {
+            return false;
+        }
+
+        let before = (self.zoom, self.pan);
+        let anchor = anchor - self.bounds.origin;
+        let image_point = (anchor - self.image_bounds().origin) / previous_scale;
+        self.zoom = (self.zoom * factor).clamp(1., MAX_ZOOM);
+        let next_scale = self.scale();
+        let next_size = self.displayed_size();
+        let centered_origin = point(
+            (self.bounds.size.width - next_size.width) / 2.,
+            (self.bounds.size.height - next_size.height) / 2.,
+        );
+        self.pan = anchor - image_point * next_scale - centered_origin;
+        self.clamp_pan();
+
+        (self.zoom, self.pan) != before
+    }
+
+    /// Returns whether the image moved, so callers can skip a redraw.
+    fn pan_by(&mut self, delta: Point<Pixels>) -> bool {
+        let before = self.pan;
+        self.pan += delta;
+        self.clamp_pan();
+
+        self.pan != before
+    }
+
+    fn fit(&mut self) {
+        self.zoom = 1.;
+        self.pan = Point::default();
+        if self.fit_width {
+            // A page fits from its top, where reading starts.
+            self.pan.y = px(f32::MAX);
+            self.clamp_pan();
+        }
+    }
+
+    fn clamp_pan(&mut self) {
+        let displayed = self.displayed_size();
+        let limit_x = ((displayed.width - self.bounds.size.width) / 2.).max(px(0.));
+        let limit_y = ((displayed.height - self.bounds.size.height) / 2.).max(px(0.));
+        self.pan.x = self.pan.x.clamp(-limit_x, limit_x);
+        self.pan.y = self.pan.y.clamp(-limit_y, limit_y);
+    }
+}
+
+struct ImagePreview {
+    title: SharedString,
+    image: ImageSource,
+    viewport: ImageViewport,
+    /// Rendered height of everything above the image (header row and gap),
+    /// measured after the first frame so large text cannot push the image
+    /// out of the dialog.
+    header_height: Option<Pixels>,
+    focus: FocusHandle,
+    /// Set when the preview shows a PDF, which pages instead of showing one image.
+    pdf: Option<PdfPages>,
+    /// Whether the viewport kept the same bounds for a whole frame. The first frames
+    /// measure the header and the viewport, and an image drawn before then could
+    /// show square corners while the frame settles.
+    settled: bool,
+}
+
+impl ImagePreview {
+    fn new(
+        title: SharedString,
+        image: ImageSource,
+        image_size: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            title,
+            image,
+            viewport: ImageViewport::new(image_size),
+            header_height: None,
+            focus: cx.focus_handle(),
+            pdf: None,
+            settled: false,
+        }
+    }
+
+    /// Shows page `number` of the PDF, drawing it first if it has not been drawn.
+    fn go_to_page(&mut self, number: usize, cx: &mut Context<Self>) {
+        let Some(pdf) = self.pdf.as_mut() else {
+            return;
+        };
+        if number == 0 || number > pdf.count || number == pdf.current {
+            return;
+        }
+
+        pdf.current = number;
+        if let Some((image, image_size)) = pdf.drawn.get(&number).cloned() {
+            self.show_page(image, image_size);
+            cx.notify();
+
+            return;
+        }
+
+        let data = pdf.data.clone();
+        let drawing = cx.background_spawn(async move {
+            halfstep_macos::pdf_page_image(&data, number, PDF_PAGE_EDGE, true)
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let Some(page) = drawing.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let (image, image_size) = page_source(page);
+                let Some(pdf) = this.pdf.as_mut() else {
+                    return;
+                };
+                pdf.drawn.insert(number, (image.clone(), image_size));
+                // A later click may have moved on while this page was drawn.
+                if pdf.current == number {
+                    this.show_page(image, image_size);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn show_page(&mut self, image: ImageSource, image_size: Size<Pixels>) {
+        let bounds = self.viewport.bounds;
+        self.image = image;
+        self.viewport = ImageViewport::page(image_size);
+        self.viewport.set_bounds(bounds);
+    }
+
+    fn step_page(&mut self, step: isize, cx: &mut Context<Self>) {
+        let Some(current) = self.pdf.as_ref().map(|pdf| pdf.current) else {
+            return;
+        };
+
+        self.go_to_page(current.saturating_add_signed(step), cx);
+    }
+
+    fn layout(&self, window: &Window, cx: &App) -> PreviewLayout {
+        let metrics = UiMetrics::read(cx);
+        let padding = metrics.spacing(DIALOG_PADDING);
+        let header_height = self
+            .header_height
+            .unwrap_or(metrics.text(ESTIMATED_HEADER_HEIGHT) + metrics.spacing(HEADER_GAP));
+        // The dialog keeps this margin clear on every side of the window.
+        let margin = cx.theme().spacing_tokens().lg;
+        let frame = padding + px(DIALOG_BORDER);
+        let window_size = window.viewport_size();
+        let available = size(
+            (window_size.width - (margin + frame) * 2.).max(px(0.)),
+            (window_size.height - (margin + frame) * 2. - header_height).max(px(0.)),
+        );
+
+        // Fit inside the window, but never past one image pixel per display pixel. A
+        // document is framed by its first page, so the frame holds while it pages,
+        // and each page fits the width and scrolls rather than shrinking its text.
+        let image = self
+            .pdf
+            .as_ref()
+            .map_or(self.viewport.image_size, |pdf| pdf.frame)
+            / window.scale_factor();
+        let scale = if image.width <= px(0.) || image.height <= px(0.) {
+            1.
+        } else if self.viewport.fit_width {
+            (available.width / image.width).min(1.)
+        } else {
+            (available.width / image.width)
+                .min(available.height / image.height)
+                .min(1.)
+        };
+        let viewport = size(
+            (image.width * scale)
+                .max(metrics.text(MIN_VIEWPORT_WIDTH))
+                .min(available.width),
+            (image.height * scale)
+                .max(metrics.text(MIN_VIEWPORT_HEIGHT))
+                .min(available.height),
+        );
+
+        PreviewLayout {
+            padding,
+            dialog_width: viewport.width + frame * 2.,
+            viewport,
+        }
+    }
+
+    fn zoom_from_control(&mut self, factor: f32, cx: &mut Context<Self>) {
+        if self.viewport.zoom_by(factor, self.viewport.bounds.center()) {
+            cx.notify();
+        }
+    }
+
+    // Every redraw re-renders the window, so gestures that change nothing
+    // (panning an image that already fits, zooming out at Fit) skip it.
+    fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(UiMetrics::read(cx).text(20.));
+        let changed = if event.modifiers.platform {
+            self.viewport
+                .zoom_by((delta.y.as_f32() * 0.01).exp(), event.position)
+        } else {
+            self.viewport.pan_by(delta)
+        };
+        cx.stop_propagation();
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.control || event.keystroke.modifiers.alt {
+            return;
+        }
+
+        match event.keystroke.key.as_str() {
+            "+" | "=" => self.zoom_from_control(ZOOM_STEP, cx),
+            "-" => self.zoom_from_control(1. / ZOOM_STEP, cx),
+            "0" => {
+                self.viewport.fit();
+                cx.notify();
+            }
+            "left" | "pageup" if self.pdf.is_some() => self.step_page(-1, cx),
+            "right" | "pagedown" if self.pdf.is_some() => self.step_page(1, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+}
+
+impl Render for ImagePreview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let metrics = UiMetrics::read(cx);
+        let layout = self.layout(window, cx);
+        let gap = metrics.spacing(HEADER_GAP);
+        let displayed = self.viewport.image_bounds();
+        let header_owner = cx.weak_entity();
+        let viewport_owner = cx.weak_entity();
+        let radius = cx.theme().radius_lg;
+        let surface = cx.theme().tokens.background;
+        let page_position = self.pdf.as_ref().map(|pdf| (pdf.current, pdf.count));
+        let percentage = if self.viewport.scale() > 0. {
+            // Encoded image pixels and Retina display pixels coincide at 100%.
+            format!(
+                "{:.0}%",
+                self.viewport.scale() * window.scale_factor() * 100.
+            )
+        } else {
+            "Fit".to_owned()
+        };
+
+        v_flex()
+            .id("image-preview")
+            .w_full()
+            .min_w_0()
+            .gap(gap)
+            .track_focus(&self.focus)
+            .key_context("ImagePreview")
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(
+                // Three parts: pages or the name on the left, zoom in the middle,
+                // close on the right. The sides share the leftover width equally,
+                // which keeps the zoom controls centered.
+                h_flex()
+                    .relative()
+                    .w_full()
+                    .items_center()
+                    .gap(metrics.spacing(8.))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .flex_basis(px(0.))
+                            .min_w_0()
+                            .items_center()
+                            .gap(metrics.spacing(4.))
+                            .map(|left| match page_position {
+                                Some((current, count)) => left
+                                    .child(tooltip(
+                                        "preview-previous-page-tooltip",
+                                        "Previous page (←)",
+                                        Button::new("preview-previous-page")
+                                            .ghost()
+                                            .with_size(metrics.control_size())
+                                            .icon(assets::IconName::ChevronLeft)
+                                            .accessibility_label("Previous page")
+                                            .disabled(current <= 1)
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.step_page(-1, cx)
+                                                }),
+                                            ),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!("{current} of {count}")),
+                                    )
+                                    .child(tooltip(
+                                        "preview-next-page-tooltip",
+                                        "Next page (→)",
+                                        Button::new("preview-next-page")
+                                            .ghost()
+                                            .with_size(metrics.control_size())
+                                            .icon(assets::IconName::ChevronRight)
+                                            .accessibility_label("Next page")
+                                            .disabled(current >= count)
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.step_page(1, cx)),
+                                            ),
+                                    )),
+                                // A PDF's name is already on its card, so only an
+                                // image shows one.
+                                None => left.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(self.title.clone()),
+                                ),
+                            }),
+                    )
+                    // The button group alone is centered; the zoom level sits with
+                    // close, balancing the page controls on the left.
+                    .child(
+                        div()
+                            .debug_selector(|| "preview-zoom-group".to_owned())
+                            .flex_none()
+                            .child(
+                                ButtonGroup::new("preview-zoom")
+                                    .outline()
+                                    .with_size(metrics.control_size())
+                                    .child(
+                                        Button::new("preview-zoom-out")
+                                            .debug_selector(|| "preview-zoom-out".to_owned())
+                                            .icon(assets::IconName::Minus)
+                                            .accessibility_label("Zoom out")
+                                            .disabled(self.viewport.zoom <= 1.)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.zoom_from_control(1. / ZOOM_STEP, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("preview-zoom-in")
+                                            .debug_selector(|| "preview-zoom-in".to_owned())
+                                            .icon(assets::IconName::Plus)
+                                            .accessibility_label("Zoom in")
+                                            .disabled(self.viewport.zoom >= MAX_ZOOM)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.zoom_from_control(ZOOM_STEP, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("preview-fit")
+                                            .debug_selector(|| "preview-fit".to_owned())
+                                            .icon(assets::IconName::Minimize)
+                                            .accessibility_label("Fit in preview")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.viewport.fit();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .flex_basis(px(0.))
+                            .min_w_0()
+                            .justify_end()
+                            .items_center()
+                            .gap(metrics.spacing(8.))
+                            // Kit's group takes only buttons, so the keys are named
+                            // once, on the zoom level.
+                            .child(tooltip(
+                                "preview-zoom-keys-tooltip",
+                                "Zoom with − and +, fit with 0",
+                                div()
+                                    .flex_none()
+                                    .text_sm()
+                                    .text_right()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(percentage),
+                            ))
+                            .child(tooltip(
+                                "preview-close-tooltip",
+                                "Close",
+                                Button::new("close-image-preview")
+                                    .debug_selector(|| "preview-done".to_owned())
+                                    .ghost()
+                                    .with_size(metrics.control_size())
+                                    .icon(assets::IconName::Close)
+                                    .accessibility_label("Close preview")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )),
+                    )
+                    .child(
+                        canvas(
+                            move |bounds, _, cx| {
+                                let _ = header_owner.update(cx, |this, cx| {
+                                    let height = Some(bounds.size.height + gap);
+                                    if this.header_height != height {
+                                        this.header_height = height;
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    ),
+            )
+            .child(
+                div()
+                    .id("image-preview-viewport")
+                    .debug_selector(|| "image-preview-viewport".to_owned())
+                    .relative()
+                    .w_full()
+                    .h(layout.viewport.height)
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .rounded(radius)
+                    .bg(cx.theme().muted)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.focus.focus(window, cx);
+                        }),
+                    )
+                    .on_scroll(cx.listener(Self::on_scroll))
+                    .when(
+                        self.settled
+                            && displayed.size.width > px(0.)
+                            && displayed.size.height > px(0.),
+                        |view| {
+                            view.child(
+                                img(self.image.clone())
+                                    .absolute()
+                                    .left(displayed.origin.x)
+                                    .top(displayed.origin.y)
+                                    .w(displayed.size.width)
+                                    .h(displayed.size.height)
+                                    .object_fit(ObjectFit::Contain)
+                                    // A page fills the frame's width, so its own
+                                    // corners round with the frame's.
+                                    .when(self.pdf.is_some(), |page| page.rounded(radius)),
+                            )
+                        },
+                    )
+                    // GPUI clips to the viewport's rectangle, so a zoomed image
+                    // would square the corners; paint them back in the dialog's color.
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                for corner in corner_masks(bounds, radius) {
+                                    window.paint_path(corner, surface);
+                                }
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .child(
+                        canvas(
+                            move |bounds, _, cx| {
+                                let _ = viewport_owner.update(cx, |this, cx| {
+                                    if this.viewport.set_bounds(bounds) {
+                                        cx.notify();
+                                    } else if !this.settled {
+                                        this.settled = true;
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    ),
+            )
+    }
+}
+
+/// The four regions between a rectangle's corners and its rounded outline.
+fn corner_masks(bounds: Bounds<Pixels>, radius: Pixels) -> Vec<Path<Pixels>> {
+    let radius = radius
+        .min(bounds.size.width / 2.)
+        .min(bounds.size.height / 2.);
+    if radius <= px(0.) {
+        return Vec::new();
+    }
+
+    let (left, top) = (bounds.left(), bounds.top());
+    let (right, bottom) = (bounds.right(), bounds.bottom());
+    // Each mask runs from the corner along one edge, then arcs back to the
+    // other edge around the rounded outline's center (the counterclockwise
+    // sweep on a y-down canvas).
+    let corners = [
+        (
+            point(left, top),
+            point(left + radius, top),
+            point(left, top + radius),
+        ),
+        (
+            point(right, top),
+            point(right, top + radius),
+            point(right - radius, top),
+        ),
+        (
+            point(right, bottom),
+            point(right - radius, bottom),
+            point(right, bottom - radius),
+        ),
+        (
+            point(left, bottom),
+            point(left, bottom - radius),
+            point(left + radius, bottom),
+        ),
+    ];
+
+    corners
+        .into_iter()
+        .filter_map(|(corner, along, back)| {
+            let mut builder = PathBuilder::fill();
+            builder.move_to(corner);
+            builder.line_to(along);
+            builder.arc_to(point(radius, radius), px(0.), false, false, back);
+            builder.close();
+
+            builder.build().ok()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_fits_its_width_and_opens_at_its_top() {
+        let mut page = ImageViewport::page(size(px(1000.), px(2000.)));
+
+        page.set_bounds(Bounds {
+            origin: Point::default(),
+            size: size(px(400.), px(600.)),
+        });
+
+        assert_eq!(page.scale(), 0.4);
+        assert_eq!(page.image_bounds().origin.y, px(0.));
+        assert!(
+            page.pan_by(point(px(0.), px(-100.))),
+            "scrolls down the page"
+        );
+        page.fit();
+        assert_eq!(page.image_bounds().origin.y, px(0.));
+    }
+    use gpui_kit::{
+        ImageFormat, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext, VisualTestContext,
+        WindowBounds, WindowOptions,
+    };
+
+    fn test_image() -> Arc<Image> {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../tests/fixtures/image_context.png").to_vec(),
+        ))
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        // The first layout reports the viewport; the next paints at its fitted size.
+        for _ in 0..3 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+    }
+
+    #[gpui::test]
+    fn a_pdf_keeps_its_frame_across_pages_and_centers_its_zoom(cx: &mut TestAppContext) {
+        let (window, viewer) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(UiMetrics::default());
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(500.), px(600.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| {
+                    cx.new(|cx| {
+                        let mut preview = ImagePreview::new(
+                            "report.pdf".into(),
+                            test_image().into(),
+                            size(px(1700.), px(2000.)),
+                            cx,
+                        );
+                        preview.viewport = ImageViewport::page(size(px(1700.), px(2000.)));
+                        preview.pdf = Some(PdfPages {
+                            data: Arc::new(Vec::new()),
+                            count: 2,
+                            current: 1,
+                            frame: size(px(1700.), px(2000.)),
+                            drawn: HashMap::new(),
+                        });
+
+                        preview
+                    })
+                },
+            )
+            .expect("open preview fixture")
+        });
+        let mut cx = VisualTestContext::from_window(window, cx);
+        draw(&mut cx);
+        let first = cx
+            .debug_bounds("image-preview-viewport")
+            .expect("page frame");
+        let zoom = cx.debug_bounds("preview-zoom-group").expect("zoom buttons");
+
+        // A trimmed second page is a different size.
+        cx.update(|_, cx| {
+            viewer.update(cx, |viewer, _| {
+                viewer.show_page(test_image().into(), size(px(1500.), px(1900.)))
+            })
+        });
+        draw(&mut cx);
+        let second = cx
+            .debug_bounds("image-preview-viewport")
+            .expect("page frame");
+
+        assert_eq!(first, second, "the frame does not move between pages");
+        assert!(
+            (zoom.center().x - first.center().x).abs() < px(1.),
+            "the zoom buttons are centered: {zoom:?} in {first:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn rendered_controls_and_native_gestures_update_the_same_viewport(cx: &mut TestAppContext) {
+        let (window, viewer) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(UiMetrics::default());
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(400.), px(600.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| {
+                    cx.new(|cx| {
+                        ImagePreview::new(
+                            "Screenshot".into(),
+                            test_image().into(),
+                            size(px(1000.), px(1000.)),
+                            cx,
+                        )
+                    })
+                },
+            )
+            .expect("open preview fixture")
+        });
+        let mut cx = VisualTestContext::from_window(window, cx);
+        draw(&mut cx);
+        let zoom_in = cx
+            .debug_bounds("preview-zoom-in")
+            .expect("zoom-in button bounds")
+            .center();
+        let zoom_out = cx
+            .debug_bounds("preview-zoom-out")
+            .expect("zoom-out button bounds")
+            .center();
+        let fit = cx
+            .debug_bounds("preview-fit")
+            .expect("Fit button bounds")
+            .center();
+        let viewport_bounds = cx
+            .debug_bounds("image-preview-viewport")
+            .expect("preview viewport");
+        let pointer = viewport_bounds.center() + point(px(40.), px(0.));
+
+        cx.simulate_click(zoom_in, Modifiers::default());
+        draw(&mut cx);
+
+        cx.read(|cx| {
+            assert!(
+                viewer.read(cx).viewport.zoom > 1.,
+                "real zoom button changes state"
+            )
+        });
+
+        cx.simulate_click(zoom_out, Modifiers::default());
+        draw(&mut cx);
+        cx.read(|cx| assert_eq!(viewer.read(cx).viewport.zoom, 1.));
+        cx.simulate_click(zoom_in, Modifiers::default());
+        draw(&mut cx);
+
+        let before = cx.read(|cx| viewer.read(cx).viewport);
+        cx.simulate_event(MouseMoveEvent {
+            position: pointer,
+            ..Default::default()
+        });
+        cx.simulate_event(ScrollEvent {
+            position: pointer,
+            delta: ScrollDelta::Pixels(point(px(0.), px(20.))),
+            modifiers: Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        draw(&mut cx);
+        let after_wheel = cx.read(|cx| viewer.read(cx).viewport);
+        let before_point =
+            (pointer - before.bounds.origin - before.image_bounds().origin) / before.scale();
+        let after_point = (pointer - after_wheel.bounds.origin - after_wheel.image_bounds().origin)
+            / after_wheel.scale();
+
+        assert!(after_wheel.zoom > before.zoom);
+        assert!((before_point.x - after_point.x).abs() < px(0.001));
+        assert!((before_point.y - after_point.y).abs() < px(0.001));
+
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+
+        cx.simulate_event(ScrollEvent {
+            position: pointer,
+            delta: ScrollDelta::Pixels(point(px(-20.), px(10.))),
+            ..Default::default()
+        });
+        draw(&mut cx);
+        let after_pan = cx.read(|cx| viewer.read(cx).viewport);
+
+        assert_eq!(after_pan.zoom, after_wheel.zoom);
+        assert_ne!(after_pan.pan, after_wheel.pan);
+
+        cx.simulate_click(fit, Modifiers::default());
+        draw(&mut cx);
+
+        cx.read(|cx| {
+            assert_eq!(viewer.read(cx).viewport.zoom, 1.);
+            assert_eq!(viewer.read(cx).viewport.pan, Point::default());
+        });
+
+        cx.simulate_click(viewport_bounds.center(), Modifiers::default());
+        cx.simulate_keystrokes("=");
+        draw(&mut cx);
+        cx.read(|cx| assert!(viewer.read(cx).viewport.zoom > 1.));
+        cx.simulate_keystrokes("-");
+        draw(&mut cx);
+        cx.read(|cx| assert_eq!(viewer.read(cx).viewport.zoom, 1.));
+        cx.simulate_keystrokes("=");
+        cx.simulate_keystrokes("0");
+        draw(&mut cx);
+        cx.read(|cx| assert_eq!(viewer.read(cx).viewport.zoom, 1.));
+
+        let dialog_viewer = cx.update(|window, cx| {
+            open(
+                "Screenshot".into(),
+                test_image().into(),
+                size(px(1000.), px(1000.)),
+                window,
+                cx,
+            )
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+        let dialog = cx.debug_bounds("dialog-0").expect("preview dialog surface");
+        let viewport = cx
+            .debug_bounds("image-preview-viewport")
+            .expect("dialog image viewport");
+        let done = cx.debug_bounds("preview-done").expect("Done button bounds");
+        let padding = cx.read(|cx| UiMetrics::read(cx).spacing(DIALOG_PADDING));
+
+        assert!(viewport.left() >= dialog.left() && viewport.right() <= dialog.right());
+        assert!(viewport.top() >= dialog.top() && viewport.bottom() <= dialog.bottom());
+        assert!(
+            (viewport.size.width - viewport.size.height).abs() < px(1.),
+            "a square image gets a square image area, not a letterbox: {viewport:?}"
+        );
+        assert!(
+            dialog.bottom() - viewport.bottom() <= padding + px(1.),
+            "no footer or spare space below the image: dialog {dialog:?}, image {viewport:?}"
+        );
+        assert!(
+            done.top() >= dialog.top() && done.bottom() < viewport.top(),
+            "Done sits in the header row: {done:?}"
+        );
+        assert!(
+            done.size.width < viewport.size.width / 2.,
+            "Done keeps its natural width: {done:?}"
+        );
+        assert!(
+            (done.right() - viewport.right()).abs() < px(1.),
+            "Done lines up with the image's right edge: {done:?} vs {viewport:?}"
+        );
+
+        cx.simulate_event(MouseMoveEvent {
+            position: viewport.center(),
+            ..Default::default()
+        });
+        cx.simulate_event(ScrollEvent {
+            position: viewport.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(20.))),
+            modifiers: Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        draw(&mut cx);
+
+        cx.read(|cx| {
+            let zoom = dialog_viewer.read(cx).viewport.zoom;
+
+            assert!(
+                zoom > 1.1,
+                "Command-scroll zooms the preview inside its dialog: {zoom}"
+            )
+        });
+
+        cx.simulate_keystrokes("escape");
+        draw(&mut cx);
+
+        cx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "Escape retains normal dialog dismissal"
+            )
+        });
+
+        cx.update(|window, cx| {
+            show(
+                "Screenshot".into(),
+                test_image(),
+                size(px(1000.), px(1000.)),
+                window,
+                cx,
+            )
+        });
+        draw(&mut cx);
+        let done = cx
+            .debug_bounds("preview-done")
+            .expect("Done button bounds")
+            .center();
+        cx.simulate_click(done, Modifiers::default());
+        draw(&mut cx);
+
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx), "Done closes the preview"));
+    }
+
+    fn viewport() -> ImageViewport {
+        let mut viewport = ImageViewport::new(size(px(2000.), px(1000.)));
+        viewport.set_bounds(Bounds {
+            origin: point(px(20.), px(30.)),
+            size: size(px(400.), px(300.)),
+        });
+
+        viewport
+    }
+
+    #[test]
+    fn zoom_and_pan_keep_content_in_bounds_and_fit_recenters() {
+        let mut viewport = viewport();
+        viewport.zoom_by(100., viewport.bounds.center());
+        viewport.pan_by(point(px(100000.), px(-100000.)));
+        let displayed = viewport.image_bounds();
+
+        assert_eq!(viewport.zoom, MAX_ZOOM);
+        assert_eq!(displayed.left(), px(0.));
+        assert_eq!(displayed.bottom(), viewport.bounds.size.height);
+
+        viewport.zoom_by(0.001, viewport.bounds.center());
+
+        assert_eq!(viewport.zoom, 1.);
+        assert_eq!(viewport.pan, Point::default());
+        assert_eq!(viewport.image_bounds().center(), point(px(200.), px(150.)));
+        assert!(
+            !viewport.pan_by(point(px(0.), px(40.))),
+            "panning an image that fits changes nothing, so it skips a redraw"
+        );
+        assert!(!viewport.zoom_by(0.5, viewport.bounds.center()));
+
+        viewport.zoom_by(3., viewport.bounds.center());
+        viewport.pan_by(point(px(-30.), px(50.)));
+        viewport.fit();
+
+        assert_eq!(viewport.zoom, 1.);
+        assert_eq!(viewport.pan, Point::default());
+    }
+
+    #[test]
+    fn corner_masks_cover_only_what_lies_outside_the_rounded_outline() {
+        let bounds = Bounds {
+            origin: point(px(10.), px(20.)),
+            size: size(px(300.), px(200.)),
+        };
+        let radius = px(12.);
+
+        let masks = corner_masks(bounds, radius);
+        let areas: Vec<f32> = masks
+            .iter()
+            .map(|mask| {
+                mask.vertices
+                    .chunks(3)
+                    .map(|triangle| {
+                        let [a, b, c] = [0, 1, 2].map(|i| {
+                            let position = triangle[i].xy_position;
+                            (f32::from(position.x), f32::from(position.y))
+                        });
+
+                        ((b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1)).abs() / 2.
+                    })
+                    .sum()
+            })
+            .collect();
+        let inside_corner_square = masks.iter().all(|mask| {
+            mask.bounds.size.width <= radius + px(0.01)
+                && mask.bounds.size.height <= radius + px(0.01)
+        });
+
+        // A square minus a quarter disc, not the quarter disc itself.
+        let expected = 12f32.powi(2) * (1. - std::f32::consts::FRAC_PI_4);
+        assert_eq!(masks.len(), 4);
+        assert!(inside_corner_square);
+        for area in areas {
+            assert!(
+                (area - expected).abs() < 1.5,
+                "mask area {area}, expected {expected}"
+            );
+        }
+        assert!(corner_masks(bounds, px(0.)).is_empty());
+    }
+
+    #[test]
+    fn resizing_and_nonoverflowing_axes_cannot_leave_the_image_offscreen() {
+        let mut viewport = ImageViewport::new(size(px(200.), px(1000.)));
+        viewport.set_bounds(Bounds {
+            origin: Point::default(),
+            size: size(px(400.), px(300.)),
+        });
+        viewport.zoom_by(2., viewport.bounds.center());
+        viewport.pan_by(point(px(200.), px(-1000.)));
+
+        assert_eq!(viewport.pan.x, px(0.));
+        assert_eq!(viewport.image_bounds().bottom(), px(300.));
+
+        viewport.set_bounds(Bounds {
+            origin: Point::default(),
+            size: size(px(250.), px(200.)),
+        });
+
+        assert_eq!(viewport.pan.x, px(0.));
+        assert_eq!(viewport.image_bounds().bottom(), px(200.));
+    }
+}

@@ -1,0 +1,233 @@
+//! Site icons for the pages a reply cites, from one fixed icon service.
+//!
+//! Halfstep never contacts a cited site itself. It asks DuckDuckGo's icon service
+//! for a host's icon, so a model-written host cannot point a request at this Mac's
+//! network, and a site never sees this Mac's address. The service does learn the
+//! host names.
+
+use std::time::Duration;
+
+use reqwest::StatusCode;
+
+/// The icon service; a host's icon lives at `{ICON_SERVICE}/{host}.ico`.
+const ICON_SERVICE: &str = "https://icons.duckduckgo.com/ip3";
+
+/// Larger answers are dropped unread. Site icons are a few kilobytes.
+const MAX_ICON_BYTES: usize = 64 * 1024;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Top-level names that only resolve on a local network or nowhere at all, so
+/// sending them to the service would only leak them.
+const PRIVATE_SUFFIXES: [&str; 7] = [
+    "arpa",
+    "internal",
+    "invalid",
+    "local",
+    "localhost",
+    "onion",
+    "test",
+];
+
+/// Fetches site icons. Cheap to clone: clones share one connection pool.
+#[derive(Clone)]
+pub struct Favicons {
+    http: reqwest::Client,
+    service: String,
+}
+
+impl Favicons {
+    /// A fetcher for the icon service, or `None` if the network client cannot start.
+    pub fn new() -> Option<Self> {
+        let http = client().https_only(true).build().ok()?;
+
+        Some(Self {
+            http,
+            service: ICON_SERVICE.to_owned(),
+        })
+    }
+
+    /// The icon's encoded bytes, or `None` when the host is not a public name,
+    /// the service has no icon, or the answer is too large or fails.
+    ///
+    /// Failures carry no detail, so nothing about the host can reach a log.
+    pub async fn fetch(&self, host: &str) -> Option<Vec<u8>> {
+        if !is_public_host(host) {
+            return None;
+        }
+
+        let mut response = self
+            .http
+            .get(format!("{}/{host}.ico", self.service))
+            .send()
+            .await
+            .ok()?;
+        if response.status() != StatusCode::OK {
+            return None;
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_ICON_BYTES as u64)
+        {
+            return None;
+        }
+
+        let mut icon = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if icon.len() + chunk.len() > MAX_ICON_BYTES {
+                return None;
+            }
+            icon.extend_from_slice(&chunk);
+        }
+
+        (!icon.is_empty()).then_some(icon)
+    }
+}
+
+/// No redirects, so every request stays on the service; no cookie store.
+fn client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+}
+
+/// Whether `host` is a lowercase DNS name under a public top-level domain.
+///
+/// Rejects IP literals, single-label and local names, and anything that could
+/// change the request path, such as `/`, `?`, `%` or `..`.
+fn is_public_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+
+    let labels: Vec<&str> = host.split('.').collect();
+    let Some(top_level) = labels.last() else {
+        return false;
+    };
+    let valid_label = |label: &&str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    };
+
+    labels.len() >= 2
+        && labels.iter().all(valid_label)
+        && top_level.bytes().all(|byte| byte.is_ascii_lowercase())
+        && !PRIVATE_SUFFIXES.contains(top_level)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// A fetcher for a loopback stand-in of the service.
+    fn local(service: String) -> Favicons {
+        Favicons {
+            http: client().build().unwrap(),
+            service,
+        }
+    }
+
+    /// Serves one reply on loopback and returns the service address and the
+    /// request line it received.
+    async fn serve_once(
+        head: &'static str,
+        body: Vec<u8>,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let service = format!("http://{}/ip3", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let count = socket.read(&mut request).await.unwrap();
+            let reply = format!(
+                "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+            let _ = socket.write_all(&body).await;
+
+            let request = String::from_utf8_lossy(&request[..count]).into_owned();
+            request.lines().next().unwrap_or_default().to_owned()
+        });
+
+        (service, server)
+    }
+
+    #[test]
+    fn only_public_dns_names_are_sent() {
+        for public in [
+            "github.com",
+            "docs.rs",
+            "hermes-agent.nousresearch.com",
+            "xn--80ak6aa92e.com",
+        ] {
+            assert!(is_public_host(public), "{public} is public");
+        }
+
+        for private in [
+            "",
+            "localhost",
+            "router.local",
+            "printer.internal",
+            "1.1.1.1",
+            "192.168.1.1",
+            "[::1]",
+            "GitHub.com",
+            "github.com/../x",
+            "github.com?x",
+            "github.com%2f",
+            "github..com",
+            "-github.com",
+            "github-.com",
+            ".github.com",
+            "github.com.",
+        ] {
+            assert!(!is_public_host(private), "{private:?} is refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetches_the_icon_by_host_name() {
+        let icon = vec![0, 0, 1, 0, 1, 0];
+        let (service, server) = serve_once("200 OK", icon.clone()).await;
+
+        let fetched = local(service).fetch("github.com").await;
+
+        assert_eq!(fetched, Some(icon));
+        assert_eq!(server.await.unwrap(), "GET /ip3/github.com.ico HTTP/1.1");
+    }
+
+    #[tokio::test]
+    async fn missing_and_oversized_icons_are_dropped() {
+        let (missing, _) = serve_once("404 Not Found", b"fallback".to_vec()).await;
+        let (oversized, _) = serve_once("200 OK", vec![0; MAX_ICON_BYTES + 1]).await;
+        let (empty, _) = serve_once("200 OK", Vec::new()).await;
+        let (redirect, _) = serve_once(
+            "302 Found\r\nLocation: http://127.0.0.1:1/elsewhere.ico",
+            Vec::new(),
+        )
+        .await;
+
+        assert_eq!(local(missing).fetch("example.org").await, None);
+        assert_eq!(local(oversized).fetch("example.org").await, None);
+        assert_eq!(local(empty).fetch("example.org").await, None);
+        assert_eq!(local(redirect).fetch("example.org").await, None);
+    }
+
+    #[tokio::test]
+    async fn refused_hosts_never_reach_the_network() {
+        let unreachable = local("http://127.0.0.1:1/ip3".to_owned());
+
+        assert_eq!(unreachable.fetch("router.local").await, None);
+        assert_eq!(unreachable.fetch("10.0.0.1").await, None);
+    }
+}
