@@ -1,0 +1,75 @@
+name: Rust and macOS
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: '1'
+
+jobs:
+  check:
+    name: Check and package (Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out source and release tags
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@v5
+        with:
+          version: 2026.10.25
+          install_args: --include-task-tools
+
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Validate developer tasks
+        run: mise tasks validate
+
+      - name: Check formatting, Clippy, tests, and docs
+        run: mise run check
+
+      - name: Build the development app bundle
+        run: mise run package
+
+      - name: Generate changelog preview or tagged release notes
+        shell: bash
+        run: |
+          mkdir -p dist
+
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            mise run release-notes
+          else
+            mise run changelog > dist/RELEASE_NOTES.md
+          fi
+
+      - name: Upload development build and release notes
+        uses: actions/upload-artifact@v7
+        with:
+          name: halfstep-macos-arm64-${{ github.sha }}
+          path: |
+            dist/Halfstep-macos-arm64.zip
+            dist/RELEASE_NOTES.md
+          if-no-files-found: error
+          retention-days: 14
