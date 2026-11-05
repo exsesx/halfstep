@@ -1,6 +1,6 @@
 //! What a reply's provider-run web search shows: the step under way and the pages it cited.
 
-use std::{borrow::Cow, sync::Arc, time::Duration};
+use std::{borrow::Cow, ops::Range, sync::Arc, time::Duration};
 
 use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, Size,
@@ -148,10 +148,12 @@ fn parse_citation(node: &markdown_ast::Node, offset: usize) -> Option<Citation> 
 
 /// `markdown` as shown, without the parentheses replies put around citations:
 /// `text ([a.com](u), [b.org](v)).` becomes `text [a.com](u) [b.org](v).`, since
-/// each citation already reads as its own pill.
+/// each citation already reads as its own pill. Code, fenced or inline, and an
+/// escaped `\(` keep their bytes, so copied code matches the reply.
 ///
 /// While `more` text is still to come, a trailing group that may yet turn out to be
-/// citations is held back, so what is shown only ever grows.
+/// citations is held back, so what is shown only ever grows. Code still open at the
+/// end is shown as it is.
 pub(super) fn without_citation_parens(markdown: &str, more: bool) -> Cow<'_, str> {
     let may_open = more && markdown.ends_with('(');
     if !markdown.contains("([") && !may_open {
@@ -159,17 +161,43 @@ pub(super) fn without_citation_parens(markdown: &str, more: bool) -> Cow<'_, str
     }
 
     let mut shown = String::with_capacity(markdown.len());
-    let mut rest = markdown;
+    let mut prose_start = 0;
+    for code in code_spans(markdown, more) {
+        unwrap_groups(&markdown[prose_start..code.start], false, &mut shown);
+        shown.push_str(&markdown[code.clone()]);
+        prose_start = code.end;
+    }
+    unwrap_groups(&markdown[prose_start..], more, &mut shown);
+
+    Cow::Owned(shown)
+}
+
+/// Appends `prose`, which holds no code, to `shown` without the parentheses around
+/// citation groups. `more` means the message continues right after it.
+fn unwrap_groups(prose: &str, more: bool, shown: &mut String) {
+    let mut rest = prose;
     while let Some(open) = rest.find("([") {
         shown.push_str(&rest[..open]);
         rest = &rest[open..];
 
-        match citation_group(rest) {
+        let escaped = shown
+            .bytes()
+            .rev()
+            .take_while(|&byte| byte == b'\\')
+            .count()
+            % 2
+            == 1;
+        let group = if escaped {
+            Group::Other
+        } else {
+            citation_group(rest)
+        };
+        match group {
             Group::Citations { links, len } => {
                 shown.push_str(&links.join(" "));
                 rest = &rest[len..];
             }
-            Group::Unfinished if more => return Cow::Owned(shown),
+            Group::Unfinished if more => return,
             Group::Unfinished | Group::Other => {
                 shown.push('(');
                 rest = &rest[1..];
@@ -181,8 +209,111 @@ pub(super) fn without_citation_parens(markdown: &str, more: bool) -> Cow<'_, str
         Some(before) if more => shown.push_str(before),
         _ => shown.push_str(rest),
     }
+}
 
-    Cow::Owned(shown)
+/// The byte ranges of `markdown` that are code: fenced blocks, from their opening
+/// line through their closing one, and inline code spans. Code still open at the
+/// end runs to the end; an unmatched backtick in finished text is plain text.
+fn code_spans(markdown: &str, more: bool) -> Vec<Range<usize>> {
+    let bytes = markdown.as_bytes();
+    let mut spans = Vec::new();
+    let mut at = 0;
+    let mut line_start = true;
+
+    while at < bytes.len() {
+        if line_start && let Some(fence) = fence(&markdown[at..]) {
+            let end = fence_end(markdown, at, fence);
+            spans.push(at..end);
+            at = end;
+            continue;
+        }
+
+        line_start = false;
+        match bytes[at] {
+            b'\\' => {
+                at += if bytes.get(at + 1).is_some_and(u8::is_ascii_punctuation) {
+                    2
+                } else {
+                    1
+                }
+            }
+            b'`' => {
+                let run = bytes[at..].iter().take_while(|&&byte| byte == b'`').count();
+                match closing_run(&bytes[at + run..], run) {
+                    Some(close) => {
+                        spans.push(at..at + run + close);
+                        at += run + close;
+                    }
+                    None if more => {
+                        spans.push(at..bytes.len());
+                        at = bytes.len();
+                    }
+                    None => at += run,
+                }
+            }
+            b'\n' => {
+                line_start = true;
+                at += 1;
+            }
+            _ => at += 1,
+        }
+    }
+
+    spans
+}
+
+/// A code fence opening `line`: its character and length, after any indent.
+fn fence(line: &str) -> Option<(u8, usize)> {
+    let marker = line.trim_start_matches([' ', '\t']).as_bytes();
+    let character = *marker
+        .first()
+        .filter(|&&byte| matches!(byte, b'`' | b'~'))?;
+    let len = marker.iter().take_while(|&&byte| byte == character).count();
+
+    (len >= 3).then_some((character, len))
+}
+
+/// Where the fenced block opening at `start` ends: after its closing line, or at
+/// the end of `markdown` when it has none yet.
+fn fence_end(markdown: &str, start: usize, (character, len): (u8, usize)) -> usize {
+    let mut at = markdown[start..]
+        .find('\n')
+        .map_or(markdown.len(), |end| start + end + 1);
+
+    while at < markdown.len() {
+        let line_end = markdown[at..]
+            .find('\n')
+            .map_or(markdown.len(), |end| at + end + 1);
+        let line = markdown[at..line_end].trim();
+        let closes = line.len() >= len && line.bytes().all(|byte| byte == character);
+        if closes {
+            return line_end;
+        }
+        at = line_end;
+    }
+
+    markdown.len()
+}
+
+/// The end of the first run of exactly `run` backticks in `bytes`, which closes an
+/// inline code span opened by such a run.
+fn closing_run(bytes: &[u8], run: usize) -> Option<usize> {
+    let mut at = 0;
+
+    while at < bytes.len() {
+        if bytes[at] != b'`' {
+            at += 1;
+            continue;
+        }
+
+        let len = bytes[at..].iter().take_while(|&&byte| byte == b'`').count();
+        if len == run {
+            return Some(at + len);
+        }
+        at += len;
+    }
+
+    None
 }
 
 enum Group<'a> {
@@ -607,6 +738,81 @@ mod tests {
         assert_eq!(
             without_citation_parens("Docs ([github.com](https://gith", false),
             "Docs ([github.com](https://gith"
+        );
+    }
+
+    #[test]
+    fn code_and_escaped_parentheses_keep_their_bytes() {
+        let shown = |markdown: &str| without_citation_parens(markdown, false).into_owned();
+        let cited = "([docs.rs](https://docs.rs/rig))";
+
+        let fenced = format!("```text\nDocs {cited}.\n```\nAfter {cited}.");
+        assert_eq!(
+            shown(&fenced),
+            format!("```text\nDocs {cited}.\n```\nAfter [docs.rs](https://docs.rs/rig).")
+        );
+        let indented = format!("1. Run:\n   ~~~~\n   x {cited}\n   ~~~~\n");
+        assert_eq!(shown(&indented), indented);
+        for unchanged in [
+            format!("Use `{cited}` here."),
+            format!("Use ``a ` {cited}`` here."),
+            format!(r"Literal \{cited} text."),
+        ] {
+            assert_eq!(shown(&unchanged), unchanged);
+        }
+        assert_eq!(
+            shown(&format!(r"A slash \\{cited}.")),
+            r"A slash \\[docs.rs](https://docs.rs/rig).",
+            "an escaped backslash does not escape the parenthesis"
+        );
+        assert_eq!(
+            shown(&format!("A stray ` then {cited}.")),
+            "A stray ` then [docs.rs](https://docs.rs/rig).",
+            "an unmatched backtick in finished text is not code"
+        );
+    }
+
+    #[test]
+    fn code_still_streaming_shows_as_it_is() {
+        let open_fence = "```\nDocs ([docs.rs](https://docs.rs/rig";
+        assert_eq!(without_citation_parens(open_fence, true), open_fence);
+
+        let full = "Docs ([docs.rs](https://docs.rs/a)).\n```\nx ([docs.rs](https://docs.rs/b))\n```\nEnd `([docs.rs](https://docs.rs/c))` ([docs.rs](https://docs.rs/d)).";
+        let finished = without_citation_parens(full, false).into_owned();
+        assert!(finished.contains("x ([docs.rs](https://docs.rs/b))\n"));
+        assert!(finished.contains("`([docs.rs](https://docs.rs/c))`"));
+        assert!(finished.ends_with(" [docs.rs](https://docs.rs/d)."));
+        // The view only appends while code closes as it should.
+        for end in (0..=full.len()).filter(|&end| full.is_char_boundary(end)) {
+            let shown = without_citation_parens(&full[..end], true);
+            assert!(
+                finished.starts_with(shown.as_ref()),
+                "prefix {:?} shows {shown:?}",
+                &full[..end]
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn what_the_user_wrote_shows_as_written(cx: &mut TestAppContext) {
+        let mut session = reply("Fine.");
+        let written = "See ([docs.rs](https://docs.rs/rig)).\n```\nfn x() ([docs.rs](https://docs.rs/rig))\n```";
+        session.messages[0].content = written.to_owned();
+        let code = "```\nfn x() ([docs.rs](https://docs.rs/rig))\n```";
+        session.messages[1].content = format!("Here:\n{code}");
+
+        let (cx, view) = open(session, cx);
+
+        let (user, assistant) = view.read_with(&cx, |chat, _| {
+            (
+                chat.message_views[0].displayed.clone(),
+                chat.message_views[1].displayed.clone(),
+            )
+        });
+        assert_eq!(user, written, "user text is never rewritten");
+        assert!(
+            assistant.ends_with(code),
+            "the code block Copy reads is the reply's: {assistant:?}"
         );
     }
 

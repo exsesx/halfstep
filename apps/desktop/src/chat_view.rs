@@ -1,4 +1,4 @@
-use std::{future::Future, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{borrow::Cow, future::Future, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::base::motion::{Transition, transition};
 use gpui_kit::component::ThemeStyled as _;
@@ -95,8 +95,21 @@ enum Screen {
     ConfirmDelete(SessionSummary),
 }
 
+/// What a message's text view holds: what was typed, without attached text, which
+/// shows as cards; for a reply, also without the parentheses around citations.
+fn displayed(role: Role, content: &str, more: bool) -> Cow<'_, str> {
+    let typed = split_message(content).typed;
+
+    match role {
+        Role::Assistant => web::without_citation_parens(typed, more),
+        Role::User | Role::System => Cow::Borrowed(typed),
+    }
+}
+
 struct MessageView {
     id: MessageId,
+    /// Only replies carry citations; what the user wrote shows as written.
+    role: Role,
     /// Whether the transcript shows this message; queued input waits in the tray.
     visible: bool,
     /// The text shown so far; while `revealing`, a prefix of the message's content.
@@ -115,13 +128,19 @@ struct MessageView {
 }
 
 impl MessageView {
-    fn new(id: MessageId, visible: bool, content: &str, more: bool, cx: &mut App) -> Self {
-        // Attached text shows as cards, never laid out in the bubble.
-        let typed = split_message(content).typed;
-        let displayed = web::without_citation_parens(typed, more).into_owned();
+    fn new(
+        id: MessageId,
+        role: Role,
+        visible: bool,
+        content: &str,
+        more: bool,
+        cx: &mut App,
+    ) -> Self {
+        let displayed = displayed(role, content, more).into_owned();
 
         Self {
             id,
+            role,
             visible,
             content: content.to_owned(),
             revealing: false,
@@ -135,7 +154,7 @@ impl MessageView {
 
     /// Shows `content`, a prefix of the message when `more` text is to come.
     fn show(&mut self, content: &str, more: bool, cx: &mut App) {
-        let displayed = web::without_citation_parens(split_message(content).typed, more);
+        let displayed = displayed(self.role, content, more);
         let previous = std::mem::take(&mut self.displayed);
         self.text
             .update(cx, |state, cx| match displayed.strip_prefix(&previous) {
@@ -709,7 +728,7 @@ impl ChatView {
                             cx.notify();
                         });
                     }),
-                    ..MessageView::new(message.id, visible, shown, more, cx)
+                    ..MessageView::new(message.id, message.role, visible, shown, more, cx)
                 });
             }
         }
@@ -2575,6 +2594,7 @@ mod alignment_tests {
             .map(|message| {
                 MessageView::new(
                     message.id,
+                    message.role,
                     in_transcript(&session, message),
                     &message.content,
                     false,
