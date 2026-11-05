@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use futures_util::StreamExt;
 use halfstep_core::{
@@ -273,14 +273,25 @@ fn adapt_stream(
     })
 }
 
+/// The longest an API model catalog may take. Rig's shared client sets no request
+/// timeout, so without this a server that accepts the request and never answers
+/// would keep Connections loading for good.
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(crate) async fn models(
     provider: Provider,
     key: String,
 ) -> Result<Vec<AvailableModel>, BackendError> {
     let models = match provider {
-        Provider::OpenAi => openai::OpenAI::new(key).list_models().await,
-        Provider::Anthropic => anthropic::Anthropic::new(key).list_models().await,
-        Provider::OpenRouter => openrouter::new(key).list_models().await,
+        Provider::OpenAi => bounded(openai::OpenAI::new(key).list_models(), CATALOG_TIMEOUT).await,
+        Provider::Anthropic => {
+            bounded(
+                anthropic::Anthropic::new(key).list_models(),
+                CATALOG_TIMEOUT,
+            )
+            .await
+        }
+        Provider::OpenRouter => bounded(openrouter::new(key).list_models(), CATALOG_TIMEOUT).await,
         Provider::ChatGpt => {
             return Err(failure(
                 FailureKind::Configuration,
@@ -288,7 +299,7 @@ pub(crate) async fn models(
             ));
         }
     }
-    .map_err(|failure| error(failure).during(Operation::ModelCatalog))?;
+    .map_err(|failure| failure.during(Operation::ModelCatalog))?;
 
     Ok(models
         .data
@@ -298,6 +309,17 @@ pub(crate) async fn models(
             id: model.id,
         })
         .collect())
+}
+
+/// Waits up to `limit` for a Rig call, then gives up with a retryable timeout.
+async fn bounded<T>(
+    call: impl Future<Output = Result<T, rig_core::error::ProviderError>>,
+    limit: Duration,
+) -> Result<T, BackendError> {
+    match tokio::time::timeout(limit, call).await {
+        Ok(result) => result.map_err(error),
+        Err(_) => Err(unreachable_provider(Transport::Timeout)),
+    }
 }
 
 /// Classifies a Rig failure from its kind, status, and code alone.
@@ -1034,5 +1056,25 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Ok(StreamEvent::Completed { .. })))
         );
+    }
+
+    #[tokio::test]
+    async fn a_catalog_that_never_answers_ends_in_a_retryable_timeout() {
+        let silent = std::future::pending::<Result<(), rig_core::error::ProviderError>>();
+
+        let error = bounded(silent, Duration::from_millis(20))
+            .await
+            .expect_err("a silent server times out");
+
+        assert_eq!(error.kind(), FailureKind::Network);
+        assert_eq!(error.diagnostic().transport, Some(Transport::Timeout));
+        assert!(error.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn a_catalog_that_answers_in_time_is_unchanged() {
+        let listed = bounded(async { Ok(3) }, Duration::from_millis(20)).await;
+
+        assert_eq!(listed.ok(), Some(3));
     }
 }
