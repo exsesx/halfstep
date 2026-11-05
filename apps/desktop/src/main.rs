@@ -824,6 +824,10 @@ impl Halfstep {
         self.panel_layout = layout;
         window.bounds_changed(cx);
         window.blur(cx);
+        // The pill takes no text: hand typing back to the field the user was in.
+        if let Err(error) = halfstep_macos::release_panel_key(window) {
+            self.shell_error = Some(error.to_string());
+        }
         self.fade_in_presentation(window, cx);
         if let Some(menu_bar) = &self.menu_bar {
             menu_bar.set_presentation(PanelPresentation::Collapsed);

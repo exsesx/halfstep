@@ -14,7 +14,8 @@
 //! [`PanelSize::COLLAPSED`] scaled with text size, and the saved expanded size of at
 //! least [`PanelSize::EXPANDED_MINIMUM`], keeping the top edge in place so expanding
 //! follows a moved overlay. [`make_panel_key`] makes the panel key without activating
-//! the app, so the frontmost app keeps the menu bar. [`set_panel_opacity`] sets the
+//! the app, so the frontmost app keeps the menu bar, and [`release_panel_key`] hands
+//! the keyboard back to that app. [`set_panel_opacity`] sets the
 //! whole window's alpha and rejects values outside `0..=1`.
 //!
 //! [`install_panel_material`] puts the renderer inside an `NSGlassEffectView` on macOS
@@ -110,7 +111,7 @@ pub use geometry::{GeometryRect, PanelGeometry, ViewGeometry, panel_geometry};
 #[cfg(target_os = "macos")]
 pub use shell::{
     MenuBar, MenuBarAction, NativeShellError, PanelPresentation, PanelSize, PanelTextInput,
-    WindowVisibility, configure_panel, fade_in_panel, make_panel_key,
+    WindowVisibility, configure_panel, fade_in_panel, make_panel_key, release_panel_key,
     set_hidden_from_screen_sharing, set_panel_opacity, set_panel_presentation,
     show_panel_without_activation,
 };

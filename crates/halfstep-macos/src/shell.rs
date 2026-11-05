@@ -782,6 +782,27 @@ pub fn make_panel_key(handle: &impl HasWindowHandle) -> Result<bool, NativeShell
     Ok(window.isKeyWindow())
 }
 
+/// Gives the keyboard back to the app in front when the panel is key.
+///
+/// While key, the nonactivating panel holds the keyboard for itself, even when it
+/// is collapsed or no longer wants text, so keystrokes meant for the app in front
+/// would keep landing in the panel. Resigning key returns them to that app's
+/// focused field without activating either app.
+///
+/// # Errors
+///
+/// Returns an error for an unavailable AppKit window handle.
+pub fn release_panel_key(handle: &impl HasWindowHandle) -> Result<(), NativeShellError> {
+    let window = native_window(handle)?;
+    if window.isKeyWindow() {
+        // AppKit has no public call that drops key status without ordering the
+        // window out or keying another one. GPUI resigns its own panels this way.
+        window.resignKeyWindow();
+    }
+
+    Ok(())
+}
+
 /// Keeps the panel's text input working while Halfstep is not the active app.
 ///
 /// macOS activates a view's text input context only for the key window of the
