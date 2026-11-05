@@ -250,16 +250,20 @@ async fn regenerating_replaces_the_title_and_a_failure_keeps_it() {
         async move { engine.regenerate_title(session.id).await }
     });
     let titling = next_attempt(&fixture.requests).await;
-    let second = tokio::spawn({
-        let engine = fixture.engine.clone();
-        async move { engine.regenerate_title(session.id).await }
-    });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // One poll queues the second request; the answer below reaches the worker after it.
+    let mut second = std::pin::pin!(fixture.engine.regenerate_title(session.id));
+    assert!(futures_util::poll!(second.as_mut()).is_pending());
     complete(&titling, "Weekend in Lisbon").await;
 
-    for joined in [first, second] {
-        let snapshot = joined.await.unwrap().expect("regenerated");
-        assert_eq!(snapshot.title, "Weekend in Lisbon");
+    let first = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("first answered")
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("second answered");
+    for snapshot in [first, second] {
+        assert_eq!(snapshot.expect("regenerated").title, "Weekend in Lisbon");
     }
     assert_no_attempt(&fixture.requests).await;
 
