@@ -15,9 +15,17 @@ use rig_core::{
 };
 
 use crate::{
-    AvailableModel, TokenUsage, emit_usage, failure, fast_mode, images, responses,
+    AvailableModel, TokenUsage, context_windows, emit_usage, failure, fast_mode, images, responses,
     unreachable_provider, web,
 };
+
+/// Longest silence accepted from a streaming reply. Rig's shared HTTP client has no
+/// read timeout, so without this a stalled connection streams until the user stops it.
+/// Generous because reasoning models can think for minutes between events.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Reply cap for a Claude model released after Rig's catalog was compiled.
+const UNLISTED_CLAUDE_OUTPUT_TOKENS: u64 = 32_000;
 
 pub(crate) fn request(request: &ChatRequest) -> Result<CompletionRequest, BackendError> {
     images::validate_roles(request)?;
@@ -68,8 +76,12 @@ pub(crate) fn request(request: &ChatRequest) -> Result<CompletionRequest, Backen
     if !params.is_empty() {
         completion = completion.additional_params(serde_json::Value::Object(params));
     }
+    // Anthropic requires a reply cap; anything below the model's own limit cuts long
+    // answers off as incomplete.
     if request.selection.provider == Provider::Anthropic {
-        completion = completion.max_tokens(4096);
+        let limit = context_windows::output_limit(&request.selection)
+            .unwrap_or(UNLISTED_CLAUDE_OUTPUT_TOKENS);
+        completion = completion.max_tokens(limit);
     }
     if request.purpose == RequestPurpose::Reply {
         completion = cache_reply(completion, request);
@@ -208,7 +220,13 @@ fn adapt_stream(
         let mut wrote_text = false;
         let mut after_web_step = false;
 
-        while let Some(item) = stream.next().await {
+        loop {
+            let next = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next())
+                .await
+                .map_err(|_| unreachable_provider(Transport::Timeout))?;
+            let Some(item) = next else {
+                break;
+            };
             let Item::Event(event) = item.map_err(error)? else {
                 continue;
             };
@@ -393,7 +411,18 @@ mod tests {
                 .encode(request(&input).unwrap(), Mode::Streaming)
                 .unwrap(),
         );
-        assert_eq!(anthropic["max_tokens"], 4096);
+        assert_eq!(anthropic["max_tokens"], UNLISTED_CLAUDE_OUTPUT_TOKENS);
+
+        input.selection.model = "claude-sonnet-5-5".into();
+        let listed = encoded_body(
+            anthropic::AnthropicConfig::new("test-key")
+                .completion("claude-sonnet-5-5")
+                .encode(request(&input).unwrap(), Mode::Streaming)
+                .unwrap(),
+        );
+        let limit = context_windows::output_limit(&input.selection).expect("listed model");
+        assert!(limit > 4096);
+        assert_eq!(listed["max_tokens"], limit);
 
         input.selection.provider = Provider::OpenRouter;
         let openrouter = encoded_body(

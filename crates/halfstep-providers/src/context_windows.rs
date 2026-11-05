@@ -24,6 +24,20 @@ pub fn context_window(selection: &ModelSelection) -> Option<usize> {
         .and_then(|tokens| usize::try_from(tokens).ok())
 }
 
+/// The most output tokens `selection` can write in one reply, when the catalog lists it.
+pub(crate) fn output_limit(selection: &ModelSelection) -> Option<u64> {
+    Catalog::builtin()
+        .resolve(&format!(
+            "{}/{}",
+            vendor(selection.provider),
+            selection.model
+        ))
+        .ok()?
+        .spec
+        .max_output_tokens
+        .map(u64::from)
+}
+
 /// The catalog's name for `provider`'s connection.
 pub(crate) fn vendor(provider: Provider) -> &'static str {
     match provider {

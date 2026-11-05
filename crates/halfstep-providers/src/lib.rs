@@ -43,7 +43,8 @@
 //!
 //! # Provider details
 //!
-//! - Anthropic replies are capped at 4,096 output tokens. Resume keeps the partial
+//! - Anthropic replies are capped at the model's catalog output limit (32,000 tokens
+//!   for a model the catalog does not list). Resume keeps the partial
 //!   reply and adds a labeled continuation request instead of assistant prefill, which
 //!   current Claude models reject; OpenRouter uses the same shape.
 //! - Only replies use prompt caching. Anthropic and OpenRouter send a five-minute
