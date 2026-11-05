@@ -1,0 +1,150 @@
+# Privacy and data handling
+
+Halfstep keeps conversation history on this Mac. Sending a message shares the
+conversation context with the provider and account selected beside the composer.
+Local storage does not make cloud inference local or end-to-end encrypted.
+
+## What is stored
+
+- Conversations, accepted inputs, attached images, partial replies, corrections, pinned context,
+  and each conversation's chat context are stored in `~/Library/Application Support/Halfstep/conversations.sqlite3`.
+  History remains until you delete it. The SQLite database is not encrypted by
+  Halfstep; local account permissions and any disk encryption you enable provide
+  the device's storage protection.
+- API keys and ChatGPT access, refresh, and identity tokens are stored in macOS
+  Keychain under Halfstep's own service. Halfstep does not import Codex or Claude
+  credentials. Settings and conversation storage do not contain these credentials.
+- Appearance, behavior, selected account/model identifiers, and your standing
+  instructions are stored in `settings.json` beside the conversation database.
+- Copy and export actions put the chosen text, Markdown or JSON on the system
+  clipboard. Other clipboard tools may retain it independently of Halfstep. Export's
+  Save writes one file, only where you choose in the macOS save panel.
+
+Deleting a conversation removes its live snapshot, image payloads, and journal records. It does
+not promise forensic erasure of SQLite free pages, WAL files, backups, or copies
+you exported. Signing out removes the selected local credential and attempts
+provider revocation; a failed revocation is reported.
+
+## Network and screen access
+
+Opening saved chats does not start inference. Sign-in, model discovery, credential
+actions, and sending a message are explicit actions. A request contains the
+executed conversation history and protected working context needed for the reply.
+Your **Instructions** (Settings) are sent at the start of every reply in every
+conversation, and a conversation's **chat context** (its context view) at the start
+of every reply in that conversation; each is at most 8 KB. Conversation exports
+include the chat context, not the instructions.
+Use the context view to inspect the stored request manifest. Switching providers
+is explicit; failures never silently fall back to a paid API.
+
+**Suggest my next message** (Settings, off by default) is the one exception to
+inference starting only from Send. While it is on, each reply that finishes while
+Halfstep is open is followed by one request that sends the latest summary and the
+last few messages (at most about 12 KB of text, no images) plus up to 2 KB of your
+instructions, but not the chat context, to the fast model on the
+same connection and account as the chat model, or to the chat model itself if
+chosen. The suggestion is kept only in memory and is never stored. Opening a saved
+conversation never sends one, and nothing is requested while the panel is
+collapsed.
+
+**Conversation titles.** When a conversation's first reply finishes, Halfstep asks
+the fast model on the same connection and account (Claude Haiku 5.5, GPT-6 Luna, or
+their OpenRouter equivalents, else the chat model itself) for a short title. The
+request carries the typed text of the first four messages at most; attached files
+and images are named but not sent. Regenerate title sends the same request again. A
+conversation you renamed is never retitled automatically.
+
+**Search the web** (Settings, off by default) lets replies on ChatGPT, OpenAI and
+Anthropic connections use the provider's own web search and page reading.
+OpenRouter replies never do. While it is on, the provider decides during a reply
+whether to search, sends the search queries to its search service, and opens pages
+itself: the site sees the provider's request, not this Mac's, and the provider
+receives the queries, the addresses and the page text under that account's data
+policy. Claude can open a page only if its address appeared in your message or in
+an earlier search or page result, at most three searches and three pages per
+reply. API searches are billed by the provider (about $10 per 1,000 on OpenAI and
+Anthropic); ChatGPT plan searches use the plan. Halfstep shows each search or page
+while it runs, and keeps the reply's text, its source links and the list of cited
+pages; search results and page text are not stored or sent again, so a follow-up
+question may search again. Summaries and next-message suggestions never search.
+Halfstep itself still requests no page, and a source opens in your browser only
+when you click it. To show a cited site's icon, Halfstep asks DuckDuckGo's icon
+service (`icons.duckduckgo.com`) for it by host name, once per site per run, when a
+reply with sources is drawn. DuckDuckGo receives the host name, not the page address,
+and sees this Mac's address; the cited site is never contacted. Local and IP-address
+hosts are never sent. Icons are kept in memory only, and a site without one shows a
+neutral globe.
+
+Replies ask the provider to cache the conversation so the next reply can reuse it:
+Anthropic and OpenRouter requests carry a 5-minute cache marker, and OpenAI API
+requests carry the conversation's random ID as `prompt_cache_key`. Providers keep
+the cached prompt for minutes (OpenAI documents 30 minutes by default). Summaries and
+suggestions are not cached.
+
+ChatGPT requests use `store: false`. This is a request setting, not a promise about
+all provider-side logging or retention. Provider terms and account controls still
+apply. OpenAI API, Anthropic, and OpenRouter credentials use their own billing and
+data policies, separately from a ChatGPT plan.
+
+Screen capture is an explicit one-shot action. It excludes Halfstep from its own
+capture and encodes a JPEG in memory, with a maximum 2576-pixel long edge and 5 MiB
+payload. The draft shows a preview and Remove control. Capturing alone does not
+send anything; Send stores the image with the message and includes it in the
+selected provider's request. Accepted images remain in the conversation's later
+context until the conversation is deleted. Draft images are not saved across quit.
+An image keeps the name it was attached with (its file name, "Screenshot" for a
+capture, or "Image" for a paste) in the local conversation; providers receive only
+the image itself.
+
+When you attach a PDF (up to 20 MB and 100 pages), Halfstep sends it to the provider
+you chose, just like an image. Its file name stays on your Mac, and the provider
+receives it as `document.pdf`. On OpenRouter, if the model you chose can't read PDFs
+itself, OpenRouter converts the PDF with Mistral OCR before passing it on. Mistral
+then processes the document's contents, and OpenRouter bills a small per-page fee to
+your account.
+The optional Ask about screen shortcut is unset by default. Pressing it is the other
+explicit capture action: it captures the display under the pointer once, with
+Halfstep's windows left out, and sends it right away to the selected provider with a
+short generic prompt. There is no draft preview in this case; the screenshot is
+stored and shown with the sent message like any other attachment.
+Halfstep has no
+system-audio, ambient-sensing, or continuous screen-capture feature.
+
+Dictation is the only microphone use. The microphone is open only from pressing the
+composer's microphone button until you press it again, edit or send the text, or an
+error ends the session.
+Speech is recognized by macOS on this Mac: the request requires on-device
+recognition, so audio is not sent to Apple or any other server. Audio is passed
+straight to the recognizer and never written to disk; only the resulting text lands
+in the composer, and it is sent only when you send the message. macOS asks for
+Microphone and Speech Recognition access on first use.
+It cannot guarantee its windows stay out of another application's screen recording.
+Image previews remain inside Halfstep. They do not open Quick Look or create a
+temporary screenshot file for an external viewer.
+
+Markdown links open only HTTP or HTTPS destinations after you click them. The app
+does not provide a network client for remote Markdown images, so replies cannot
+silently load a remote tracking image. Attached-image previews use only local bytes.
+
+Failure diagnostics contain only categories and allowlisted technical metadata,
+such as HTTP status, a Keychain status number, or a JSON error position. Halfstep
+does not log error messages, response bodies, URLs, credentials, or prompts through
+this channel. Each finished reply also logs its token counts (input, cached input,
+cache writes, output) and nothing else. The desktop accepts only its exact
+diagnostics target at info level or above, ignores `RUST_LOG`, and excludes
+surrounding span data so dependency request tracing cannot print conversation
+content. These diagnostics go to stderr;
+Halfstep adds no telemetry upload or automatic log-file retention.
+
+## Verification and limits
+
+The implementation has offline tests for OAuth state, PKCE/OIDC identity checks,
+stream failures, credential separation, and durable interruption/recovery. A live
+ChatGPT sign-in, model catalog, and short response were verified during development
+on November 1, 2026. Other providers, live token renewal/revocation, and a full
+network-traffic audit remain unverified.
+
+This is a development build, not a security certification. `cargo audit` reports
+one open advisory (RUSTSEC-2023-0071, RSA private-key timing) in a dependency;
+Halfstep only verifies public signatures with that code, and the advisory is
+reassessed before any release.
