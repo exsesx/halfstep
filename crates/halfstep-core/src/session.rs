@@ -408,7 +408,7 @@ pub fn context_budget_bytes(window_tokens: usize, compact_at_percent: u8) -> usi
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
     clippy::large_enum_variant,
-    reason = "snapshot events dominate and are moved through a one-slot channel; boxing would change the public API"
+    reason = "snapshot events dominate and are moved through a short coalescing queue; boxing would change the public API"
 )]
 pub enum EngineEvent {
     SessionChanged(SessionSnapshot),

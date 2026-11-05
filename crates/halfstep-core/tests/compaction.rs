@@ -162,6 +162,7 @@ impl Fixture {
             loop {
                 if let EngineEvent::SessionChanged(session) =
                     self.events.recv().await.expect("worker stays open")
+                    && session.id == self.session
                     && condition(&session)
                 {
                     return session;

@@ -416,7 +416,8 @@ impl ChatEngine {
         self.request(|reply| Command::Export(id, reply)).await
     }
 
-    /// Subscribes to a one-slot notification queue that replaces obsolete snapshots.
+    /// Subscribes to notifications; an unread snapshot is replaced by a newer one for
+    /// the same conversation.
     ///
     /// # Errors
     /// Returns a closed-worker error.
@@ -722,7 +723,7 @@ impl Worker {
                     respond(reply, result);
                 }
                 Command::Subscribe(reply) => {
-                    let (sender, receiver) = async_channel::bounded(1);
+                    let (sender, receiver) = async_channel::bounded(SUBSCRIBER_BACKLOG);
                     self.subscribers.push((sender, receiver.clone()));
                     respond(reply, Ok(receiver));
                 }
@@ -1845,18 +1846,40 @@ impl Worker {
         self.publish(EngineEvent::StorageFailed(error.to_string()));
     }
 
+    /// Queues `event` for every subscriber, dropping only the unread events it makes
+    /// obsolete, so news about one conversation never replaces another's.
     fn publish(&mut self, event: EngineEvent) {
         self.subscribers.retain(|(sender, receiver)| {
             if sender.is_closed() || receiver.receiver_count() == 1 {
                 return false;
             }
 
-            if sender.is_full() {
-                let _ = receiver.try_recv();
-            }
+            let mut unread: Vec<EngineEvent> = std::iter::from_fn(|| receiver.try_recv().ok())
+                .filter(|older| !supersedes(&event, older))
+                .collect();
+            unread.push(event.clone());
+            let overflow = unread.len().saturating_sub(SUBSCRIBER_BACKLOG);
 
-            sender.try_send(event.clone()).is_ok()
+            unread
+                .into_iter()
+                .skip(overflow)
+                .all(|event| sender.try_send(event).is_ok())
         });
+    }
+}
+
+/// Unread events a subscriber can fall behind by: one per conversation with news,
+/// since newer events replace older ones for the same conversation.
+const SUBSCRIBER_BACKLOG: usize = 64;
+
+/// Whether `newer` makes `older` obsolete for a subscriber that has not read it yet.
+fn supersedes(newer: &EngineEvent, older: &EngineEvent) -> bool {
+    match (newer, older) {
+        (EngineEvent::SessionChanged(newer), EngineEvent::SessionChanged(older)) => {
+            newer.id == older.id
+        }
+        (EngineEvent::SessionDeleted(id), EngineEvent::SessionChanged(older)) => *id == older.id,
+        _ => false,
     }
 }
 
@@ -2084,6 +2107,43 @@ mod tests {
         fn stream(&self, _request: ChatRequest) -> BackendFuture<'_> {
             Box::pin(async { Ok(Box::pin(futures_util::stream::pending()) as ChatStream) })
         }
+    }
+
+    #[tokio::test]
+    async fn an_unread_update_is_replaced_only_by_news_of_the_same_conversation() {
+        let (commands, _receiver) = async_channel::bounded(COMMAND_CAPACITY);
+        let mut worker = Worker {
+            store: Store::open(Path::new(":memory:")).expect("in-memory store"),
+            backend: Arc::new(PendingBackend),
+            runtime: Handle::current(),
+            config: EngineConfig::default(),
+            commands,
+            active: None,
+            subscribers: Vec::new(),
+            held: HashMap::new(),
+            instructions: String::new(),
+            fast_models: Vec::new(),
+            titles: HashMap::new(),
+        };
+        let (sender, events) = async_channel::bounded(SUBSCRIBER_BACKLOG);
+        worker.subscribers.push((sender, events.clone()));
+        let first = SessionSnapshot::new("first".into(), now_ms());
+        let second = SessionSnapshot::new("second".into(), now_ms());
+        let mut finished = first.clone();
+        finished.title = "first, finished".into();
+
+        worker.publish(EngineEvent::SessionChanged(first));
+        worker.publish(EngineEvent::SessionChanged(second.clone()));
+        worker.publish(EngineEvent::SessionChanged(finished.clone()));
+
+        let unread: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert_eq!(
+            unread,
+            [
+                EngineEvent::SessionChanged(second),
+                EngineEvent::SessionChanged(finished),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -18,9 +18,9 @@
 //! database I/O, and there is one active inference run across the engine.
 //!
 //! Submitting or resuming another conversation pauses the previous active run; merely
-//! loading one does not. [`ChatEngine::subscribe`] returns a one-slot queue whose
-//! snapshots replace each other: treat them as refresh hints and query again when exact
-//! state matters. Failures carry a sanitized [`FailureKind`] and an allowlisted
+//! loading one does not. [`ChatEngine::subscribe`] returns a queue in which a newer
+//! snapshot of a conversation replaces an unread older one: treat them as refresh
+//! hints and query again when exact state matters. Failures carry a sanitized [`FailureKind`] and an allowlisted
 //! [`Diagnostic`], never provider bodies, URLs, headers, credentials, or conversation
 //! text.
 //!
