@@ -1,0 +1,55 @@
+{
+  "fill-specializations" : [
+    {
+      "value" : {
+        "solid" : "extended-srgb:0.93333,0.94118,0.94902,1.00000"
+      }
+    },
+    {
+      "appearance" : "dark",
+      "value" : "automatic"
+    }
+  ],
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "fill" : {
+            "linear-gradient" : [
+              "extended-srgb:0.34902,0.39608,0.44314,1.00000",
+              "extended-srgb:0.17647,0.20784,0.24314,1.00000"
+            ]
+          },
+          "glass" : true,
+          "image-name" : "Step-left.svg",
+          "name" : "First step"
+        },
+        {
+          "fill" : {
+            "linear-gradient" : [
+              "extended-srgb:0.65882,0.69804,0.73725,1.00000",
+              "extended-srgb:0.40784,0.45882,0.50196,1.00000"
+            ]
+          },
+          "glass" : true,
+          "image-name" : "Step-right.svg",
+          "name" : "Half step ahead"
+        }
+      ],
+      "name" : "Halfstep",
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.25
+      },
+      "translucency" : {
+        "enabled" : false,
+        "value" : 0
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : [
+      "macOS"
+    ]
+  }
+}
