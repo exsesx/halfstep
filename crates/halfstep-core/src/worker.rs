@@ -1065,6 +1065,9 @@ impl Worker {
 
         session.pending.remove(index);
         session.messages.retain(|message| message.id != target);
+        if session.steered_through == Some(target) {
+            session.steered_through = None;
+        }
         session.updated_at_ms = now_ms();
         self.commit(&session, json!({"kind": "dequeued", "message_id": target}))?;
         self.release(id, target)?;
@@ -1381,6 +1384,13 @@ impl Worker {
             web_activity: None,
         };
         place_new_inputs(&mut session, run.inputs());
+        // The run now holds the steered batch, and a retry reads it from there.
+        if session
+            .steered_through
+            .is_some_and(|target| run.inputs().contains(&target))
+        {
+            session.steered_through = None;
+        }
         session.messages.push(Message {
             id: assistant_id,
             role: Role::Assistant,
@@ -1946,8 +1956,9 @@ fn batch_len(session: &SessionSnapshot, batch: &Batch) -> usize {
 
 /// Steering puts `target` first in line: right after the inputs of the turn it
 /// interrupts, which it is answered with, and ahead of everything else queued, which
-/// keeps waiting for the turns after. That turn is an unfinished attempt, or the
-/// `answering` inputs a summary in progress was going to answer. The transcript
+/// keeps waiting for the turns after. That turn is the `answering` inputs a summary
+/// in progress was going to answer, a batch steering already joined, or an
+/// unfinished attempt. The transcript
 /// follows, so the steered message reads before the queued ones it went ahead of.
 fn steer_first(session: &mut SessionSnapshot, target: MessageId, answering: Option<usize>) {
     let Some(from) = session
@@ -1963,13 +1974,20 @@ fn steer_first(session: &mut SessionSnapshot, target: MessageId, answering: Opti
         .map(|pending| pending.message_id)
         .collect::<Vec<_>>();
     let unfinished = answering.unwrap_or_else(|| {
-        session
-            .runs
-            .last()
-            .filter(|run| run.status != RunStatus::Complete)
-            .map(Run::inputs)
-            .filter(|inputs| queued.starts_with(inputs))
-            .map_or(0, <[MessageId]>::len)
+        let steered = session
+            .steered_through
+            .and_then(|end| queued.iter().position(|id| *id == end))
+            .map(|end| end + 1);
+
+        steered.unwrap_or_else(|| {
+            session
+                .runs
+                .last()
+                .filter(|run| run.status != RunStatus::Complete)
+                .map(Run::inputs)
+                .filter(|inputs| queued.starts_with(inputs))
+                .map_or(0, <[MessageId]>::len)
+        })
     });
 
     // Already among the inputs being answered.
@@ -2002,7 +2020,8 @@ fn steer_first(session: &mut SessionSnapshot, target: MessageId, answering: Opti
 }
 
 /// Steering answers every pending input through `target` in one run, so they all
-/// adopt the steering input's connection and model.
+/// adopt the steering input's connection and model. The boundary is stored, so the
+/// batch holds until a run answers it.
 fn steer_through(session: &mut SessionSnapshot, target: MessageId) {
     let Some(end) = session
         .pending
@@ -2016,6 +2035,7 @@ fn steer_through(session: &mut SessionSnapshot, target: MessageId) {
     for pending in &mut session.pending[..end] {
         pending.selection.clone_from(&selection);
     }
+    session.steered_through = Some(target);
 }
 
 /// The saved failure text, which mentions the partial reply only when one exists.

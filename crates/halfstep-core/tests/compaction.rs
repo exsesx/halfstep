@@ -362,6 +362,115 @@ async fn steering_during_a_summary_waits_for_it_and_answers_every_new_input() {
     fixture.engine.shutdown().await.expect("shutdown");
 }
 
+/// How a summary under way ends before it is written.
+enum Interruption {
+    Stop,
+    Failure,
+    Restart,
+}
+
+/// Steers while the fifth turn's summary runs, queues one more input, interrupts
+/// the summary, and resumes: the steer is still answered with the fifth question,
+/// and the queued input gets its own turn after.
+async fn steering_survives(interruption: Interruption) {
+    let database = TestDb::new();
+    let mut fixture = Fixture::open(&database).await;
+    fixture.fill().await;
+    let summarizing = fixture.attempt().await;
+    assert!(summarizing.summarizing());
+    fixture.send("steer-now", InputMode::Steer).await;
+    fixture.send("queued-later", InputMode::Queue).await;
+
+    match interruption {
+        Interruption::Stop => {
+            fixture
+                .engine
+                .stop(fixture.session)
+                .await
+                .expect("stop summary");
+        }
+        Interruption::Failure => {
+            summarizing
+                .output
+                .send(Err(BackendError::new(
+                    FailureKind::Network,
+                    "Connection lost.",
+                )))
+                .await
+                .expect("send failure");
+            fixture.wait_for(|state| state.last_error.is_some()).await;
+        }
+        Interruption::Restart => {
+            fixture
+                .engine
+                .shutdown()
+                .await
+                .expect("shutdown mid-summary");
+            let session = fixture.session;
+            drop(summarizing);
+            fixture = Fixture::open(&database).await;
+            fixture.session = session;
+        }
+    }
+    let paused = fixture
+        .engine
+        .session(fixture.session)
+        .await
+        .expect("load interrupted session");
+    assert!(paused.paused && !paused.compacting);
+    assert_eq!(paused.pending.len(), 3, "every input stays queued");
+
+    fixture
+        .engine
+        .resume(fixture.session)
+        .await
+        .expect("resume");
+    let summary = fixture.attempt().await;
+    assert!(summary.summarizing());
+    summary.reply("SUMMARY").await;
+    let reply = fixture.attempt().await;
+    assert!(reply.sends("question-5") && reply.sends("steer-now"));
+    assert!(
+        !reply.sends("queued-later"),
+        "a queued input waits its turn"
+    );
+    reply.reply("both answered").await;
+    let later = fixture.attempt().await;
+    assert!(later.sends("queued-later"));
+    later.reply("answered later").await;
+    let finished = fixture.wait_for(|state| state.pending.is_empty()).await;
+
+    let batches = finished
+        .runs
+        .iter()
+        .rev()
+        .take(2)
+        .map(|run| run.inputs().len())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        batches,
+        [1, 2],
+        "one reply for both, then one for the queued"
+    );
+    assert_eq!(finished.steered_through, None);
+    fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn steering_during_a_summary_survives_stop_and_resume() {
+    steering_survives(Interruption::Stop).await;
+}
+
+#[tokio::test]
+async fn steering_during_a_summary_survives_its_failure() {
+    steering_survives(Interruption::Failure).await;
+}
+
+#[tokio::test]
+async fn steering_during_a_summary_survives_a_restart() {
+    steering_survives(Interruption::Restart).await;
+}
+
 #[tokio::test]
 async fn input_too_large_for_any_summary_still_pauses() {
     let database = TestDb::new();

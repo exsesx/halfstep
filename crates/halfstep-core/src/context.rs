@@ -377,14 +377,22 @@ impl SessionSnapshot {
     }
 }
 
-/// The pending inputs a plain start answers: an unfinished batch is retried whole,
-/// so Resume after Stop or a failure answers the same inputs; otherwise one input.
+/// The pending inputs a plain start answers: a batch steering joined, or an
+/// unfinished batch retried whole, so Resume after Stop or a failure answers the
+/// same inputs; otherwise one input.
 pub(crate) fn next_batch(session: &SessionSnapshot) -> Vec<MessageId> {
     let pending = session
         .pending
         .iter()
         .map(|pending| pending.message_id)
         .collect::<Vec<_>>();
+
+    if let Some(end) = session
+        .steered_through
+        .and_then(|target| pending.iter().position(|id| *id == target))
+    {
+        return pending[..=end].to_vec();
+    }
 
     if let Some(run) = session
         .runs

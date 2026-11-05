@@ -236,6 +236,12 @@ pub struct SessionSnapshot {
     /// it, and only regenerating does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub title_edited: bool,
+    /// The last of the pending inputs that steering joined into one reply before
+    /// any run started answering them, as when it steers during a summary. Stored,
+    /// so Stop, a failed summary, or a restart cannot split the batch; cleared once
+    /// a run takes the batch over in [`Run::inputs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steered_through: Option<MessageId>,
 }
 
 impl SessionSnapshot {
@@ -256,6 +262,7 @@ impl SessionSnapshot {
             compactions: Vec::new(),
             compacting: false,
             title_edited: false,
+            steered_through: None,
         }
     }
 }
