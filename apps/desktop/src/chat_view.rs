@@ -1681,6 +1681,7 @@ impl ChatView {
             .children(self.render_outline(window, cx))
             .child(outline::settle_rows(
                 self.visible_rows.clone(),
+                self.scroller.clone(),
                 cx.weak_entity(),
             ))
             .when(!has_messages, |this| {

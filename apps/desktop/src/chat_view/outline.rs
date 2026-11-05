@@ -8,10 +8,12 @@ use std::{cell::RefCell, collections::BTreeSet, rc::Rc, time::Duration};
 
 use gpui_kit::base::animation::Lerp;
 use gpui_kit::base::motion::{Transition, transition};
-use gpui_kit::component::{ActiveTheme, h_flex, hover_card::HoverCard, v_flex};
+use gpui_kit::component::{
+    ActiveTheme, h_flex, hover_card::HoverCard, message_scroller::MessageScrollerState, v_flex,
+};
 use gpui_kit::{
-    Anchor, Animation, AnimationExt, AnyElement, Bounds, Context, ElementId, FontWeight, Pixels,
-    Role, SharedString, WeakEntity, Window, canvas, div, prelude::*, px,
+    Anchor, Animation, AnimationExt, AnyElement, Bounds, Context, ElementId, Entity, FontWeight,
+    Pixels, Role, SharedString, WeakEntity, Window, canvas, div, prelude::*, px,
 };
 use halfstep_core::{Message, Role as MessageRole, SessionSnapshot, split_message};
 
@@ -148,18 +150,42 @@ fn truncate(text: &str, limit: usize) -> String {
 pub(super) struct VisibleRows {
     viewport: Bounds<Pixels>,
     drawn: BTreeSet<usize>,
-    /// The rows the rail was last drawn with.
-    shown: BTreeSet<usize>,
+    /// What the view last rendered in the rail's place.
+    rail: Rail,
     /// Whether this conversation has been seen taller than its view. Kept, so a
     /// bounce at either end, which moves the list past its edge, cannot hide the
     /// rail for a frame.
     overflowed: bool,
 }
 
+/// The rail as the view last rendered it.
+#[derive(Debug, Default, PartialEq)]
+enum Rail {
+    /// Fewer than `MIN_TURNS` turns. Only a new snapshot brings the rail, and a
+    /// new snapshot draws the view anyway.
+    #[default]
+    Hidden,
+    /// Enough turns, but the transcript has not scrolled yet.
+    Waiting,
+    /// Drawn with these rows lit.
+    Shown(BTreeSet<usize>),
+}
+
 impl VisibleRows {
     /// Starts over for another conversation.
     pub(super) fn forget_overflow(&mut self) {
         self.overflowed = false;
+    }
+
+    /// Whether the view must draw once more for the rail to match the frame
+    /// just laid out: lit rows changed, or the transcript began to scroll.
+    /// Nothing else asks for a frame, so an idle conversation stays idle.
+    fn wants_frame(&self, scrolls: bool) -> bool {
+        match &self.rail {
+            Rail::Hidden => false,
+            Rail::Waiting => scrolls,
+            Rail::Shown(shown) => self.drawn != *shown,
+        }
     }
 }
 
@@ -213,13 +239,17 @@ pub(super) fn track_row(rows: SharedRows, index: usize) -> impl IntoElement {
     .size_full()
 }
 
-/// Laid after the rows: when the rows in view changed since the rail was drawn,
-/// draws the view once more so the rail catches up.
-pub(super) fn settle_rows(rows: SharedRows, view: WeakEntity<ChatView>) -> impl IntoElement {
+/// Laid after the rows: when the rail no longer matches the frame just laid
+/// out, draws the view once more so the rail catches up.
+pub(super) fn settle_rows(
+    rows: SharedRows,
+    scroller: Entity<MessageScrollerState>,
+    view: WeakEntity<ChatView>,
+) -> impl IntoElement {
     canvas(
-        move |_, window, _| {
-            let rows = rows.borrow();
-            if rows.drawn != rows.shown {
+        move |_, window, cx| {
+            let scrolls = transcript_scrolls(scroller.read(cx));
+            if rows.borrow().wants_frame(scrolls) {
                 window.on_next_frame(move |_, cx| {
                     let _ = view.update(cx, |_, cx| cx.notify());
                 });
@@ -231,6 +261,18 @@ pub(super) fn settle_rows(rows: SharedRows, view: WeakEntity<ChatView>) -> impl 
     .top_0()
     .left_0()
     .size_full()
+}
+
+/// Whether the transcript is taller than its view. Kit keeps the list's extent
+/// to itself, so this reads it from where the list stands: off its first row, or
+/// scrolled away from the newest text.
+fn transcript_scrolls(scroller: &MessageScrollerState) -> bool {
+    let top = scroller.logical_scroll_top();
+    // Right after a jump to the end, the top row is the row count until the list
+    // next lays out.
+    let settled = top.item_ix < scroller.item_count();
+
+    scroller.is_scrolled_up() || (settled && (top.item_ix > 0 || top.offset_in_item > px(0.)))
 }
 
 /// Whether any of each turn's rows, its message or a reply, is in view.
@@ -263,29 +305,27 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let session = self.snapshot.as_ref()?;
-        let turns = turns(session);
-        if turns.len() < MIN_TURNS {
-            return None;
-        }
-        let scrolls = self.transcript_scrolls(cx);
-        let overflowed = {
-            let mut rows = self.visible_rows.borrow_mut();
-            rows.overflowed |= scrolls;
-
-            rows.overflowed
-        };
-        if !overflowed {
-            return None;
-        }
-
-        let metrics = UiMetrics::read(cx);
+        let turns = self.snapshot.as_ref().map(turns).unwrap_or_default();
+        let scrolls = transcript_scrolls(self.scroller.read(cx));
         let in_view = {
             let mut rows = self.visible_rows.borrow_mut();
-            rows.shown = rows.drawn.clone();
+            if turns.len() < MIN_TURNS {
+                rows.rail = Rail::Hidden;
+                return None;
+            }
 
-            turns_in_view(&turns, &rows.shown)
+            rows.overflowed |= scrolls;
+            if !rows.overflowed {
+                rows.rail = Rail::Waiting;
+                return None;
+            }
+
+            rows.rail = Rail::Shown(rows.drawn.clone());
+
+            turns_in_view(&turns, &rows.drawn)
         };
+
+        let metrics = UiMetrics::read(cx);
         let pitch = pitch(metrics, turns.len());
         let rest = metrics.spacing(10.);
         let long = metrics.spacing(16.);
@@ -402,19 +442,6 @@ impl ChatView {
                 .children(ticks)
                 .into_any_element(),
         )
-    }
-
-    /// Whether the transcript is taller than its view. Kit keeps the list's
-    /// extent to itself, so this reads it from where the list stands: off its
-    /// first row, or scrolled away from the newest text.
-    fn transcript_scrolls(&self, cx: &Context<Self>) -> bool {
-        let scroller = self.scroller.read(cx);
-        let top = scroller.logical_scroll_top();
-        // Right after a jump to the end, the top row is the row count until the
-        // list next lays out.
-        let settled = top.item_ix < scroller.item_count();
-
-        scroller.is_scrolled_up() || (settled && (top.item_ix > 0 || top.offset_in_item > px(0.)))
     }
 
     fn hover_outline_tick(&mut self, position: usize, hovered: bool, cx: &mut Context<Self>) {
@@ -661,6 +688,61 @@ mod tests {
             window_cx.debug_bounds("conversation-outline").is_none(),
             "a conversation that fits needs no rail"
         );
+    }
+
+    #[test]
+    fn only_a_rail_behind_its_rows_asks_for_a_frame() {
+        let mut rows = VisibleRows {
+            drawn: BTreeSet::from([1, 2]),
+            ..VisibleRows::default()
+        };
+        assert!(!rows.wants_frame(true), "no rail while there is one turn");
+
+        rows.rail = Rail::Waiting;
+        assert!(!rows.wants_frame(false), "a conversation that fits");
+        assert!(rows.wants_frame(true), "the transcript began to scroll");
+
+        rows.rail = Rail::Shown(BTreeSet::from([1, 2]));
+        assert!(!rows.wants_frame(true), "the rail matches its rows");
+
+        rows.rail = Rail::Shown(BTreeSet::from([2, 3]));
+        assert!(rows.wants_frame(true), "other rows came into view");
+    }
+
+    /// Whether the view would draw again after the frame it last drew.
+    fn wants_frame(window_cx: &VisualTestContext, view: &gpui_kit::Entity<ChatView>) -> bool {
+        view.read_with(window_cx, |chat, cx| {
+            let scrolls = transcript_scrolls(chat.scroller.read(cx));
+
+            chat.visible_rows.borrow().wants_frame(scrolls)
+        })
+    }
+
+    #[gpui::test]
+    fn a_settled_conversation_asks_for_no_more_frames(cx: &mut TestAppContext) {
+        init(cx);
+
+        let (window_cx, view) = open(long_conversation(1), 1200., cx);
+        assert!(!wants_frame(&window_cx, &view), "one turn has no rail");
+
+        let (window_cx, view) = open(
+            conversation(&[
+                ("User", "One", "Complete"),
+                ("Assistant", "Short", "Complete"),
+                ("User", "Two", "Complete"),
+                ("Assistant", "Short", "Complete"),
+            ]),
+            1200.,
+            cx,
+        );
+        assert!(
+            !wants_frame(&window_cx, &view),
+            "a conversation that fits has no rail"
+        );
+
+        let (mut window_cx, view) = open(long_conversation(6), 600., cx);
+        assert!(window_cx.debug_bounds("conversation-outline").is_some());
+        assert!(!wants_frame(&window_cx, &view), "the rail caught up");
     }
 
     #[gpui::test]
