@@ -103,5 +103,5 @@ capture (`halfstep-macos`), and provider connections (`halfstep-providers`).
 
 ## License
 
-Halfstep is licensed under [Apache-2.0](LICENSE). The project-local BeautifulRust
-skills retain their MIT license; see [third-party notices](THIRD_PARTY_NOTICES.md).
+Halfstep is licensed under [Apache-2.0](LICENSE). Its dependencies keep their own
+licenses; see [third-party notices](THIRD_PARTY_NOTICES.md).
