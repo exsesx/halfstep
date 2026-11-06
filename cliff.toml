@@ -26,6 +26,10 @@ conventional_commits = true
 require_conventional = true
 filter_unconventional = false
 split_commits = false
+commit_preprocessors = [
+    # git revert writes `Revert "<subject>"`; read it as a Conventional revert.
+    { pattern = '^Revert "(.+)"', replace = "revert: $1" },
+]
 commit_parsers = [
     { message = "^Merge (pull request|branch|remote-tracking branch)", skip = true },
     { message = "^feat", group = "Features" },

@@ -28,25 +28,23 @@ The first Cargo command installs the pinned Rust toolchain if needed. Changelog 
 
 Keep `Cargo.lock` committed. Build, run, test, documentation, and dependency inspection tasks use `--locked`, so dependency resolution cannot silently change. Use `cargo update` deliberately when updating dependencies, then run `mise run check`.
 
-The optional audit tool can be installed with `cargo install cargo-audit --locked --version 0.22.2`. An audit fetches the current advisory database and needs network access. CI does not run an audit on every build; Dependabot checks Cargo and GitHub Actions updates weekly after a GitHub remote is connected.
+The optional audit tool can be installed with `cargo install cargo-audit --locked --version 0.22.2`. An audit fetches the current advisory database and needs network access. CI does not run an audit on every build; Dependabot checks Cargo and GitHub Actions updates weekly.
 
 ## Commits and changelog
 
 Use [Conventional Commits](https://www.conventionalcommits.org/), such as `feat(capture): add window selection`, `fix(macos): handle cancelled permission requests`, or `docs: explain local setup`. Common types are `feat`, `fix`, `perf`, `docs`, `refactor`, `test`, `build`, `ci`, `chore`, `style`, and `revert`. Mark breaking changes with `!` or a `BREAKING CHANGE:` footer.
-
-Changelog generation requires at least one Git commit. Run these tasks after the initial commit.
 
 ```sh
 mise run changelog
 mise run changelog:update
 ```
 
-The first command previews unreleased commits. The second regenerates `CHANGELOG.md` from Git history, including release tags. Both reject commits that do not follow the convention. Generated entries include maintenance changes, so setup and dependency changes remain visible. Review generated text before committing it. No Git hooks are installed or required.
+The first command previews unreleased commits. The second regenerates `CHANGELOG.md` from Git history, including release tags. Both reject commits that do not follow the convention; merge commits are skipped and default `git revert` messages are read as `revert:`. Generated entries include maintenance changes, so setup and dependency changes remain visible. Review generated text before committing it. No Git hooks are installed or required.
 
 For a release, update the workspace version, run the checks, and review the development package. Run `mise run changelog:update -- --tag v0.1.0` with the intended version to write a release section before committing it and creating that tag. At a tagged commit, `mise run release-notes` writes `dist/RELEASE_NOTES.md` for that release. A full Git history and tags are required for accurate notes.
 
 ## CI and local validation
 
-The GitHub workflow runs the same checks on a macOS 15 Apple Silicon runner, packages the development app, and uploads a zip plus generated notes. Main branch builds contain an unreleased preview; version tag builds contain that release's notes. The workflow does not publish GitHub releases or commit generated files.
+The GitHub workflow runs the same checks on a macOS 15 Apple Silicon runner. Outside pull requests it then selects Xcode 26, which Icon Composer assets need, packages the development app, and uploads a zip plus generated notes. Main branch builds contain an unreleased preview; version tag builds contain that release's notes. The workflow does not publish GitHub releases or commit generated files.
 
 An uploaded build is a development artifact. Validate screen capture permissions, window selection, and the visible app behavior on a real Mac when changing those paths. Automated tests cannot establish that system permission dialogs or ScreenCaptureKit sessions behave correctly.

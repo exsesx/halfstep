@@ -41,6 +41,16 @@ jobs:
       - name: Install the toolchain from rust-toolchain.toml
         run: rustup show active-toolchain
 
+      # The image defaults to Xcode 16, whose actool cannot compile the Icon Composer
+      # .icon; packaging needs Xcode 26 or later.
+      - name: Select the newest installed Xcode 26
+        if: github.event_name != 'pull_request'
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -n 1)
+          test -n "$xcode"
+          sudo xcode-select --switch "$xcode"
+          xcodebuild -version
+
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
@@ -50,7 +60,9 @@ jobs:
       - name: Check formatting, Clippy, tests, and docs
         run: mise run check
 
+      # Pull requests stop after the checks; main, tags and manual runs package.
       - name: Build the development app bundle
+        if: github.event_name != 'pull_request'
         run: mise run package
 
       - name: Generate changelog preview or tagged release notes
@@ -65,6 +77,7 @@ jobs:
           fi
 
       - name: Upload development build and release notes
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7
         with:
           name: halfstep-macos-arm64-${{ github.sha }}
