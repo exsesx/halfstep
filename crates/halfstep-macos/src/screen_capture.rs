@@ -7,9 +7,7 @@ use objc2_app_kit::{NSEvent, NSScreen};
 use objc2_core_foundation::{
     CFData, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CGPoint, CGRect, CGSize,
 };
-use objc2_core_graphics::{
-    self as graphics, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGInterpolationQuality,
-};
+use objc2_core_graphics::{self as graphics, CGContext, CGImage, CGInterpolationQuality};
 use objc2_foundation::{NSArray, NSError, NSNumber, NSPoint, NSRect, ns_string};
 use objc2_image_io::{CGImageDestination, kCGImageDestinationLossyCompressionQuality};
 use objc2_screen_capture_kit::{
@@ -249,24 +247,7 @@ fn resized_image(image: &CGImage) -> Result<(CFRetained<CGImage>, usize, usize),
 }
 
 fn rgb_context(width: usize, height: usize) -> Result<CFRetained<CGContext>, CaptureError> {
-    // SAFETY: Core Graphics exports this immutable color-space name for process lifetime.
-    let color_space = CGColorSpace::with_name(Some(unsafe { graphics::kCGColorSpaceSRGB }))
-        .ok_or(CaptureError::ImageEncodingFailed)?;
-    // SAFETY: A null data pointer makes Core Graphics allocate and own the buffer.
-    // The 8-bit RGB/skip-alpha layout is supported, and a zero row stride lets the
-    // framework choose its required alignment. No Rust buffer is borrowed by it.
-    unsafe {
-        graphics::CGBitmapContextCreate(
-            std::ptr::null_mut(),
-            width,
-            height,
-            8,
-            0,
-            Some(&color_space),
-            CGImageAlphaInfo::NoneSkipLast.0,
-        )
-    }
-    .ok_or(CaptureError::ImageEncodingFailed)
+    crate::bitmap::rgb_context(width, height).ok_or(CaptureError::ImageEncodingFailed)
 }
 
 fn encode_jpeg(image: &CGImage) -> Result<Vec<u8>, CaptureError> {

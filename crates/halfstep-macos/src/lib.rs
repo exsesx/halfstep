@@ -68,6 +68,9 @@
 mod capture;
 
 #[cfg(target_os = "macos")]
+mod bitmap;
+
+#[cfg(target_os = "macos")]
 mod clock;
 
 #[cfg(target_os = "macos")]

@@ -6,8 +6,8 @@ use objc2_core_foundation::{
     CFData, CFMutableData, CFRetained, CFString, CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    self as graphics, CGColorSpace, CGContext, CGDataProvider, CGImageAlphaInfo,
-    CGInterpolationQuality, CGPDFBox, CGPDFDocument, CGPDFPage,
+    self as graphics, CGContext, CGDataProvider, CGInterpolationQuality, CGPDFBox, CGPDFDocument,
+    CGPDFPage,
 };
 use objc2_image_io::CGImageDestination;
 
@@ -69,7 +69,7 @@ pub fn pdf_page_image(
     let document = open(data).ok()?;
     let page = CGPDFDocument::page(Some(&document), number)?;
     let (width, height) = thumbnail_size(&page, long_edge)?;
-    let context = rgb_context(width, height)?;
+    let context = crate::bitmap::rgb_context(width, height)?;
     let bounds = CGRect::new(
         CGPoint::new(0., 0.),
         CGSize::new(width as CGFloat, height as CGFloat),
@@ -167,26 +167,6 @@ fn thumbnail_size(page: &CGPDFPage, long_edge: usize) -> Option<(usize, usize)> 
     let size = |side: CGFloat| ((side * scale).round() as usize).max(1);
 
     Some((size(width), size(height)))
-}
-
-fn rgb_context(width: usize, height: usize) -> Option<CFRetained<CGContext>> {
-    // SAFETY: Core Graphics exports this immutable color-space name for process lifetime.
-    let color_space = CGColorSpace::with_name(Some(unsafe { graphics::kCGColorSpaceSRGB }))?;
-
-    // SAFETY: A null data pointer makes Core Graphics allocate and own the buffer.
-    // The 8-bit RGB/skip-alpha layout is supported, and a zero row stride lets the
-    // framework choose its required alignment. No Rust buffer is borrowed by it.
-    unsafe {
-        graphics::CGBitmapContextCreate(
-            std::ptr::null_mut(),
-            width,
-            height,
-            8,
-            0,
-            Some(&color_space),
-            CGImageAlphaInfo::NoneSkipLast.0,
-        )
-    }
 }
 
 fn encode_png(image: &graphics::CGImage) -> Option<Vec<u8>> {
