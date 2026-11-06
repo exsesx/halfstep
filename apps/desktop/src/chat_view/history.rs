@@ -122,7 +122,6 @@ impl ChatView {
         window.open_dialog(cx, move |dialog, window, cx| {
             let metrics = UiMetrics::read(cx);
             let owner = owner.clone();
-            window.focus(&input.focus_handle(cx), cx);
             let ring =
                 ui_kit::keyboard_focused("rename-focus", &input.focus_handle(cx), window, cx);
 
@@ -159,6 +158,10 @@ impl ChatView {
                     true
                 })
         });
+        // Once, not in the builder: Kit rebuilds the dialog every frame, and focusing
+        // there would pull Tab focus back from the buttons.
+        let input = self.rename_input.focus_handle(cx);
+        window.focus(&input, cx);
     }
 
     /// Saves the name typed in the rename dialog.

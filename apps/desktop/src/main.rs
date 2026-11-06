@@ -804,6 +804,7 @@ impl Halfstep {
         if self.panel_layout.is_collapsed() {
             return;
         }
+        self.chat.update(cx, |chat, cx| chat.stop_dictation(cx));
 
         let mut layout = self.panel_layout;
         let bounds = layout.collapse(window.bounds());
@@ -1177,6 +1178,7 @@ impl Halfstep {
     ) {
         let was_open = self.settings_open;
         self.settings_open = true;
+        self.chat.update(cx, |chat, cx| chat.stop_dictation(cx));
         self.select_settings_tab(tab.unwrap_or(self.settings_tab), window, cx);
         if !was_open {
             self.settings_tab_enter = ui_kit::EnterFrom::Below;
@@ -1217,6 +1219,11 @@ impl Halfstep {
         if self.quitting {
             return;
         }
+        if self.shutdown_finished {
+            cx.quit();
+
+            return;
+        }
         self.quitting = true;
         self.connections_view
             .update(cx, |view, cx| view.cancel_pending(cx));
@@ -1233,10 +1240,14 @@ impl Halfstep {
                     this.shutdown_finished = true;
                     cx.quit();
                 }
+                // The engine is closed either way, so a second quit cannot save more;
+                // it closes the app instead of failing the same way again.
                 Err(error) => {
                     this.quitting = false;
-                    this.shell_error =
-                        Some(format!("Could not finish saving the conversation: {error}"));
+                    this.shutdown_finished = true;
+                    this.shell_error = Some(format!(
+                        "Could not finish saving the conversation: {error}. Quit again to close Halfstep."
+                    ));
                     cx.notify();
                 }
             });
@@ -1448,7 +1459,7 @@ impl Halfstep {
             )
             .child(
                 div()
-                    .w(px(40.))
+                    .min_w(metrics.text(40.))
                     .text_sm()
                     .text_right()
                     .child(format!("{}%", self.settings.opacity)),
@@ -1547,7 +1558,7 @@ impl Halfstep {
             .child(compact_at_lower)
             .child(
                 div()
-                    .w(px(40.))
+                    .min_w(metrics.text(40.))
                     .text_sm()
                     .text_center()
                     .child(format!("{}%", self.settings.compact_at_percent)),
@@ -2671,12 +2682,33 @@ impl Render for Halfstep {
                     .flatten(),
                 |this, error| {
                     this.child(
-                        div()
+                        h_flex()
+                            .items_start()
+                            .gap(metrics.spacing(8.))
                             .px(metrics.spacing(16.))
                             .pb(metrics.spacing(12.))
-                            .text_xs()
-                            .text_color(cx.theme().danger)
-                            .child(error.clone()),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(cx.theme().danger)
+                                    .child(error.clone()),
+                            )
+                            .child(
+                                icon_button(
+                                    "dismiss-panel-error",
+                                    assets::IconName::Close,
+                                    "Dismiss",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.settings_error = None;
+                                        this.shell_error = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     )
                 },
             )

@@ -49,6 +49,14 @@ impl ScreenPermission {
         };
     }
 
+    /// Ends a check that failed for a reason other than access, so the banner
+    /// offers its actions again.
+    pub(super) fn failed(&mut self, error: String) {
+        if self.stage == Stage::Verifying {
+            self.stage = Stage::Failed(error);
+        }
+    }
+
     /// Clears the banner once a capture succeeds.
     pub(super) fn captured(&mut self) {
         self.close_guide();
@@ -112,7 +120,11 @@ impl ChatView {
     fn verify_screen_permission(&mut self, cx: &mut Context<Self>) {
         self.screen_permission.close_guide();
         self.screen_permission.stage = Stage::Verifying;
-        self.capture_screen(cx);
+        if !self.capture_screen(cx) {
+            // The draft is full or another capture is running; the user retries later.
+            self.screen_permission.stage = Stage::Needed;
+            cx.notify();
+        }
     }
 
     fn reset_screen_permission(&mut self, cx: &mut Context<Self>) {

@@ -1187,9 +1187,10 @@ impl ChatView {
         .detach();
     }
 
-    fn capture_screen(&mut self, cx: &mut Context<Self>) {
+    /// Captures the main display into the draft; false when it cannot start now.
+    fn capture_screen(&mut self, cx: &mut Context<Self>) -> bool {
         if self.capturing || self.busy || self.pending_images.len() >= MAX_IMAGES_PER_MESSAGE {
-            return;
+            return false;
         }
         self.capturing = true;
         self.error = None;
@@ -1210,12 +1211,17 @@ impl ChatView {
                     Err(halfstep_macos::CaptureError::PermissionDenied) => {
                         this.screen_permission.denied()
                     }
-                    Err(error) => this.error = Some(error.to_string()),
+                    Err(error) => {
+                        this.screen_permission.failed(error.to_string());
+                        this.error = Some(error.to_string());
+                    }
                 }
                 cx.notify();
             });
         }));
         cx.notify();
+
+        true
     }
 
     /// Returns from Conversations or the context view to the conversation.
@@ -1713,7 +1719,7 @@ impl ChatView {
                         .gap(metrics.spacing(12.))
                         .child(
                             div()
-                                .text_size(px(24.))
+                                .text_size(metrics.text(24.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(if self.engine.is_none() && self.busy {
                                     "Opening local history…"
@@ -1973,7 +1979,9 @@ impl ChatView {
                                         )
                                         .disabled(!self.can_attach())
                                         .on_click(
-                                            cx.listener(|this, _, _, cx| this.capture_screen(cx)),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.capture_screen(cx);
+                                            }),
                                         ),
                                     )
                                     .children(self.dictation_button(cx)),

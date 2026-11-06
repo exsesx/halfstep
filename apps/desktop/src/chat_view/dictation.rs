@@ -7,7 +7,12 @@
 
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::speech::{SpeechError, SpeechEvent, SpeechState, SpeechStatus};
-use gpui_kit::{Context, Entity, Subscription, Window, assets};
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
+
+use gpui_kit::{App, Context, Entity, Subscription, Window, assets};
 
 use super::ChatView;
 use crate::ui_kit::{IconButton, icon_button};
@@ -23,8 +28,14 @@ pub(super) struct Dictation {
     target: Option<Target>,
     /// The status the button was last drawn for.
     status: SpeechStatus,
+    /// The recognizer's last availability answer and when it was asked. Asking
+    /// queries `SFSpeechRecognizer`, too slow to repeat on every frame.
+    availability: Cell<Option<(Instant, bool)>>,
     _subscriptions: [Subscription; 3],
 }
+
+/// How long an availability answer is reused before the recognizer is asked again.
+const AVAILABILITY_TTL: Duration = Duration::from_secs(2);
 
 /// A running session writes its transcript after `base`, the composer text when
 /// it started. `written` is the composer text as dictation last set it, so a
@@ -63,12 +74,34 @@ impl Dictation {
             state,
             target: None,
             status: SpeechStatus::Idle,
+            availability: Cell::new(None),
             _subscriptions: [speech, edits, status],
         }
     }
 }
 
+impl Dictation {
+    fn is_available(&self, speech: &SpeechState, cx: &App) -> bool {
+        let now = Instant::now();
+        if let Some((asked, available)) = self.availability.get()
+            && now.duration_since(asked) < AVAILABILITY_TTL
+        {
+            return available;
+        }
+        let available = speech.is_available(cx);
+        self.availability.set(Some((now, available)));
+
+        available
+    }
+}
+
 impl ChatView {
+    /// Ends a running dictation, keeping the words heard so far. Called when the
+    /// composer leaves the screen, so the microphone never stays on out of sight.
+    pub(crate) fn stop_dictation(&mut self, cx: &mut Context<Self>) {
+        self.dictation.state.update(cx, |state, cx| state.stop(cx));
+    }
+
     /// The composer's microphone button, or nothing when this build cannot
     /// recognize speech (no usage description or no recognizer for the locale).
     pub(super) fn dictation_button(&self, cx: &mut Context<Self>) -> Option<IconButton> {
@@ -76,7 +109,7 @@ impl ChatView {
         let status = speech.status();
         // `has_recognizer` is true on macOS even when the system recognizer cannot
         // work, so availability decides; a running session stays stoppable.
-        if !status.is_active() && !speech.is_available(cx) {
+        if !status.is_active() && !self.dictation.is_available(speech, cx) {
             return None;
         }
 
