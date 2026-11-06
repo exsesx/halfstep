@@ -46,6 +46,12 @@ uuid = { version = "1.29", features = ["v4", "serde"] }
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
+# Dependencies keep only line tables in dev and test builds: backtraces still name
+# files and lines, while the build, the binary and target/ shrink. Workspace crates
+# keep full debug info.
+[profile.dev.package."*"]
+debug = "line-tables-only"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
