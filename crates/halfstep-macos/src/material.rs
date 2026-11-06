@@ -3,7 +3,7 @@ use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSAutoresizingMaskOptions, NSGlassEffectView, NSGlassEffectViewStyle,
     NSUserInterfaceItemIdentification, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWorkspace,
+    NSVisualEffectState, NSVisualEffectView, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSRect, ns_string};
 use raw_window_handle::HasWindowHandle;
@@ -145,17 +145,6 @@ pub fn set_panel_appearance(
     window.setAppearance(appearance.as_deref());
 
     Ok(())
-}
-
-/// Reads whether the user prefers opaque surfaces in macOS accessibility settings.
-///
-/// # Errors
-///
-/// Returns an error when called outside the main thread.
-pub fn prefers_reduced_transparency() -> Result<bool, NativeShellError> {
-    let _main_thread = MainThreadMarker::new().ok_or(NativeShellError::NotMainThread)?;
-
-    Ok(NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency())
 }
 
 pub(super) fn set_material_presentation(window: &NSWindow, presentation: PanelPresentation) {

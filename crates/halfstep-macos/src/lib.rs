@@ -74,9 +74,6 @@ mod clock;
 mod instance;
 
 #[cfg(target_os = "macos")]
-mod geometry;
-
-#[cfg(target_os = "macos")]
 mod screen_capture;
 
 #[cfg(target_os = "macos")]
@@ -106,9 +103,6 @@ pub use clock::{LocalTime, local_time, uses_24_hour_clock};
 pub use instance::{InstanceGuard, request_existing_instance_open};
 
 #[cfg(target_os = "macos")]
-pub use geometry::{GeometryRect, PanelGeometry, ViewGeometry, panel_geometry};
-
-#[cfg(target_os = "macos")]
 pub use shell::{
     MenuBar, MenuBarAction, NativeShellError, PanelPresentation, PanelSize, PanelTextInput,
     WindowVisibility, configure_panel, fade_in_panel, make_panel_key, release_panel_key,
@@ -117,10 +111,7 @@ pub use shell::{
 };
 
 #[cfg(target_os = "macos")]
-pub use material::{
-    PanelAppearance, PanelMaterial, install_panel_material, prefers_reduced_transparency,
-    set_panel_appearance,
-};
+pub use material::{PanelAppearance, PanelMaterial, install_panel_material, set_panel_appearance};
 
 #[cfg(target_os = "macos")]
 pub use pdf::{PdfError, PdfPageImage, pdf_page_count, pdf_page_image};
@@ -128,7 +119,7 @@ pub use pdf::{PdfError, PdfPageImage, pdf_page_count, pdf_page_image};
 #[cfg(target_os = "macos")]
 pub use permission_guide::{
     GuideEvent, PermissionGuide, PermissionGuideError, open_screen_recording_settings,
-    reset_screen_recording_grant, screen_recording_allowed,
+    reset_screen_recording_grant,
 };
 
 #[cfg(target_os = "macos")]

@@ -111,7 +111,7 @@ impl Error for PermissionGuideError {}
 ///
 /// macOS may keep this process's first answer until it relaunches. A `false` here after
 /// the user granted access usually means System Settings' Quit & Reopen is needed.
-pub fn screen_recording_allowed() -> bool {
+pub(crate) fn screen_recording_allowed() -> bool {
     CGPreflightScreenCaptureAccess()
 }
 

@@ -16,7 +16,7 @@ objc2-core-foundation = { workspace = true, features = ["std", "CFData", "CFDict
 objc2-core-graphics = { workspace = true, features = ["CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGDirectDisplay", "CGImage", "CGPDFDocument", "CGPDFPage", "CGWindow"] }
 objc2-foundation = { workspace = true, features = ["block2", "NSArray", "NSBundle", "NSCalendar", "NSData", "NSDate", "NSDateFormatter", "NSDictionary", "NSDistributedNotificationCenter", "NSEnumerator", "NSError", "NSFileManager", "NSFormatter", "NSGeometry", "NSLocale", "NSNotification", "NSOperation", "NSString", "NSTimer", "NSURL", "NSValue"] }
 objc2-image-io = { workspace = true, features = ["CGImageDestination", "CGImageSource", "objc2-core-graphics"] }
-objc2-quartz-core = { workspace = true, features = ["CALayer", "CAMetalLayer", "objc2-core-foundation"] }
+objc2-quartz-core = { workspace = true, features = ["CALayer", "objc2-core-foundation"] }
 objc2-screen-capture-kit = { workspace = true, features = ["SCError", "SCScreenshotManager", "SCShareableContent", "SCStream", "block2", "libc", "objc2-core-foundation", "objc2-core-graphics"] }
 raw-window-handle = { workspace = true, features = ["std"] }
 resvg.workspace = true
