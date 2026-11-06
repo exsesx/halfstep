@@ -240,29 +240,12 @@ fn entry(message: &Message) -> String {
 
 /// At most `limit` bytes from the start of `text`, cut at a character boundary.
 pub(crate) fn head(text: &str, limit: usize) -> &str {
-    if text.len() <= limit {
-        return text;
-    }
-
-    let end = (0..=limit)
-        .rev()
-        .find(|index| text.is_char_boundary(*index))
-        .unwrap_or(0);
-
-    &text[..end]
+    &text[..text.floor_char_boundary(limit)]
 }
 
 /// At most `limit` bytes from the end of `text`, cut at a character boundary.
 fn tail(text: &str, limit: usize) -> &str {
-    if text.len() <= limit {
-        return text;
-    }
-
-    let start = (text.len() - limit..=text.len())
-        .find(|index| text.is_char_boundary(*index))
-        .unwrap_or(text.len());
-
-    &text[start..]
+    &text[text.ceil_char_boundary(text.len().saturating_sub(limit))..]
 }
 
 #[cfg(test)]

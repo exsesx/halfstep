@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use futures_core::Stream;
+use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

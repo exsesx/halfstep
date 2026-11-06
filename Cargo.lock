@@ -3429,7 +3429,6 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "base64 0.23.1",
- "futures-core",
  "futures-util",
  "image",
  "rusqlite",

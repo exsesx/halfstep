@@ -204,11 +204,7 @@ pub(crate) fn bounded_summary(mut summary: String, budget: usize) -> String {
         return summary;
     }
 
-    let mut end = limit;
-    while !summary.is_char_boundary(end) {
-        end -= 1;
-    }
-    summary.truncate(end);
+    summary.truncate(summary.floor_char_boundary(limit));
     summary.push_str(MARKER);
 
     summary
