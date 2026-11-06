@@ -88,13 +88,30 @@ mod tests {
             .iter()
             .map(|icon| (format!("{icon:?}"), icon.path()))
             .collect();
+        // Every module that names an icon; `rg -l 'IconName::' apps/desktop/src` lists them.
         let sources = [
             ("main.rs", include_str!("main.rs")),
             ("chat_view.rs", include_str!("chat_view.rs")),
-            ("connections_view.rs", include_str!("connections_view.rs")),
+            (
+                "chat_view/attachments.rs",
+                include_str!("chat_view/attachments.rs"),
+            ),
+            (
+                "chat_view/dictation.rs",
+                include_str!("chat_view/dictation.rs"),
+            ),
+            ("chat_view/history.rs", include_str!("chat_view/history.rs")),
+            (
+                "chat_view/pending_tray.rs",
+                include_str!("chat_view/pending_tray.rs"),
+            ),
+            ("chat_view/web.rs", include_str!("chat_view/web.rs")),
             ("code_blocks.rs", include_str!("code_blocks.rs")),
+            ("connections_view.rs", include_str!("connections_view.rs")),
             ("image_preview.rs", include_str!("image_preview.rs")),
             ("model_picker.rs", include_str!("model_picker.rs")),
+            ("tooltips.rs", include_str!("tooltips.rs")),
+            ("ui_kit.rs", include_str!("ui_kit.rs")),
         ];
         let mut checked = 0;
 
