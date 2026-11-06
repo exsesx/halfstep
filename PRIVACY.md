@@ -37,8 +37,10 @@ include the chat context, not the instructions.
 Use the context view to inspect the stored request manifest. Switching providers
 is explicit; failures never silently fall back to a paid API.
 
-**Suggest my next message** (Settings, off by default) is the one exception to
-inference starting only from Send. While it is on, each reply that finishes while
+Two features start requests without a Send: next-message suggestions and
+conversation titles, both described below.
+
+**Suggest my next message** (Settings, off by default): while it is on, each reply that finishes while
 Halfstep is open is followed by one request that sends the latest summary and the
 last few messages (at most about 12 KB of text, no images) plus up to 2 KB of your
 instructions, but not the chat context, to the fast model on the
