@@ -24,9 +24,9 @@ use crate::{
     responses::api_error,
 };
 
-const ISSUER: &str = "https://auth.openai.com";
+pub(crate) const ISSUER: &str = "https://auth.openai.com";
 const AUTHORIZE: &str = "https://auth.openai.com/api/accounts/authorize";
-const TOKEN: &str = "https://auth.openai.com/api/accounts/oauth/token";
+const TOKEN_PATH: &str = "/api/accounts/oauth/token";
 const RESOURCE: &str = "https://api.openai.com/v1";
 const SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
@@ -441,7 +441,10 @@ async fn discovery(connections: &Connections) -> Result<Discovery, BackendError>
     let response = connections
         .inner
         .http
-        .get(format!("{ISSUER}/.well-known/openid-configuration"))
+        .get(format!(
+            "{}/.well-known/openid-configuration",
+            connections.inner.auth_origin
+        ))
         .send()
         .await
         .map_err(|error| network_failure(&error))?;
@@ -457,7 +460,7 @@ async fn discovery(connections: &Connections) -> Result<Discovery, BackendError>
             "OpenAI returned an invalid identity configuration.",
         )
     })?;
-    if discovery.issuer != ISSUER || !trusted_identity_url(&discovery.jwks_uri) {
+    if discovery.issuer != ISSUER || !trusted_identity_url(connections, &discovery.jwks_uri) {
         return Err(failure(
             FailureKind::Authentication,
             "OpenAI's identity configuration could not be verified.",
@@ -467,11 +470,16 @@ async fn discovery(connections: &Connections) -> Result<Discovery, BackendError>
     Ok(discovery)
 }
 
-fn trusted_identity_url(value: &str) -> bool {
+/// Whether `value` is served by the identity server itself, with no credentials in it.
+fn trusted_identity_url(connections: &Connections, value: &str) -> bool {
+    let Ok(origin) = Url::parse(&connections.inner.auth_origin) else {
+        return false;
+    };
+
     Url::parse(value).is_ok_and(|url| {
-        url.scheme() == "https"
-            && url.host_str() == Some("auth.openai.com")
-            && url.port_or_known_default() == Some(443)
+        url.scheme() == origin.scheme()
+            && url.host_str() == origin.host_str()
+            && url.port_or_known_default() == origin.port_or_known_default()
             && url.username().is_empty()
             && url.password().is_none()
     })
@@ -622,7 +630,7 @@ async fn token_request(
     let response = connections
         .inner
         .http
-        .post(TOKEN)
+        .post(format!("{}{TOKEN_PATH}", connections.inner.auth_origin))
         .form(form)
         .send()
         .await
@@ -851,7 +859,7 @@ async fn revoke(
     let endpoint = discovery(connections)
         .await?
         .revocation_endpoint
-        .filter(|endpoint| trusted_identity_url(endpoint))
+        .filter(|endpoint| trusted_identity_url(connections, endpoint))
         .ok_or_else(|| {
             failure(
                 FailureKind::Other,
@@ -1121,5 +1129,208 @@ mod tests {
         assert!(!second_query.contains_key("prompt"));
         login.cancel();
         second.cancel();
+    }
+
+    fn test_key() -> openidconnect::core::CoreRsaPrivateSigningKey {
+        openidconnect::core::CoreRsaPrivateSigningKey::from_pem(
+            include_str!("../tests/fixtures/id-token-test-only.pem"),
+            None,
+        )
+        .unwrap()
+    }
+
+    fn renewed_identity(subject: &str) -> String {
+        use openidconnect::core::{CoreIdTokenClaims, CoreJwsSigningAlgorithm};
+
+        let claims: CoreIdTokenClaims = serde_json::from_value(serde_json::json!({
+            "iss": ISSUER, "aud": ["account-a"], "sub": subject,
+            "exp": now() + 3600, "iat": now()
+        }))
+        .unwrap();
+
+        CoreIdToken::new(
+            claims,
+            &test_key(),
+            CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+            None,
+            None,
+        )
+        .unwrap()
+        .to_string()
+    }
+
+    /// A loopback identity server: discovery, keys, and one fixed token answer.
+    struct IdentityServer {
+        origin: String,
+        token_requests: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn identity_server(discovery_up: bool, token: (u16, Value)) -> IdentityServer {
+        use openidconnect::PrivateSigningKey as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let keys = serde_json::to_value(CoreJsonWebKeySet::new(vec![
+            test_key().as_verification_key(),
+        ]))
+        .unwrap();
+        let discovery = serde_json::json!({"issuer": ISSUER, "jwks_uri": format!("{origin}/jwks")});
+        let token_requests = Arc::new(AtomicUsize::new(0));
+        let counter = token_requests.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let request = read_request(&mut stream).await;
+                let path = request.split_whitespace().nth(1).unwrap_or_default();
+                let (status, body) = match path {
+                    "/.well-known/openid-configuration" if discovery_up => (200, discovery.clone()),
+                    "/.well-known/openid-configuration" => (503, Value::Null),
+                    "/jwks" => (200, keys.clone()),
+                    TOKEN_PATH => {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        token.clone()
+                    }
+                    _ => (404, Value::Null),
+                };
+                let body = body.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        IdentityServer {
+            origin,
+            token_requests,
+        }
+    }
+
+    /// Reads one request's headers and its `content-length` body.
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buffer = [0; 4096];
+
+        loop {
+            let read = stream.read(&mut buffer).await.unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            let text = String::from_utf8_lossy(&request).to_lowercase();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    async fn expired_account(server: &IdentityServer) -> (Connections, Arc<MemoryVault>) {
+        let mut account = saved_account("account-a", vec![PLAN_SCOPE.into()]);
+        account.tokens.as_mut().unwrap().expires_at = now().saturating_sub(1);
+        let vault = Arc::new(MemoryVault(std::sync::Mutex::new(Credentials {
+            active_client_id: Some("account-a".into()),
+            accounts: vec![account],
+            ..Credentials::default()
+        })));
+        let connections = Connections::with_vault(vault.clone())
+            .unwrap()
+            .with_auth_origin(server.origin.clone());
+
+        (connections, vault)
+    }
+
+    fn saved_tokens(vault: &MemoryVault) -> Option<Tokens> {
+        vault.0.lock().unwrap().accounts[0].tokens.clone()
+    }
+
+    fn rotation(subject: &str) -> (u16, Value) {
+        (
+            200,
+            serde_json::json!({
+                "access_token": "access-new",
+                "refresh_token": "refresh-new",
+                "id_token": renewed_identity(subject),
+                "token_type": "Bearer"
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn renewal_spends_the_refresh_token_only_once_identity_keys_load() {
+        let server = identity_server(false, rotation("subject-account-a")).await;
+        let (connections, vault) = expired_account(&server).await;
+
+        assert!(access_token(&connections, "account-a").await.is_err());
+
+        assert_eq!(
+            server
+                .token_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            saved_tokens(&vault).unwrap().refresh_token.as_deref(),
+            Some("refresh-account-a")
+        );
+    }
+
+    #[tokio::test]
+    async fn renewal_saves_the_rotated_token_and_trusts_a_missing_lifetime_briefly() {
+        let server = identity_server(true, rotation("subject-account-a")).await;
+        let (connections, vault) = expired_account(&server).await;
+
+        assert_eq!(
+            access_token(&connections, "account-a").await.unwrap(),
+            "access-new"
+        );
+
+        let saved = saved_tokens(&vault).unwrap();
+        assert_eq!(saved.refresh_token.as_deref(), Some("refresh-new"));
+        assert!(saved.expires_at <= now() + DEFAULT_TOKEN_LIFETIME);
+        assert!(saved.expires_at > now() + 60, "the next request reuses it");
+    }
+
+    #[tokio::test]
+    async fn rejected_renewals_sign_out_only_when_the_session_has_ended() {
+        let ended = identity_server(
+            true,
+            (400, serde_json::json!({"error": "refresh_token_reused"})),
+        )
+        .await;
+        let (connections, vault) = expired_account(&ended).await;
+
+        assert!(access_token(&connections, "account-a").await.is_err());
+        assert!(saved_tokens(&vault).is_none());
+
+        let other_subject = identity_server(true, rotation("someone-else")).await;
+        let mut missing_refresh = rotation("subject-account-a");
+        missing_refresh
+            .1
+            .as_object_mut()
+            .unwrap()
+            .remove("refresh_token");
+        let missing_refresh = identity_server(true, missing_refresh).await;
+
+        for server in [other_subject, missing_refresh] {
+            let (connections, vault) = expired_account(&server).await;
+
+            assert!(access_token(&connections, "account-a").await.is_err());
+            assert_eq!(
+                saved_tokens(&vault).unwrap().refresh_token.as_deref(),
+                Some("refresh-account-a"),
+                "a rejected answer keeps the saved session"
+            );
+        }
     }
 }

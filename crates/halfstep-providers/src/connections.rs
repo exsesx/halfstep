@@ -105,6 +105,8 @@ pub struct Connections {
 pub(crate) struct Inner {
     pub http: reqwest::Client,
     pub vault: Arc<dyn Vault>,
+    /// Origin of the ChatGPT identity server; tests point it at a loopback server.
+    pub auth_origin: String,
     // Every credential mutation and token refresh shares this lock.
     pub credentials: Mutex<()>,
     pending_credentials: Arc<PendingCredentials>,
@@ -157,10 +159,24 @@ impl Connections {
             inner: Arc::new(Inner {
                 http,
                 vault,
+                auth_origin: crate::oauth::ISSUER.to_owned(),
                 credentials: Mutex::new(()),
                 pending_credentials: Arc::default(),
             }),
         })
+    }
+
+    /// The same connections, with the identity server at `origin`.
+    #[cfg(test)]
+    pub(crate) fn with_auth_origin(self, origin: String) -> Self {
+        let inner = Arc::into_inner(self.inner).expect("connections are not shared yet");
+
+        Self {
+            inner: Arc::new(Inner {
+                auth_origin: origin,
+                ..inner
+            }),
+        }
     }
 
     /// Wait for already-started credential writes and token renewal before shutting down the runtime.
