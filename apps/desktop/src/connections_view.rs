@@ -391,7 +391,12 @@ impl ConnectionsView {
         }
     }
 
+    /// Reloads every provider's status, unless an action is still running: starting
+    /// a new one would abort it, and a sign-in waiting on the browser would be lost.
     pub(crate) fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.operation.is_some() {
+            return;
+        }
         let connections = self.connections.clone();
         self.run(
             async move { connections.overview().await },
