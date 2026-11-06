@@ -76,10 +76,10 @@ hosts are never sent. Icons are kept in memory only, and a site without one show
 neutral globe.
 
 Replies ask the provider to cache the conversation so the next reply can reuse it:
-Anthropic and OpenRouter requests carry a 5-minute cache marker, and OpenAI API
-requests carry the conversation's random ID as `prompt_cache_key`. Providers keep
-the cached prompt for minutes (OpenAI documents 30 minutes by default). Summaries and
-suggestions are not cached.
+Anthropic requests, and OpenRouter requests to Claude models, carry a 5-minute cache
+marker, and OpenAI API requests carry the conversation's random ID as
+`prompt_cache_key`. Providers keep the cached prompt for minutes (OpenAI documents
+30 minutes by default). Summaries, suggestions and titles are not cached.
 
 ChatGPT requests use `store: false`. This is a request setting, not a promise about
 all provider-side logging or retention. Provider terms and account controls still
@@ -102,23 +102,34 @@ receives it as `document.pdf`. On OpenRouter, if the model you chose can't read 
 itself, OpenRouter converts the PDF with Mistral OCR before passing it on. Mistral
 then processes the document's contents, and OpenRouter bills a small per-page fee to
 your account.
+
+A long paste or an attached text file becomes a card in the draft. Its text is sent
+as part of the message, wrapped with the name it was attached under (the file name,
+or "Pasted text"), so unlike image and PDF names, a text attachment's name reaches
+the provider.
+
 The optional Ask about screen shortcut is unset by default. Pressing it is the other
 explicit capture action: it captures the display under the pointer once, with
 Halfstep's windows left out, and sends it right away to the selected provider with a
 short generic prompt. There is no draft preview in this case; the screenshot is
-stored and shown with the sent message like any other attachment.
-Halfstep has no
+stored and shown with the sent message like any other attachment. Halfstep has no
 system-audio, ambient-sensing, or continuous screen-capture feature.
 
 Dictation is the only microphone use. The microphone is open only from pressing the
-composer's microphone button until you press it again, edit or send the text, or an
-error ends the session.
-Speech is recognized by macOS on this Mac: the request requires on-device
+composer's microphone button until you press it again, edit or send the text,
+collapse the panel, open Settings, or an error ends the session. Speech is recognized by macOS on this Mac: the request requires on-device
 recognition, so audio is not sent to Apple or any other server. Audio is passed
 straight to the recognizer and never written to disk; only the resulting text lands
 in the composer, and it is sent only when you send the message. macOS asks for
 Microphone and Speech Recognition access on first use.
-It cannot guarantee its windows stay out of another application's screen recording.
+
+Hide from screen sharing is on by default: Halfstep's windows ask macOS to leave them
+out of screen sharing, recordings and screenshots taken by other apps. This is best
+effort, since an app that captures the screen can ignore the request, so it cannot
+guarantee its windows stay out of another application's screen recording. The optional
+Keep the standard pointer setting keeps the arrow cursor over Halfstep to avoid cursor
+shape changes during screen shares and recordings.
+
 Image previews remain inside Halfstep. They do not open Quick Look or create a
 temporary screenshot file for an external viewer.
 

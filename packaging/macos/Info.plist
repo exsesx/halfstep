@@ -29,6 +29,6 @@
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Halfstep turns your dictation into message text on this Mac. Audio is not sent to Apple or any other server.</string>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>Halfstep captures one screenshot when you explicitly request screen context. This preview keeps only its dimensions and display metadata.</string>
+    <string>Halfstep captures one screenshot only when you ask for screen context. The screenshot is stored with your message and sent to the provider you chose.</string>
 </dict>
 </plist>

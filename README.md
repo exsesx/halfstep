@@ -24,35 +24,49 @@ reopen the conversation. Halfstep has no Dock icon or application menu; its menu
 item opens the panel, Settings, and Quit. A global toggle shortcut can be configured
 and is unset by default.
 
-Settings include system/light/dark appearance, Enter-to-send, 50–100% window opacity,
-and the optional shortcut. Preferences save in
+Settings has General, Chat, Shortcuts, Providers and Advanced tabs. They cover
+appearance, density, 50–100% window opacity, which key sends, key labels, standing
+instructions sent with every reply, web search, the global shortcuts, and when long
+conversations are summarized. Preferences save in
 `~/Library/Application Support/Halfstep/settings.json`.
 
 The panel uses native Liquid Glass on macOS 26 and later, with native vibrancy on
 older supported versions. The material follows the selected appearance and respects
-Reduce Transparency.
+Reduce Transparency and Increase Contrast. **Hide from screen sharing**, on by
+default, asks macOS to leave Halfstep's windows out of screen sharing and other apps'
+screenshots; this is best effort.
 
-Open **Connections**, connect the provider you want, load its models, and select
-one before sending. API credentials stay in macOS Keychain. Nothing silently falls
-back to a separately billed API. Conversations stay on this Mac until you delete
-them. Stop pauses unfinished work. While a reply runs, Queue sends a message after
-it, and Steer stops it and answers your message next, together with the one it
-interrupted; anything else queued keeps its turn. Settings
-chooses which one the send key does; the alternate chord does the other, as the
-hint under the composer shows. Resume and both modes preserve the actual
-conversation rather than starting unrelated prompts.
+Open **Settings > Providers**, connect the provider you want, load its models, and
+select one before sending. API credentials stay in macOS Keychain. Nothing silently
+falls back to a separately billed API. The lightning button beside the model turns
+on the provider's faster, pricier mode for models that offer one.
+
+Conversations stay on this Mac until you delete them. Each gets a short title written
+by a fast model after the first reply; you can regenerate or rename it. Stop pauses
+unfinished work. While a reply runs, Queue sends a message after it, and Steer stops
+it and answers your message next, together with the one it interrupted; anything
+else queued keeps its turn. Settings chooses which one the send key does; the
+alternate chord does the other, as the hint under the composer shows. Resume and both
+modes preserve the actual conversation rather than starting unrelated prompts.
+
+Images attach by drop, paste or Finder copy, PDFs up to 20 MB and 100 pages go to
+every provider, and a long paste or text file becomes a card sent with the message.
+The microphone button dictates into the composer with on-device speech recognition.
+**Web search**, off by default, lets replies use the provider's own search and page
+reading, with sources shown as citations.
 
 **Suggest my next message**, off by default in Settings, shows a guess at your
 next message in the empty composer after each reply; Tab fills it in without
 sending. It uses the fast model on the chat model's connection (Claude Haiku 5.5 or
 GPT-6 Luna) unless you choose the chat model itself.
 
-Markdown code blocks have Copy and wrap/unwrap controls. History, export, deletion,
-and a context inspector are available from the conversation view. Context follows
-the selected model's context window and is shown in estimated tokens by a small ring
-below the composer. When a conversation reaches 90% of the window, the selected
-model summarizes the earliest exchanges and the conversation continues; the original
-messages stay in history and exports.
+Markdown code blocks have Copy and wrap/unwrap controls, and Mermaid diagrams draw in
+the panel. History, Markdown or JSON export, deletion, and a context inspector are
+available from the conversation view. Context follows the selected model's context
+window and is shown in estimated tokens by a small ring below the composer. When a
+conversation reaches the summary threshold (90% of the window by default), the
+selected model summarizes the earliest exchanges and the conversation continues; the
+original messages stay in history and exports.
 
 Screenshot capture runs only when clicked; macOS may ask for Screen Recording
 permission. The image stays in the draft for preview or removal. Send saves the
@@ -91,8 +105,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for all tasks and the release workflow.
 - OpenAI, Anthropic, and OpenRouter use Rig 0.46.0 with explicit API credentials.
 - A Rust session actor and SQLite own accepted input, queue, and history.
 - Explicit screenshots attach to the next message with preview and removal before Send.
-- Audio, ambient sensing, recall of summarized messages, and distribution updates
-  are not implemented.
+- Dictation is the only audio input. System audio, ambient sensing, recall of
+  summarized messages, and distribution updates are not implemented.
 
 Other screen-capture apps can ignore macOS window-sharing exclusion, so Halfstep cannot guarantee its windows stay out of third-party recordings.
 
