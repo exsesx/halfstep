@@ -21,9 +21,9 @@ use objc2_app_kit::{
     NSAccessibility, NSBackingStoreType, NSButton, NSColor, NSDragOperation, NSDraggingContext,
     NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent, NSFont, NSFontWeightSemibold,
     NSGlassEffectView, NSGlassEffectViewStyle, NSImage, NSImageScaling, NSImageView,
-    NSLineBreakMode, NSPanel, NSRunningApplication, NSScreen, NSTextField, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSLineBreakMode, NSPanel, NSPopUpMenuWindowLevel, NSRunningApplication, NSScreen, NSTextField,
+    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_graphics::{
     CGPreflightScreenCaptureAccess, CGWindowListCopyWindowInfo, CGWindowListOption,
@@ -225,6 +225,8 @@ fn card(
         false,
     );
     panel.setFloatingPanel(true);
+    // Above Halfstep's own panel, a pop-up window that can cover System Settings.
+    panel.setLevel(NSPopUpMenuWindowLevel + 1);
     panel.setBecomesKeyOnlyIfNeeded(true);
     panel.setHidesOnDeactivate(false);
     panel.setOpaque(false);
