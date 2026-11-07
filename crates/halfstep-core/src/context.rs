@@ -310,6 +310,14 @@ impl<'session> Plan<'session> {
         let message_ids = self.sources().map(|message| message.id).collect();
         let utf8_bytes = self.text_bytes();
         let load = self.load();
+
+        if load > budget {
+            return Err(ChatError::ContextLimit {
+                bytes: load,
+                budget,
+            });
+        }
+
         let mut messages = Vec::with_capacity(self.drafts.len());
 
         for draft in self.drafts {
@@ -323,13 +331,6 @@ impl<'session> Plan<'session> {
                 role: draft.role,
                 content: draft.content,
                 images,
-            });
-        }
-
-        if load > budget {
-            return Err(ChatError::ContextLimit {
-                bytes: load,
-                budget,
             });
         }
 
