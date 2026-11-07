@@ -2,18 +2,21 @@
 //! be, one for each message sent,
 //! for moving through a long conversation. Ticks for the turns on screen are lit;
 //! hovering a tick grows it and previews that turn, and clicking it, or its
-//! preview, scrolls the message to the top.
+//! preview, scrolls the message to the top. From the keyboard the rail is one
+//! tab stop: the arrow keys choose a tick, and Return or Space goes to its turn.
 
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc, time::Duration};
 
 use gpui_kit::base::animation::Lerp;
 use gpui_kit::base::motion::{Transition, transition};
 use gpui_kit::component::{
-    ActiveTheme, h_flex, hover_card::HoverCard, message_scroller::MessageScrollerState, v_flex,
+    ActiveTheme, ThemeStyled as _, h_flex, hover_card::HoverCard,
+    message_scroller::MessageScrollerState, v_flex,
 };
 use gpui_kit::{
     Anchor, Animation, AnimationExt, AnyElement, Bounds, Context, ElementId, Entity, FontWeight,
-    Pixels, Role, SharedString, WeakEntity, Window, canvas, div, prelude::*, px,
+    KeyDownEvent, MouseButton, Orientation, Pixels, Role, SharedString, WeakEntity, Window, canvas,
+    div, prelude::*, px,
 };
 use halfstep_core::{Message, Role as MessageRole, SessionSnapshot, split_message};
 
@@ -332,6 +335,13 @@ impl ChatView {
         let idle = cx.theme().muted_foreground.opacity(0.45);
         let lit = cx.theme().foreground;
         let hovered = self.outline_hover;
+        let focused = ui_kit::keyboard_focused("outline-focus", &self.outline_focus, window, cx);
+        // Until an arrow key moves it, the keyboard starts from the turn in view.
+        let cursor = self
+            .outline_cursor
+            .unwrap_or_else(|| in_view.iter().position(|lit| *lit).unwrap_or(0))
+            .min(turns.len() - 1);
+        let indices = turns.iter().map(|turn| turn.index).collect::<Vec<_>>();
 
         let ticks = turns
             .into_iter()
@@ -349,9 +359,10 @@ impl ChatView {
                     window,
                     cx,
                 );
+                let chosen = hovered == Some(position) || (focused && cursor == position);
                 let emphasis = transition(
                     ElementId::from(("outline-tick-emphasis", position)),
-                    if hovered == Some(position) { 1. } else { 0. },
+                    if chosen { 1. } else { 0. },
                     Transition::new(TICK_GROW).ease(ui_kit::ease_out()),
                     window,
                     cx,
@@ -369,6 +380,7 @@ impl ChatView {
                     .cursor_pointer()
                     .role(Role::Button)
                     .aria_label(label)
+                    .when(cursor == position, |row| row.aria_active_descendant())
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         this.hover_outline_tick(position, *hovered, cx)
                     }))
@@ -432,14 +444,26 @@ impl ChatView {
 
         Some(
             v_flex()
+                .id("conversation-outline")
                 .debug_selector(|| "conversation-outline".to_owned())
+                .track_focus(&self.outline_focus)
+                .role(Role::Toolbar)
+                .aria_label("Conversation outline")
+                .aria_orientation(Orientation::Vertical)
+                // A tick's click leaves focus where it was, as a button's does.
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                    this.outline_key(event, cursor, &indices, cx)
+                }))
                 .absolute()
                 .top_0()
                 .bottom_0()
                 .right(metrics.panel_gutter())
                 .w(rail_width(metrics))
                 .justify_center()
+                .rounded(cx.theme().radius)
                 .children(ticks)
+                .when(focused, |rail| rail.focus_ring_style(window, cx))
                 .into_any_element(),
         )
     }
@@ -450,6 +474,42 @@ impl ChatView {
         } else if self.outline_hover == Some(position) {
             self.outline_hover = None;
         }
+        cx.notify();
+    }
+
+    /// Moves the rail's chosen tick, or goes to its turn. `cursor` is the tick
+    /// chosen when the rail was drawn, and `indices` each turn's transcript row.
+    fn outline_key(
+        &mut self,
+        event: &KeyDownEvent,
+        cursor: usize,
+        indices: &[usize],
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+
+        let last = indices.len().saturating_sub(1);
+        let current = self.outline_cursor.unwrap_or(cursor).min(last);
+        let target = match event.keystroke.key.as_str() {
+            "up" => current.saturating_sub(1),
+            "down" => (current + 1).min(last),
+            "home" => 0,
+            "end" => last,
+            "enter" | "space" => {
+                if let Some(&index) = indices.get(current) {
+                    self.jump_to_turn(index, cx);
+                }
+                cx.stop_propagation();
+
+                return;
+            }
+            _ => return,
+        };
+
+        self.outline_cursor = Some(target);
+        cx.stop_propagation();
         cx.notify();
     }
 
@@ -781,6 +841,36 @@ mod tests {
         let jumped = drawn(&window_cx);
         assert!(jumped.contains(&2), "jumped to the second turn: {jumped:?}");
         assert!(!jumped.contains(&11));
+    }
+
+    #[gpui::test]
+    fn the_keyboard_chooses_a_tick_and_goes_to_its_turn(cx: &mut TestAppContext) {
+        init(cx);
+        let (mut window_cx, view) = open(long_conversation(6), 600., cx);
+        let rail_focused = |window_cx: &mut VisualTestContext| {
+            window_cx.update(|window, cx| view.read(cx).outline_focus.is_focused(window))
+        };
+
+        let mut stops = 0;
+        while !rail_focused(&mut window_cx) {
+            assert!(stops < 50, "Tab never reached the rail");
+            window_cx.update(|window, cx| window.focus_next(cx));
+            draw(&mut window_cx);
+            stops += 1;
+        }
+
+        window_cx.simulate_keystrokes("end up up");
+        draw(&mut window_cx);
+        view.read_with(&window_cx, |chat, _| {
+            assert_eq!(chat.outline_cursor, Some(3));
+        });
+
+        window_cx.simulate_keystrokes("home down enter");
+        draw(&mut window_cx);
+        view.read_with(&window_cx, |chat, cx| {
+            assert_eq!(chat.scroller.read(cx).logical_scroll_top().item_ix, 2);
+        });
+        assert!(rail_focused(&mut window_cx), "going to a turn keeps focus");
     }
 
     #[gpui::test]

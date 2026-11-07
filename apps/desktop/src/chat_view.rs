@@ -20,9 +20,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::http_client::Url;
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, Entity, EventEmitter, ExternalPaths, FontWeight,
-    MouseButton, Pixels, Render, SharedString, StyleRefinement, Task, Window, assets, div,
-    prelude::*, px, relative,
+    AnyElement, App, Context, ElementId, Entity, EventEmitter, ExternalPaths, FocusHandle,
+    FontWeight, MouseButton, Pixels, Render, SharedString, StyleRefinement, Task, Window, assets,
+    div, prelude::*, px, relative,
 };
 use halfstep_core::{
     ChatEngine, ChatError, ContextUsage, EngineConfig, EngineEvent, InputMode,
@@ -125,6 +125,8 @@ struct MessageView {
     /// When the message was added while the conversation was open, so its row
     /// settles in once; history opened with the conversation shows at once.
     appeared: Option<std::time::Instant>,
+    /// Focuses the message's Copy button, whose row shows while it holds focus.
+    actions_focus: FocusHandle,
 }
 
 impl MessageView {
@@ -149,6 +151,7 @@ impl MessageView {
             displayed,
             code_blocks: CodeBlocks::new(|_| {}),
             appeared: None,
+            actions_focus: cx.focus_handle().tab_stop(true),
         }
     }
 
@@ -189,6 +192,10 @@ pub(crate) struct ChatView {
     scroller: Entity<MessageScrollerState>,
     /// The outline tick under the pointer, which grows while hovered.
     outline_hover: Option<usize>,
+    /// The outline rail's one tab stop.
+    outline_focus: FocusHandle,
+    /// The outline tick the arrow keys last chose; forgotten when the rail loses focus.
+    outline_cursor: Option<usize>,
     /// The transcript row under the pointer, whose actions show.
     message_hover: Option<usize>,
     /// The Conversations list's search, kept so reopening starts empty and focused.
@@ -281,6 +288,8 @@ impl ChatView {
             message_views: Vec::new(),
             scroller,
             outline_hover: None,
+            outline_focus: cx.focus_handle().tab_stop(true),
+            outline_cursor: None,
             message_hover: None,
             history_search,
             history_query,
@@ -323,6 +332,11 @@ impl ChatView {
                 this.draft_empty = empty;
                 cx.notify();
             }
+        })
+        .detach();
+        cx.on_blur(&view.outline_focus, window, |this, _, cx| {
+            this.outline_cursor = None;
+            cx.notify();
         })
         .detach();
         view.open_history(path, connections, runtime, cx);
@@ -635,6 +649,7 @@ impl ChatView {
         if switched {
             self.message_views.clear();
             self.outline_hover = None;
+            self.outline_cursor = None;
             self.message_hover = None;
             self.visible_rows.borrow_mut().forget_overflow();
             self.scroller
@@ -1330,6 +1345,18 @@ impl ChatView {
         }
     }
 
+    /// Whether a message's Copy and time show. They fade in while the pointer is
+    /// over the message, never while a reply is still being written; their row is
+    /// always laid out, so nothing shifts. A message with a status note, such as
+    /// Stopped, keeps them shown beside it, since there is something to act on.
+    /// Copy stays a tab stop while hidden, so the row also shows while Copy holds
+    /// focus, and focus never sits on something unseen.
+    fn shows_actions(&self, index: usize, noted: bool, writing: bool, window: &Window) -> bool {
+        let pointed = (self.message_hover == Some(index) || noted) && !writing;
+
+        pointed || self.message_views[index].actions_focus.is_focused(window)
+    }
+
     /// One transcript row, laid out like a messaging app: what you sent in a
     /// bubble at the trailing edge, replies as plain text across the column.
     fn render_message(
@@ -1471,13 +1498,9 @@ impl ChatView {
         );
         let (leading_images, trailing_images) = if user { (images, None) } else { (None, images) };
 
-        // Copy and the time fade in while the pointer is over the message, never
-        // while a reply is still being written; their row is always laid out, so
-        // nothing shifts. A message with a status note, such as Stopped, keeps them
-        // shown beside it, since there is something to act on.
         let reveal = transition(
             ElementId::from(("message-actions", index)),
-            if (self.message_hover == Some(index) || note.is_some()) && !writing {
+            if self.shows_actions(index, note.is_some(), writing, window) {
                 1.
             } else {
                 0.
@@ -1500,6 +1523,7 @@ impl ChatView {
             ui_kit::copy_button(("copy", index), "Copy message", "Copied", move |_| {
                 text_to_copy.clone()
             })
+            .track_focus(&self.message_views[index].actions_focus)
         });
         // The time sits on the outer side, away from the text, as the bubble does.
         let hover_actions = h_flex()
@@ -2632,6 +2656,8 @@ mod alignment_tests {
             sessions: Vec::new(),
             scroller: ChatView::new_scroller(message_views.len(), cx),
             outline_hover: None,
+            outline_focus: cx.focus_handle().tab_stop(true),
+            outline_cursor: None,
             message_hover: None,
             history_search,
             history_query,
@@ -2723,6 +2749,52 @@ mod alignment_tests {
         assert!(
             window_cx.debug_bounds("message-2-day").is_some(),
             "a later day is"
+        );
+    }
+
+    #[gpui::test]
+    fn tabbing_to_a_hidden_copy_button_shows_its_row(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, view) = cx.update(|cx| {
+            cx.set_global(UiMetrics::default());
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(440.), px(900.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| fixture(window, cx)),
+            )
+            .expect("open copy focus fixture")
+        });
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+        let draw = |window_cx: &mut VisualTestContext| {
+            for _ in 0..3 {
+                window_cx.update(|window, cx| window.draw(cx).clear(cx));
+            }
+        };
+        let shown = |window_cx: &mut VisualTestContext| {
+            window_cx.update(|window, cx| view.read(cx).shows_actions(0, false, false, window))
+        };
+        draw(&mut window_cx);
+        assert!(!shown(&mut window_cx), "hidden until pointed at or focused");
+
+        let mut stops = 0;
+        while !shown(&mut window_cx) {
+            assert!(stops < 50, "Tab never reached the reply's Copy");
+            window_cx.update(|window, cx| window.focus_next(cx));
+            draw(&mut window_cx);
+            stops += 1;
+        }
+
+        window_cx.update(|window, cx| window.focus_next(cx));
+        draw(&mut window_cx);
+        assert!(
+            !shown(&mut window_cx),
+            "the row hides again once focus moves on"
         );
     }
 

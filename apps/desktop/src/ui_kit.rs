@@ -248,6 +248,7 @@ pub(crate) fn copy_button(
         label,
         copied_label,
         text: Box::new(text),
+        focus: None,
     }
 }
 
@@ -257,6 +258,16 @@ pub(crate) struct CopyButton {
     label: &'static str,
     copied_label: &'static str,
     text: Box<dyn Fn(&App) -> String>,
+    focus: Option<FocusHandle>,
+}
+
+impl CopyButton {
+    /// Focuses through the caller's `handle`, so the caller can tell when the
+    /// button holds keyboard focus.
+    pub(crate) fn track_focus(mut self, handle: &FocusHandle) -> Self {
+        self.focus = Some(handle.clone());
+        self
+    }
 }
 
 #[derive(Default)]
@@ -311,6 +322,7 @@ impl RenderOnce for CopyButton {
                 .transform(Transformation::scale(size(scale, scale))),
             )
             .accessibility_label(label)
+            .when_some(self.focus, |button, focus| button.track_focus(&focus))
             .on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text(cx)));
                 let reset_state = click_state.downgrade();
