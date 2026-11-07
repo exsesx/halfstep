@@ -316,6 +316,9 @@ impl ChatView {
                             .flex_1()
                             .min_w_0()
                             .gap(metrics.spacing(8.))
+                            // The list's scrollbar draws over the right edge, so the
+                            // time and check keep clear of it.
+                            .pr(metrics.spacing(8.))
                             .child(
                                 div()
                                     .flex_1()
