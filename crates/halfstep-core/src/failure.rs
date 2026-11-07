@@ -410,6 +410,14 @@ pub struct StorageFailure {
     sqlite_code: Option<i32>,
 }
 
+impl StorageFailure {
+    /// Whether SQLite ran out of disk space (`SQLITE_FULL`).
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.sqlite_code.is_some_and(|code| code & 0xff == 13)
+    }
+}
+
 impl From<&rusqlite::Error> for StorageFailure {
     fn from(error: &rusqlite::Error) -> Self {
         Self {

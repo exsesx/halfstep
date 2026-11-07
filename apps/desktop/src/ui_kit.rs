@@ -777,13 +777,13 @@ pub(crate) fn caption(text: impl Into<SharedString>, cx: &App) -> AnyElement {
 /// `text` as a sentence: a capital first letter and a final period, for engine
 /// and system errors shown beside Halfstep's own messages.
 pub(crate) fn sentence(text: &str) -> String {
-    let mut chars = text.chars();
+    let mut chars = text.trim_end().chars();
     let Some(first) = chars.next() else {
         return String::new();
     };
     let mut sentence: String = first.to_uppercase().chain(chars).collect();
 
-    if !sentence.ends_with('.') {
+    if !sentence.ends_with(['.', '?', '!', '…']) {
         sentence.push('.');
     }
 
@@ -831,5 +831,19 @@ mod tests {
         assert_eq!(label("shift-enter"), "Shift Enter");
         assert_eq!(label("escape"), "Esc");
         assert_eq!(label("cmd-,"), "Cmd ,");
+    }
+
+    #[test]
+    fn native_errors_read_as_captions() {
+        assert_eq!(
+            super::sentence("this shortcut is already used by Halfstep's other global shortcut"),
+            "This shortcut is already used by Halfstep's other global shortcut."
+        );
+        assert_eq!(
+            super::sentence("Already a sentence."),
+            "Already a sentence."
+        );
+        assert_eq!(super::sentence("is it reachable?\n"), "Is it reachable?");
+        assert_eq!(super::sentence(""), "");
     }
 }

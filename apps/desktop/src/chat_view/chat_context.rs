@@ -11,7 +11,7 @@ use gpui_kit::component::{
 use gpui_kit::{AnyElement, App, Context, Entity, Subscription, Window, prelude::*};
 use halfstep_core::{ChatError, MAX_INSTRUCTIONS_BYTES, SessionId};
 
-use super::{ChatView, Screen};
+use super::{ChatView, Screen, history};
 use crate::appearance::UiMetrics;
 
 // Kit draws a placeholder without wrapping, so it breaks its own lines.
@@ -22,7 +22,6 @@ const PLACEHOLDER: &str =
 /// opens and saved when it loses focus.
 pub(super) struct ChatContextEditor {
     input: Entity<TextareaState>,
-    /// The conversation whose context the field holds.
     session: Option<SessionId>,
     /// That conversation's context as last loaded or saved, so an edit already saved
     /// is not sent again after the conversation changes; deleting it clears `session`.
@@ -96,7 +95,7 @@ impl ChatView {
         (text != self.chat_context.saved).then_some((id, text))
     }
 
-    /// Drops the field's tie to a deleted conversation, so nothing is saved into it.
+    /// Forgets a deleted conversation: its kept edit, and the field's tie to it.
     pub(super) fn forget_chat_context(&mut self, deleted: SessionId) {
         self.chat_context.drafts.remove(&deleted);
         if self.chat_context.session == Some(deleted) {
@@ -116,27 +115,52 @@ impl ChatView {
         field.into_iter().chain(kept).collect()
     }
 
-    /// Whether an edit is too long to save, which Quit must not drop.
-    pub(crate) fn chat_context_too_long(&self, cx: &App) -> bool {
-        self.unsaved_chat_contexts(cx)
+    /// The title of a conversation whose edit is too long to save, which Quit must
+    /// not drop.
+    pub(crate) fn chat_context_too_long(&self, cx: &App) -> Option<String> {
+        let (id, _) = self
+            .unsaved_chat_contexts(cx)
+            .into_iter()
+            .find(|(_, text)| text.len() > MAX_INSTRUCTIONS_BYTES)?;
+        let title = self
+            .sessions
             .iter()
-            .any(|(_, text)| text.len() > MAX_INSTRUCTIONS_BYTES)
+            .find(|session| session.id == id)
+            .map(|session| session.title.clone())
+            .or_else(|| {
+                self.snapshot
+                    .as_ref()
+                    .filter(|session| session.id == id)
+                    .map(|session| session.title.clone())
+            });
+
+        Some(title.unwrap_or_else(|| history::UNTITLED.to_owned()))
     }
 
     /// Saves the field when it differs from what was last loaded or saved.
     fn save_chat_context(&mut self, cx: &mut Context<Self>) {
-        let Some((id, text)) = self.unsaved_chat_context(cx) else {
-            return;
-        };
-        if text.len() > MAX_INSTRUCTIONS_BYTES {
-            self.error = Some(format!(
-                "Chat context is limited to {} KB and was not saved.",
-                MAX_INSTRUCTIONS_BYTES / 1024
-            ));
+        let too_long = format!(
+            "Chat context is limited to {} KB and was not saved.",
+            MAX_INSTRUCTIONS_BYTES / 1024
+        );
+        let unsaved = self.unsaved_chat_context(cx);
+
+        if unsaved
+            .as_ref()
+            .is_some_and(|(_, text)| text.len() > MAX_INSTRUCTIONS_BYTES)
+        {
+            self.error = Some(too_long);
             cx.notify();
 
             return;
         }
+        if self.error.as_ref() == Some(&too_long) {
+            self.error = None;
+            cx.notify();
+        }
+        let Some((id, text)) = unsaved else {
+            return;
+        };
         let Some(engine) = self.engine.clone() else {
             return;
         };
@@ -304,14 +328,14 @@ mod tests {
         };
 
         edit("x".repeat(MAX_INSTRUCTIONS_BYTES + 1), &mut window_cx);
-        window_cx.update(|_, cx| assert!(view.read(cx).chat_context_too_long(cx)));
+        window_cx.update(|_, cx| assert!(view.read(cx).chat_context_too_long(cx).is_some()));
 
         edit("Edited".to_owned(), &mut window_cx);
         let id = window_cx.update(|_, cx| {
             let chat = view.read(cx);
             let unsaved = chat.unsaved_chat_context(cx);
 
-            assert!(!chat.chat_context_too_long(cx));
+            assert!(chat.chat_context_too_long(cx).is_none());
             assert_eq!(
                 unsaved.as_ref().map(|(_, text)| text.as_str()),
                 Some("Edited")
@@ -362,6 +386,21 @@ mod tests {
             assert!(chat.error.is_some(), "the refused save is reported");
             assert_eq!(chat.chat_context.input.read(cx).value().as_ref(), long);
         });
+
+        window_cx.update(|window, cx| {
+            view.update(cx, |chat, cx| {
+                chat.chat_context
+                    .input
+                    .update(cx, |input, cx| input.set_value("Shorter", window, cx));
+                chat.save_chat_context(cx);
+            });
+        });
+        window_cx.update(|_, cx| {
+            assert!(
+                view.read(cx).error.is_none(),
+                "the limit warning clears once it fits"
+            );
+        });
     }
 
     #[gpui::test]
@@ -402,7 +441,7 @@ mod tests {
 
             assert_eq!(chat.chat_context.input.read(cx).value().as_ref(), "");
             assert!(
-                chat.chat_context_too_long(cx),
+                chat.chat_context_too_long(cx).is_some(),
                 "Quit still sees the refused edit"
             );
         });

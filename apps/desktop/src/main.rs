@@ -1199,16 +1199,13 @@ impl Halfstep {
         self.persist_settings(cx);
     }
 
-    /// Names the field whose edit is too long to save, which Quit must not drop.
-    fn edit_too_long_to_save(&self, cx: &App) -> Option<&'static str> {
-        if self.instructions_input.read(cx).value().trim().len() > MAX_INSTRUCTIONS_BYTES {
-            return Some("Instructions");
-        }
+    /// Why Quit stops for an edit too long to save, which it must not drop.
+    fn edit_too_long_to_save(&self, cx: &App) -> Option<String> {
+        let instructions =
+            self.instructions_input.read(cx).value().trim().len() > MAX_INSTRUCTIONS_BYTES;
+        let context = self.chat.read(cx).chat_context_too_long(cx);
 
-        self.chat
-            .read(cx)
-            .chat_context_too_long(cx)
-            .then_some("Chat context")
+        too_long_to_quit(instructions, context.as_deref())
     }
 
     /// Queues the settings and writes them on a background thread; quitting writes
@@ -1312,11 +1309,10 @@ impl Halfstep {
 
             return;
         }
-        if !discard && let Some(field) = self.edit_too_long_to_save(cx) {
-            self.quit_error = Some(format!(
-                "{field} is over {} KB and was not saved. Shorten it and quit again, or quit without saving.",
-                MAX_INSTRUCTIONS_BYTES / 1024
-            ));
+        if !discard && let Some(message) = self.edit_too_long_to_save(cx) {
+            // The quit message says it instead of the Instructions limit row.
+            self.settings_error = None;
+            self.quit_error = Some(message);
             self.reveal(window, cx);
 
             return;
@@ -1349,30 +1345,31 @@ impl Halfstep {
 
                 return;
             }
-            // Only once quitting goes ahead, so Keep working keeps a sign-in going.
-            let _ = view.update(cx, |this, cx| {
-                this.connections_view
-                    .update(cx, |view, cx| view.cancel_pending(cx));
-            });
             let result = stop.await;
             let _ = runtime
                 .spawn(async move { settle_credentials(&connections).await })
                 .await;
             let _ = view.update_in(cx, |this, window, cx| match result {
+                // A pending sign-in is cancelled only once quitting goes ahead, so
+                // Keep working keeps it going.
                 Ok(()) => {
                     this.shutdown_finished = true;
+                    this.connections_view
+                        .update(cx, |view, cx| view.cancel_pending(cx));
                     cx.quit();
                 }
                 Err(error) if discard => {
                     eprintln!("Quit without saving the conversation: {error}");
                     this.shutdown_finished = true;
+                    this.connections_view
+                        .update(cx, |view, cx| view.cancel_pending(cx));
                     cx.quit();
                 }
                 // The engine stays open with the unsaved text, so freeing space and
                 // quitting again can still save it.
                 Err(error) => {
                     this.quitting = false;
-                    this.quit_error = Some(if matches!(error, ChatError::Storage(_)) {
+                    this.quit_error = Some(if matches!(&error, ChatError::Storage(failure) if failure.is_full()) {
                         format!(
                             "Could not save the conversation: {error}. Free up space and quit again, or quit without saving."
                         )
@@ -1990,8 +1987,24 @@ impl Halfstep {
     }
 }
 
-/// Starts a native error with a capital and ends it with a period, for a caption.
-/// Which model writes suggestions, and what each one sends.
+/// Why Quit stops for an edit too long to save: over-limit Instructions, or the
+/// chat context of the conversation titled `context`.
+fn too_long_to_quit(instructions: bool, context: Option<&str>) -> Option<String> {
+    let kilobytes = MAX_INSTRUCTIONS_BYTES / 1024;
+
+    if instructions {
+        return Some(format!(
+            "Instructions are over {kilobytes} KB and were not saved. Shorten them in Settings and quit again, or quit without saving."
+        ));
+    }
+
+    context.map(|title| {
+        format!(
+            "The chat context of “{title}” is over {kilobytes} KB and was not saved. Shorten it on that conversation's Context screen and quit again, or quit without saving."
+        )
+    })
+}
+
 /// Whether `error` means the disk is full.
 fn out_of_space(error: &std::io::Error) -> bool {
     matches!(
@@ -2000,6 +2013,7 @@ fn out_of_space(error: &std::io::Error) -> bool {
     )
 }
 
+/// Which model writes suggestions, and what each one sends.
 fn suggestion_caption(settings: &Settings) -> String {
     let Some(chat) = &settings.model_selection else {
         return "Suggestions use your chat model's connection once you choose a model.".to_owned();
@@ -3081,11 +3095,10 @@ mod tests {
 
     use super::{
         PillPointerState, SendAlternate, SendMessage, Stop, composer_bindings, opacity_after_key,
-        stepped_compact_at,
+        stepped_compact_at, too_long_to_quit,
     };
     use crate::composer_keys::{Chord, ChordRole, chord_role};
     use crate::settings::SendMode;
-    use crate::ui_kit::sentence;
 
     fn pill_mouse_click() -> ClickEvent {
         let position = point(px(20.), px(15.));
@@ -3120,13 +3133,16 @@ mod tests {
     }
 
     #[test]
-    fn native_errors_read_as_captions() {
-        assert_eq!(
-            sentence("this shortcut is already used by Halfstep's other global shortcut"),
-            "This shortcut is already used by Halfstep's other global shortcut."
+    fn quit_names_the_edit_too_long_to_save() {
+        let instructions = too_long_to_quit(true, Some("Trip")).expect("instructions block quit");
+        let context = too_long_to_quit(false, Some("Trip")).expect("context blocks quit");
+
+        assert!(
+            instructions.starts_with("Instructions are over 8 KB"),
+            "{instructions}"
         );
-        assert_eq!(sentence("Already a sentence."), "Already a sentence.");
-        assert_eq!(sentence(""), "");
+        assert!(context.contains("“Trip”"), "{context}");
+        assert_eq!(too_long_to_quit(false, None), None);
     }
 
     #[test]
