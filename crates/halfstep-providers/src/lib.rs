@@ -20,7 +20,9 @@
 //! chat database never hold credentials, and secret-bearing types redact `Debug`.
 //! Credential writes and token renewal are serialized and run to completion once
 //! started, so Stop cannot lose a rotated token; [`Connections::settle_credentials`]
-//! lets shutdown wait for them.
+//! lets shutdown wait for them. A caller that stops waiting early can still exit
+//! after the server rotated a refresh token and before it was saved, which costs a
+//! new sign-in.
 //!
 //! # ChatGPT
 //!

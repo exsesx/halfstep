@@ -823,8 +823,9 @@ pub(crate) async fn models(connections: &Connections) -> Result<Vec<AvailableMod
         .collect())
 }
 
+/// Signs out locally first, so a slow revocation cannot leave the account signed in.
 pub(crate) async fn disconnect(connections: &Connections) -> Result<(), BackendError> {
-    let _guard = connections.inner.credentials.lock().await;
+    let guard = connections.inner.credentials.lock().await;
     let mut saved = credentials::load(&connections.inner.vault).await?;
     let Some(account) = saved
         .accounts
@@ -833,19 +834,19 @@ pub(crate) async fn disconnect(connections: &Connections) -> Result<(), BackendE
     else {
         return Ok(());
     };
-    let remote = if let Some(token) = account
+    let client_id = account.client_id.clone();
+    let refresh_token = account
         .tokens
-        .as_ref()
-        .and_then(|tokens| tokens.refresh_token.as_deref())
-    {
-        revoke(connections, &account.client_id, token).await
-    } else {
-        Ok(())
-    };
-    account.tokens = None;
+        .take()
+        .and_then(|tokens| tokens.refresh_token);
     credentials::save(&connections.inner.vault, saved).await?;
+    drop(guard);
 
-    remote.map_err(|_| {
+    let Some(refresh_token) = refresh_token else {
+        return Ok(());
+    };
+
+    revoke(connections, &client_id, &refresh_token).await.map_err(|_| {
         failure(FailureKind::Other, "Signed out locally. Remote revocation was not confirmed; disconnect Halfstep in ChatGPT Settings to end remote access.")
             .during(Operation::Revocation)
     })
