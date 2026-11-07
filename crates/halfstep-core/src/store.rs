@@ -12,7 +12,8 @@ use crate::{
 /// The schema this build writes. Older versions migrate forward; newer ones are rejected.
 pub(crate) const SCHEMA_VERSION: i64 = 5;
 
-/// Version 3 adds explicit encoded images; version 2 introduced incremental output deltas.
+/// Version 4 embeds each attachment as base64 with its name and PDF page count;
+/// version 3 added explicit encoded images; version 2 added incremental output deltas.
 const EXPORT_VERSION: u32 = 4;
 
 /// The original snapshot and journal tables. Never dropped or recreated, only extended.

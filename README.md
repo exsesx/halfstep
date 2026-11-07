@@ -95,7 +95,7 @@ It is not a notarized distribution build.
 
 Packaging compiles the editable `packaging/macos/Halfstep.icon` with Apple's
 `actool`, producing modern light/dark icon assets and a legacy `.icns` fallback.
-The pipeline is developed against Xcode 27.2 and requires Icon Composer support.
+Packaging needs Xcode 26 or later, for Icon Composer support.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for all tasks and the release workflow.
 

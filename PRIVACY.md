@@ -92,8 +92,8 @@ Screen capture is an explicit one-shot action. It excludes Halfstep from its own
 capture and encodes a JPEG in memory, with a maximum 2576-pixel long edge and 5 MiB
 payload. The draft shows a preview and Remove control. Capturing alone does not
 send anything; Send stores the image with the message and includes it in the
-selected provider's request. Accepted images remain in the conversation's later
-context until the conversation is deleted. Draft images are not saved across quit.
+selected provider's request. Accepted images stay stored until the conversation
+is deleted, and are sent with later replies until a context summary covers them. Draft images are not saved across quit.
 An image keeps the name it was attached with (its file name, "Screenshot" for a
 capture, or "Image" for a paste) in the local conversation; providers receive only
 the image itself.
@@ -159,5 +159,5 @@ network-traffic audit remain unverified.
 
 This is a development build, not a security certification. `cargo audit` reports
 one open advisory (RUSTSEC-2023-0071, RSA private-key timing) in a dependency;
-Halfstep only verifies public signatures with that code, and the advisory is
-reassessed before any release.
+Halfstep uses that code only to verify public RS256 signatures, and the timing
+attack needs private-key operations, so it does not apply.
