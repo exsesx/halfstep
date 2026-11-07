@@ -8,6 +8,7 @@ use super::{ChatEvent, ChatView, Retry, Screen};
 pub(super) const SCREEN_PROMPT: &str = "Here's my screen. Help me with what I'm looking at.";
 
 const BUSY_TOAST: &str = "Finishing the last request. Try again in a moment.";
+const CAPTURING_TOAST: &str = "Still capturing the screen. Try again in a moment.";
 
 impl ChatView {
     /// Captures one display and sends it to the open conversation with a generic prompt.
@@ -17,7 +18,12 @@ impl ChatView {
     /// Returns false when the capture could not start.
     pub(crate) fn ask_about_screen(&mut self, display_id: u32, cx: &mut Context<Self>) -> bool {
         if self.capturing || self.busy {
-            self.show_toast(BUSY_TOAST, cx);
+            let toast = if self.capturing {
+                CAPTURING_TOAST
+            } else {
+                BUSY_TOAST
+            };
+            self.show_toast(toast, cx);
 
             return false;
         }

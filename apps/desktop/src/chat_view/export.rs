@@ -168,7 +168,7 @@ impl ChatView {
                             .background_spawn(async move { write_replacing(&path, &text) })
                             .await;
                         let _ = view.update(cx, |this, cx| match written {
-                            Ok(()) => this.show_toast("Downloaded", cx),
+                            Ok(()) => this.show_toast("Saved", cx),
                             Err(error) => {
                                 this.error = Some(format!("Could not save the export: {error}."));
                                 cx.notify();
