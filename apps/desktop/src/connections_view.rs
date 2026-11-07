@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fs, future::Future, io, path::PathBuf};
+use std::{collections::HashMap, fs, future::Future, io, path::PathBuf, sync::Arc};
 
 use gpui_kit::Focusable as _;
 use gpui_kit::component::{
@@ -25,7 +25,7 @@ use tokio::{runtime::Handle, task::AbortHandle};
 
 use crate::{
     appearance::UiMetrics,
-    files::write_replacing,
+    files::QueuedFile,
     model_names,
     model_picker::{ModelChoices, PROVIDERS, provider_name, same_model},
     tooltips::tooltip,
@@ -91,8 +91,9 @@ struct Invalidated {
 /// without fetching them. It holds model IDs, names, and the ChatGPT account each
 /// list belongs to, never credentials. A status check drops a saved catalog whose
 /// account or key is gone, as it does a live one.
+#[derive(Clone)]
 pub(crate) struct CatalogCache {
-    path: PathBuf,
+    file: Arc<QueuedFile>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -110,13 +111,15 @@ struct SavedModel {
 
 impl CatalogCache {
     pub(crate) fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            file: Arc::new(QueuedFile::new(path)),
+        }
     }
 
     /// The saved catalogs. A missing or unreadable file is an empty cache: the next
     /// refresh replaces it.
     fn load(&self) -> HashMap<Provider, Catalog> {
-        let Ok(bytes) = fs::read(&self.path) else {
+        let Ok(bytes) = fs::read(self.file.path()) else {
             return HashMap::new();
         };
         let Ok(saved) = serde_json::from_slice::<Vec<SavedCatalog>>(&bytes) else {
@@ -146,7 +149,8 @@ impl CatalogCache {
             .collect()
     }
 
-    fn save(&self, catalogs: &HashMap<Provider, Catalog>) -> io::Result<()> {
+    /// Queues `catalogs` for [`QueuedFile::write_queued`].
+    fn queue(&self, catalogs: &HashMap<Provider, Catalog>) -> io::Result<()> {
         let saved: Vec<_> = PROVIDERS
             .into_iter()
             .filter_map(|provider| {
@@ -166,13 +170,16 @@ impl CatalogCache {
                 })
             })
             .collect();
-        let bytes = serde_json::to_vec(&saved)?;
-        let parent = self.path.parent().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "cache path has no directory")
-        })?;
-        fs::create_dir_all(parent)?;
+        self.file.queue(serde_json::to_vec(&saved)?);
 
-        write_replacing(&self.path, bytes)
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn save(&self, catalogs: &HashMap<Provider, Catalog>) -> io::Result<()> {
+        self.queue(catalogs)?;
+
+        self.file.write_queued().unwrap_or(Ok(()))
     }
 }
 
@@ -506,7 +513,7 @@ impl ConnectionsView {
 
     fn publish(&self, invalidated: Invalidated, cx: &mut Context<Self>) {
         if invalidated.catalog {
-            self.save_catalogs();
+            self.save_catalogs(cx);
         }
         if invalidated.selection {
             cx.emit(ConnectionsEvent::SelectionCleared);
@@ -518,9 +525,14 @@ impl ConnectionsView {
 
     /// Saves the loaded catalogs. A failed write only costs a fetch next launch, so
     /// it is not reported.
-    fn save_catalogs(&self) {
-        if let Some(cache) = &self.catalog_cache {
-            let _ = cache.save(&self.state.catalogs);
+    fn save_catalogs(&self, cx: &mut Context<Self>) {
+        let Some(cache) = self.catalog_cache.clone() else {
+            return;
+        };
+
+        if cache.queue(&self.state.catalogs).is_ok() {
+            cx.background_spawn(async move { cache.file.write_queued() })
+                .detach();
         }
     }
 
@@ -644,7 +656,7 @@ impl ConnectionsView {
                         Err(error) => this.catalog_errors.push((provider, error.message)),
                     }
                 }
-                this.save_catalogs();
+                this.save_catalogs(cx);
 
                 this.message = Some(if count == 0 && this.catalog_errors.is_empty() {
                     "No models were returned. Check account access and try again.".into()
@@ -681,7 +693,7 @@ impl ConnectionsView {
             move |this, status, window, cx| {
                 // A new key may reach a different account, so its old catalog is dropped.
                 this.state.catalogs.remove(&provider);
-                this.save_catalogs();
+                this.save_catalogs(cx);
                 this.apply_status(provider, status, cx);
                 this.open_setup(None, window, cx);
                 this.message = Some(format!(
@@ -1355,14 +1367,14 @@ mod tests {
         let loaded = cache.load();
 
         assert_eq!(loaded, catalogs);
-        fs::remove_dir_all(cache.path.parent().unwrap()).expect("test cleanup");
+        fs::remove_dir_all(cache.file.path().parent().unwrap()).expect("test cleanup");
     }
 
     #[test]
     fn an_unreadable_cache_is_empty_and_a_saved_catalog_of_another_account_is_dropped() {
         let cache = test_cache();
-        fs::create_dir_all(cache.path.parent().unwrap()).unwrap();
-        fs::write(&cache.path, b"not json").unwrap();
+        fs::create_dir_all(cache.file.path().parent().unwrap()).unwrap();
+        fs::write(cache.file.path(), b"not json").unwrap();
 
         assert!(cache.load().is_empty());
 
@@ -1381,7 +1393,7 @@ mod tests {
 
         assert!(invalidated.catalog);
         assert!(state.catalogs.is_empty());
-        fs::remove_dir_all(cache.path.parent().unwrap()).expect("test cleanup");
+        fs::remove_dir_all(cache.file.path().parent().unwrap()).expect("test cleanup");
     }
 
     #[test]

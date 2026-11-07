@@ -1,4 +1,4 @@
-use std::{env, fs, io, path::PathBuf};
+use std::{env, fs, io, path::PathBuf, sync::Arc};
 
 use halfstep_core::{
     DEFAULT_COMPACT_AT_PERCENT, InputMode, MAX_COMPACT_AT_PERCENT, MAX_INSTRUCTIONS_BYTES,
@@ -6,7 +6,7 @@ use halfstep_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::files::write_replacing;
+use crate::files::QueuedFile;
 
 pub(crate) const MIN_OPACITY: u8 = 50;
 pub(crate) const MAX_OPACITY: u8 = 100;
@@ -179,9 +179,10 @@ impl Settings {
     }
 }
 
-#[derive(Debug)]
+/// Cheap to clone; clones share one queue, so saves stay in order.
+#[derive(Clone, Debug)]
 pub(crate) struct SettingsStore {
-    path: PathBuf,
+    file: Arc<QueuedFile>,
     /// False after a read failed for a reason other than a missing file, so a save
     /// cannot replace a file this run never managed to read.
     writable: bool,
@@ -196,13 +197,13 @@ pub(crate) struct LoadedSettings {
 
 impl SettingsStore {
     pub fn history_path(&self) -> PathBuf {
-        self.path.with_file_name("conversations.sqlite3")
+        self.file.path().with_file_name("conversations.sqlite3")
     }
 
     /// Where Connections saves loaded model catalogs; see
     /// [`CatalogCache`](crate::connections_view::CatalogCache).
     pub fn catalog_cache_path(&self) -> PathBuf {
-        self.path.with_file_name("model-catalogs.json")
+        self.file.path().with_file_name("model-catalogs.json")
     }
 
     pub fn for_user() -> io::Result<Self> {
@@ -211,14 +212,16 @@ impl SettingsStore {
         })?;
 
         Ok(Self {
-            path: PathBuf::from(home).join("Library/Application Support/Halfstep/settings.json"),
+            file: Arc::new(QueuedFile::new(
+                PathBuf::from(home).join("Library/Application Support/Halfstep/settings.json"),
+            )),
             writable: true,
         })
     }
 
     /// Where the original file is kept when some of its settings could not be read.
     pub fn unreadable_path(&self) -> PathBuf {
-        self.path.with_extension("json.unreadable")
+        self.file.path().with_extension("json.unreadable")
     }
 
     /// Reads settings, keeping every field that still parses and validates.
@@ -227,7 +230,7 @@ impl SettingsStore {
     /// number), the original bytes are copied to [`Self::unreadable_path`] before the
     /// salvaged settings are returned, so the next save cannot lose them.
     pub fn load(&mut self) -> io::Result<LoadedSettings> {
-        let bytes = match fs::read(&self.path) {
+        let bytes = match fs::read(self.file.path()) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(LoadedSettings {
@@ -265,23 +268,29 @@ impl SettingsStore {
         })
     }
 
-    pub fn save(&self, settings: &Settings) -> io::Result<()> {
+    /// Checks `settings` and queues them for [`Self::write_queued`].
+    pub fn queue(&self, settings: &Settings) -> io::Result<()> {
         if !self.writable {
             return Err(io::Error::other(
                 "settings.json could not be read, so it is left untouched",
             ));
         }
         settings.validate()?;
-        let bytes = serde_json::to_vec_pretty(settings)?;
-        let parent = self.path.parent().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "settings path has no directory",
-            )
-        })?;
-        fs::create_dir_all(parent)?;
+        self.file.queue(serde_json::to_vec_pretty(settings)?);
 
-        write_replacing(&self.path, bytes)
+        Ok(())
+    }
+
+    /// Writes the newest queued settings; see [`QueuedFile::write_queued`].
+    pub fn write_queued(&self) -> Option<io::Result<()>> {
+        self.file.write_queued()
+    }
+
+    #[cfg(test)]
+    pub fn save(&self, settings: &Settings) -> io::Result<()> {
+        self.queue(settings)?;
+
+        self.write_queued().unwrap_or(Ok(()))
     }
 }
 
@@ -331,9 +340,9 @@ mod tests {
         let process = std::process::id();
 
         SettingsStore {
-            path: std::env::temp_dir().join(format!(
-                "halfstep-settings-{process}-{nonce}-{sequence}/settings.json"
-            )),
+            file: std::sync::Arc::new(crate::files::QueuedFile::new(std::env::temp_dir().join(
+                format!("halfstep-settings-{process}-{nonce}-{sequence}/settings.json"),
+            ))),
             writable: true,
         }
     }
@@ -391,21 +400,23 @@ mod tests {
         store.save(&settings).expect("settings save");
 
         assert_eq!(store.load().expect("settings reload").settings, settings);
-        fs::remove_dir_all(store.path.parent().expect("test directory")).expect("test cleanup");
+        fs::remove_dir_all(store.file.path().parent().expect("test directory"))
+            .expect("test cleanup");
     }
 
     #[test]
     fn settings_saved_with_the_retired_dock_option_still_load() {
         let mut store = test_store();
         store.save(&Settings::default()).expect("create settings");
-        fs::write(&store.path, r#"{"opacity":80,"show_in_dock":false}"#)
+        fs::write(store.file.path(), r#"{"opacity":80,"show_in_dock":false}"#)
             .expect("write legacy settings");
 
         let loaded = store.load().expect("legacy settings load");
 
         assert_eq!(loaded.settings.opacity, 80);
         assert!(loaded.problem.is_none(), "unknown fields are not an error");
-        fs::remove_dir_all(store.path.parent().expect("test directory")).expect("test cleanup");
+        fs::remove_dir_all(store.file.path().parent().expect("test directory"))
+            .expect("test cleanup");
     }
 
     #[test]
@@ -413,7 +424,7 @@ mod tests {
         let mut store = test_store();
         store.save(&Settings::default()).expect("create settings");
         let original = r#"{"instructions":"Answer briefly.","opacity":40,"appearance":"sepia"}"#;
-        fs::write(&store.path, original).expect("write partly invalid settings");
+        fs::write(store.file.path(), original).expect("write partly invalid settings");
 
         let loaded = store.load().expect("salvage settings");
 
@@ -435,7 +446,7 @@ mod tests {
             original
         );
 
-        fs::write(&store.path, "{broken").expect("write malformed settings");
+        fs::write(store.file.path(), "{broken").expect("write malformed settings");
 
         assert_eq!(
             store.load().expect("malformed file").settings,
@@ -451,7 +462,8 @@ mod tests {
             ..Settings::default()
         };
         assert!(store.save(&invalid).is_err());
-        fs::remove_dir_all(store.path.parent().expect("test directory")).expect("test cleanup");
+        fs::remove_dir_all(store.file.path().parent().expect("test directory"))
+            .expect("test cleanup");
     }
 
     #[test]

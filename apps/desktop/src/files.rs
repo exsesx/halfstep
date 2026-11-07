@@ -4,9 +4,58 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, Write as _},
-    path::Path,
-    sync::atomic::{AtomicU64, Ordering},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+/// A file saved off the UI thread. Writes run one at a time, and each writes the
+/// newest queued bytes, so the file always ends with the last save.
+#[derive(Debug)]
+pub(crate) struct QueuedFile {
+    path: PathBuf,
+    queued: Mutex<Option<Vec<u8>>>,
+    writing: Mutex<()>,
+}
+
+impl QueuedFile {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            queued: Mutex::new(None),
+            writing: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Replaces whatever is queued; the next [`Self::write_queued`] writes it.
+    pub(crate) fn queue(&self, bytes: Vec<u8>) {
+        *self.queued.lock().unwrap_or_else(PoisonError::into_inner) = Some(bytes);
+    }
+
+    /// Writes the newest queued bytes once any write already running finishes.
+    /// Returns `None` when an earlier call already wrote them. Blocks, so the UI
+    /// calls it from a background task, or at quit to finish the last save.
+    pub(crate) fn write_queued(&self) -> Option<io::Result<()>> {
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes = self
+            .queued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        let written = match self.path.parent() {
+            Some(parent) => fs::create_dir_all(parent),
+            None => Ok(()),
+        };
+
+        Some(written.and_then(|()| write_replacing(&self.path, bytes)))
+    }
+}
 
 /// Writes `bytes` to a sibling file and syncs it before renaming it over `path`,
 /// so a failed write or a crash leaves an existing file at `path` untouched. The
@@ -49,7 +98,7 @@ pub(crate) fn write_replacing(path: &Path, bytes: impl AsRef<[u8]>) -> io::Resul
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
-    use super::write_replacing;
+    use super::{QueuedFile, write_replacing};
 
     #[test]
     fn replacing_a_file_leaves_no_partial_file() {
@@ -102,6 +151,32 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(occupied.join("kept")).expect("read kept file"),
             "kept"
+        );
+        std::fs::remove_dir_all(&directory).expect("test cleanup");
+    }
+
+    #[test]
+    fn a_queued_file_writes_only_the_newest_save() {
+        let directory = std::env::temp_dir().join(format!(
+            "halfstep-queued-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time after epoch")
+                .as_nanos()
+        ));
+        let file = QueuedFile::new(directory.join("nested/settings.json"));
+
+        file.queue(b"first".to_vec());
+        file.queue(b"second".to_vec());
+        let written = file.write_queued();
+        let again = file.write_queued();
+
+        assert!(matches!(written, Some(Ok(()))), "{written:?}");
+        assert!(again.is_none(), "nothing is left to write");
+        assert_eq!(
+            std::fs::read_to_string(file.path()).expect("read file"),
+            "second"
         );
         std::fs::remove_dir_all(&directory).expect("test cleanup");
     }

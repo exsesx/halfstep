@@ -471,6 +471,10 @@ impl Halfstep {
         .detach();
         cx.on_app_quit(|this, cx| {
             this.commit_instructions(cx);
+            if let Some(Err(error)) = this.settings_store.as_ref().and_then(SettingsStore::write_queued)
+            {
+                eprintln!("Could not save settings while quitting: {error}");
+            }
             if !this.shutdown_finished {
                 this.connections_view
                     .update(cx, |view, cx| view.cancel_pending(cx));
@@ -1186,16 +1190,42 @@ impl Halfstep {
         self.persist_settings(cx);
     }
 
+    /// Queues the settings and writes them on a background thread; quitting writes
+    /// any still waiting.
     fn persist_settings(&mut self, cx: &mut Context<Self>) {
-        self.settings_error = match &self.settings_store {
-            Some(store) => store.save(&self.settings).err().map(|error| {
-                format!("Could not save settings: {error}. Changes apply until you quit.")
-            }),
-            None => Some(
+        fn unsaved(error: &std::io::Error) -> String {
+            format!("Could not save settings: {error}. Changes apply until you quit.")
+        }
+
+        let Some(store) = self.settings_store.clone() else {
+            self.settings_error = Some(
                 "Settings cannot be saved because the home directory is unavailable.".to_owned(),
-            ),
+            );
+            cx.notify();
+
+            return;
         };
-        cx.notify();
+        if let Err(error) = store.queue(&self.settings) {
+            self.settings_error = Some(unsaved(&error));
+            cx.notify();
+
+            return;
+        }
+
+        cx.spawn(async move |view, cx| {
+            let written = cx
+                .background_spawn(async move { store.write_queued() })
+                .await;
+            // None: another task already wrote these settings and reports the result.
+            let Some(written) = written else {
+                return;
+            };
+            let _ = view.update(cx, |this, cx| {
+                this.settings_error = written.err().map(|error| unsaved(&error));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Shows Settings, on `tab` or else the tab last used, and opens the panel.
