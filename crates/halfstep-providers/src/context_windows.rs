@@ -1,7 +1,7 @@
 //! Model input limits from Rig's built-in catalog, used to size each conversation's context.
 
 use halfstep_core::{ModelSelection, Provider};
-use rig_core::catalog::Catalog;
+use rig_core::catalog::{Catalog, Resolved};
 
 /// The most input tokens `selection` accepts in one request, when the catalog lists it.
 ///
@@ -10,15 +10,7 @@ use rig_core::catalog::Catalog;
 /// snapshots of a listed model resolve to that model.
 #[must_use]
 pub fn context_window(selection: &ModelSelection) -> Option<usize> {
-    let resolved = Catalog::builtin()
-        .resolve(&format!(
-            "{}/{}",
-            vendor(selection.provider),
-            selection.model
-        ))
-        .ok()?;
-
-    resolved
+    catalog_entry(selection)?
         .spec
         .input_limit()
         .and_then(|tokens| usize::try_from(tokens).ok())
@@ -26,20 +18,25 @@ pub fn context_window(selection: &ModelSelection) -> Option<usize> {
 
 /// The most output tokens `selection` can write in one reply, when the catalog lists it.
 pub(crate) fn output_limit(selection: &ModelSelection) -> Option<u64> {
+    catalog_entry(selection)?
+        .spec
+        .max_output_tokens
+        .map(u64::from)
+}
+
+/// `selection`'s catalog entry, found under its connection's name in the catalog.
+pub(crate) fn catalog_entry(selection: &ModelSelection) -> Option<Resolved<'static>> {
     Catalog::builtin()
         .resolve(&format!(
             "{}/{}",
             vendor(selection.provider),
             selection.model
         ))
-        .ok()?
-        .spec
-        .max_output_tokens
-        .map(u64::from)
+        .ok()
 }
 
 /// The catalog's name for `provider`'s connection.
-pub(crate) fn vendor(provider: Provider) -> &'static str {
+fn vendor(provider: Provider) -> &'static str {
     match provider {
         Provider::ChatGpt => "chatgpt",
         Provider::OpenAi => "openai",

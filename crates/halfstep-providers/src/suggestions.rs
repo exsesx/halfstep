@@ -5,7 +5,7 @@
 //! allows. It never moves to another connection or account.
 
 use halfstep_core::{BackendError, ChatRequest, ModelSelection, Provider};
-use rig_core::catalog::{Catalog, ReasoningSupport};
+use rig_core::catalog::ReasoningSupport;
 use rig_core::completion::CompletionRequest;
 use rig_core::completion::options::{Effort, Reasoning};
 use serde_json::{Value, json};
@@ -85,13 +85,7 @@ fn lightest_reasoning(selection: &ModelSelection) -> Option<Reasoning> {
         Effort::Max,
     ];
 
-    let resolved = Catalog::builtin()
-        .resolve(&format!(
-            "{}/{}",
-            crate::context_windows::vendor(selection.provider),
-            selection.model
-        ))
-        .ok()?;
+    let resolved = crate::context_windows::catalog_entry(selection)?;
     let ReasoningSupport::Listed {
         levels,
         can_disable,
@@ -124,6 +118,8 @@ fn responses_effort(reasoning: Reasoning) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use rig_core::catalog::Catalog;
+
     use super::*;
 
     fn selection(provider: Provider, model: &str) -> ModelSelection {

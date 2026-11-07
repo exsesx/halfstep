@@ -8,14 +8,14 @@ use halfstep_core::{
     BackendError, ChatRequest, FailureKind, ModelSelection, Provider, ProviderCode, RequestPurpose,
     Speed,
 };
-use rig_core::catalog::Catalog;
 use serde_json::{Map, Value};
 
 /// Claude models whose fast mode is a research preview behind a waitlist or due to
 /// be removed, so most keys get an error. Claude Opus 5.5's is generally available.
 const PREVIEW_ONLY: [&str; 2] = ["claude-opus-5", "claude-opus-4-8"];
 
-/// Whether `selection` offers fast mode on its connection.
+/// Whether the catalog lists fast mode for `selection` on its connection, leaving
+/// out research previews. It does not check the account's entitlement.
 #[must_use]
 pub fn supports_fast_mode(selection: &ModelSelection) -> bool {
     fast_fields(selection).is_some()
@@ -54,13 +54,7 @@ pub(crate) fn explain_rejection(request: &ChatRequest, error: BackendError) -> B
 }
 
 fn fast_fields(selection: &ModelSelection) -> Option<Map<String, Value>> {
-    let resolved = Catalog::builtin()
-        .resolve(&format!(
-            "{}/{}",
-            crate::context_windows::vendor(selection.provider),
-            selection.model
-        ))
-        .ok()?;
+    let resolved = crate::context_windows::catalog_entry(selection)?;
 
     // The catalog id, so a dated snapshot of a preview model is left out too.
     if selection.provider == Provider::Anthropic
