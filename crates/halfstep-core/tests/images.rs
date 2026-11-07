@@ -551,3 +551,91 @@ async fn image_context_limit_summarizes_earlier_images_and_keeps_them_saved() {
     assert!(finished.last_error.is_none());
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_withdrawn_queued_input_leaves_no_text_or_image_in_storage_or_export() {
+    let database = TestDb::new();
+    let (backend, requests) = backend();
+    let engine = ChatEngine::open(&database.0, backend.clone(), &Handle::current())
+        .await
+        .unwrap();
+    let session = engine.create_session("Withdrawal".into()).await.unwrap();
+    let image = png(4, 4, 201);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&image.data);
+
+    engine
+        .submit(
+            session.id,
+            "Kept question".into(),
+            InputMode::Queue,
+            selection(),
+        )
+        .await
+        .unwrap();
+    let running = attempt(&requests).await;
+    let queued = engine
+        .submit_with_images(
+            session.id,
+            "first-secret-draft".into(),
+            InputMode::Queue,
+            selection(),
+            vec![image],
+        )
+        .await
+        .unwrap();
+    engine
+        .edit_pending(session.id, queued.message_id, "second-secret-draft".into())
+        .await
+        .unwrap();
+    let withdrawn = engine
+        .remove_queued(session.id, queued.message_id)
+        .await
+        .unwrap();
+
+    let export = engine.export_session(session.id).await.unwrap();
+    assert!(!export.contains("secret-draft"), "{export}");
+    assert!(!export.contains(&encoded));
+    let rows: i64 = database
+        .connect()
+        .query_row(
+            "SELECT COUNT(*) FROM images WHERE session_id = ?1",
+            [session.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0, "the withdrawn input's image rows are deleted");
+
+    let export: serde_json::Value = serde_json::from_str(&export).unwrap();
+    let withdrawals: Vec<&str> = export["journal"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["withdrawn"] == true)
+        .map(|event| event["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(withdrawals, ["accepted", "edited"]);
+    assert!(
+        withdrawn
+            .messages
+            .iter()
+            .all(|message| message.id != queued.message_id)
+    );
+
+    drop(running);
+    engine.shutdown().await.unwrap();
+
+    let reopened = ChatEngine::open(&database.0, backend, &Handle::current())
+        .await
+        .unwrap();
+    let recovered = reopened.session(session.id).await.unwrap();
+    reopened.shutdown().await.unwrap();
+
+    assert_eq!(recovered.messages[0].content, "Kept question");
+    assert!(
+        recovered
+            .messages
+            .iter()
+            .all(|message| message.id != queued.message_id)
+    );
+    assert_eq!(recovered.pending.len(), 1, "only the kept question waits");
+}

@@ -5,8 +5,8 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ChatError, ImageAttachment, ImageId, ImageInput, Role, RunId, SessionId, SessionSnapshot,
-    SessionSummary,
+    ChatError, ImageAttachment, ImageId, ImageInput, Message, Role, RunId, SessionId,
+    SessionSnapshot, SessionSummary,
 };
 
 /// The schema this build writes. Older versions migrate forward; newer ones are rejected.
@@ -239,35 +239,8 @@ impl Store {
             ));
         }
 
-        let snapshot = serde_json::to_string(session)?;
-        let payload = serde_json::to_string(event)?;
         let transaction = self.connection.transaction()?;
-        transaction.execute(
-            "INSERT INTO sessions
-             (id, updated_at_ms, snapshot, title, paused, pending_count, message_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(id) DO UPDATE SET updated_at_ms = excluded.updated_at_ms,
-             snapshot = excluded.snapshot, title = excluded.title, paused = excluded.paused,
-             pending_count = excluded.pending_count, message_count = excluded.message_count",
-            params![
-                session.id.to_string(),
-                i64::try_from(session.updated_at_ms).unwrap_or(i64::MAX),
-                snapshot,
-                session.title,
-                session.paused,
-                i64::try_from(session.pending.len()).unwrap_or(i64::MAX),
-                i64::try_from(session.messages.len()).unwrap_or(i64::MAX),
-            ],
-        )?;
-        transaction.execute(
-            "INSERT INTO events (session_id, payload) VALUES (?1, ?2)",
-            params![session.id.to_string(), payload],
-        )?;
-        // The snapshot already contains every earlier delta, so it absorbs them.
-        transaction.execute(
-            "UPDATE sessions SET projected_sequence = ?2 WHERE id = ?1",
-            params![session.id.to_string(), transaction.last_insert_rowid()],
-        )?;
+        write_snapshot(&transaction, session, event)?;
 
         for (descriptor, image) in descriptors.iter().zip(images) {
             transaction.execute(
@@ -281,6 +254,47 @@ impl Store {
             )?;
         }
 
+        transaction.commit()?;
+
+        Ok(())
+    }
+
+    /// Commits a snapshot without the withdrawn `message`, deleting its images and
+    /// blanking its text in the journal so no export can contain it.
+    ///
+    /// Only output deltas are ever replayed, so the redacted events keep their shape
+    /// purely as a record that the input was accepted and withdrawn.
+    pub(crate) fn withdraw(
+        &mut self,
+        session: &SessionSnapshot,
+        event: &impl Serialize,
+        message: &Message,
+    ) -> Result<(), ChatError> {
+        let session_id = session.id.to_string();
+        let message_id = message.id.to_string();
+        let transaction = self.connection.transaction()?;
+        write_snapshot(&transaction, session, event)?;
+
+        for image in &message.images {
+            transaction.execute(
+                "DELETE FROM images WHERE session_id = ?1 AND id = ?2",
+                params![session_id, image.id.to_string()],
+            )?;
+        }
+
+        transaction.execute(
+            "UPDATE events SET payload = json_set(json_remove(payload, '$.message.images'),
+                 '$.message.content', '', '$.withdrawn', json('true'))
+             WHERE session_id = ?1 AND json_extract(payload, '$.kind') = 'accepted'
+             AND json_extract(payload, '$.message.id') = ?2",
+            params![session_id, message_id],
+        )?;
+        transaction.execute(
+            "UPDATE events SET payload = json_set(payload, '$.content', '', '$.withdrawn', json('true'))
+             WHERE session_id = ?1 AND json_extract(payload, '$.kind') = 'edited'
+             AND json_extract(payload, '$.message_id') = ?2",
+            params![session_id, message_id],
+        )?;
         transaction.commit()?;
 
         Ok(())
@@ -365,6 +379,44 @@ impl Store {
             images,
         })?)
     }
+}
+
+/// Upserts the snapshot and its picker columns, journals `event`, and moves the
+/// watermark past it, since the snapshot already contains every earlier delta.
+fn write_snapshot(
+    transaction: &Transaction<'_>,
+    session: &SessionSnapshot,
+    event: &impl Serialize,
+) -> Result<(), ChatError> {
+    let snapshot = serde_json::to_string(session)?;
+    let payload = serde_json::to_string(event)?;
+    transaction.execute(
+        "INSERT INTO sessions
+         (id, updated_at_ms, snapshot, title, paused, pending_count, message_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(id) DO UPDATE SET updated_at_ms = excluded.updated_at_ms,
+         snapshot = excluded.snapshot, title = excluded.title, paused = excluded.paused,
+         pending_count = excluded.pending_count, message_count = excluded.message_count",
+        params![
+            session.id.to_string(),
+            i64::try_from(session.updated_at_ms).unwrap_or(i64::MAX),
+            snapshot,
+            session.title,
+            session.paused,
+            i64::try_from(session.pending.len()).unwrap_or(i64::MAX),
+            i64::try_from(session.messages.len()).unwrap_or(i64::MAX),
+        ],
+    )?;
+    transaction.execute(
+        "INSERT INTO events (session_id, payload) VALUES (?1, ?2)",
+        params![session.id.to_string(), payload],
+    )?;
+    transaction.execute(
+        "UPDATE sessions SET projected_sequence = ?2 WHERE id = ?1",
+        params![session.id.to_string(), transaction.last_insert_rowid()],
+    )?;
+
+    Ok(())
 }
 
 fn schema_version(connection: &Connection) -> Result<i64, ChatError> {

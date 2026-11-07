@@ -49,7 +49,8 @@
 //! the stored transcript, so a queued message reads after the replies it waited for.
 //!
 //! Queued inputs can be steered now, withdrawn, edited in place, or held while the user
-//! edits them. A held input stops dispatch at that point until it is saved, removed,
+//! edits them. Withdrawing deletes the input's images and blanks its text in every
+//! journal record, so exports keep only that it was accepted and withdrawn. A held input stops dispatch at that point until it is saved, removed,
 //! or released; holds live only in the worker, so a restart releases them.
 //!
 //! Stop and provider failure leave the unfinished inputs queued and the conversation
@@ -97,13 +98,16 @@
 //! # Storage and recovery
 //!
 //! SQLite (schema version 5, WAL, `synchronous=FULL`, foreign keys) stores session
-//! snapshots, an append-only journal, and image blobs in their own table. Session rows
+//! snapshots, a journal that only withdrawal rewrites, and image blobs in their own table. Session rows
 //! keep picker columns, so listing never decodes transcripts. Migration from versions
 //! 0 to 4 runs in one transaction and is one-way; a newer schema is rejected before any
 //! change. Streaming text is checkpointed every 500 ms as `output_delta` journal rows; a
 //! full snapshot advances a watermark that absorbs earlier deltas, so loading replays
 //! each delta once. A crash can lose text received since the last checkpoint, never an
-//! acknowledged input.
+//! acknowledged input. A failed write instead stops the run, reports
+//! [`EngineEvent::StorageFailed`], and keeps the conversation's interrupted, paused
+//! state in memory; the next change to that conversation, its export, or shutdown writes
+//! it first, and shutdown returns the error while it still cannot.
 //!
 //! Recovery visits only conversations with pending inputs or unprojected output, marks
 //! running attempts interrupted, keeps partial text, and pauses. Nothing restarts

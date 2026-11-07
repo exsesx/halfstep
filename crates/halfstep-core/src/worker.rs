@@ -153,6 +153,7 @@ impl ChatEngine {
                     instructions: String::new(),
                     fast_models: Vec::new(),
                     titles: HashMap::new(),
+                    unsaved: HashMap::new(),
                 };
                 worker.recover()?;
 
@@ -340,7 +341,9 @@ impl ChatEngine {
             .await
     }
 
-    /// Withdraws a queued input that no run has started answering, removing it from history.
+    /// Withdraws a queued input that no run has started answering, removing it from
+    /// history: its images are deleted and its text is blanked in the journal, so no
+    /// later export contains it.
     ///
     /// # Errors
     /// Returns not-queued, not found, storage, or closed-worker errors.
@@ -586,6 +589,15 @@ struct Worker {
     fast_models: Vec<ModelSelection>,
     /// At most one title request per conversation.
     titles: HashMap<SessionId, Titling>,
+    /// Conversations whose latest state the store refused, written again before
+    /// anything else changes them.
+    unsaved: HashMap<SessionId, Unsaved>,
+}
+
+/// A snapshot that failed to commit, with the journal event that describes it.
+struct Unsaved {
+    session: SessionSnapshot,
+    event: serde_json::Value,
 }
 
 impl Worker {
@@ -695,6 +707,7 @@ impl Worker {
 
                     if result.is_ok() {
                         self.held.remove(&id);
+                        self.unsaved.remove(&id);
 
                         if let Some(titling) = self.titles.remove(&id) {
                             titling.task.abort();
@@ -719,7 +732,10 @@ impl Worker {
                     respond(reply, result);
                 }
                 Command::Export(id, reply) => {
-                    let result = self.checkpoint().and_then(|()| self.store.export(id));
+                    let result = self
+                        .checkpoint()
+                        .and_then(|()| self.save_unsaved(id))
+                        .and_then(|()| self.store.export(id));
                     respond(reply, result);
                 }
                 Command::Subscribe(reply) => {
@@ -752,7 +768,7 @@ impl Worker {
                 Command::Rename(id, title, reply) => respond(reply, self.rename(id, &title)),
                 Command::Titled(id, result) => self.titled(id, result),
                 Command::Shutdown(reply) => {
-                    let result = self.stop_active();
+                    let result = self.stop_active().and_then(|()| self.save_all_unsaved());
                     self.commands.close();
 
                     return Some((reply, result));
@@ -765,7 +781,7 @@ impl Worker {
             }
         }
 
-        if let Err(error) = self.stop_active() {
+        if let Err(error) = self.stop_active().and_then(|()| self.save_all_unsaved()) {
             self.storage_failed(error);
         }
 
@@ -794,6 +810,10 @@ impl Worker {
             return Ok(active.session.clone());
         }
 
+        if let Some(unsaved) = self.unsaved.get(&id) {
+            return Ok(unsaved.session.clone());
+        }
+
         self.store.load(id)
     }
 
@@ -812,9 +832,17 @@ impl Worker {
         descriptors: &[ImageAttachment],
         images: &[ImageInput],
     ) -> Result<(), ChatError> {
+        // `session` builds on the unsaved state, so the journal records that first.
+        self.save_unsaved(session.id)?;
         self.store
             .commit_with_images(session, &event, descriptors, images)?;
+        self.committed(session);
 
+        Ok(())
+    }
+
+    /// Brings an active run and subscribers up to a snapshot just committed.
+    fn committed(&mut self, session: &SessionSnapshot) {
         if let Some(active) = self
             .active
             .as_mut()
@@ -830,6 +858,46 @@ impl Worker {
         }
 
         self.publish(EngineEvent::SessionChanged(session.clone()));
+    }
+
+    /// Commits a run's final state, or keeps it in memory when the store refuses it.
+    ///
+    /// The run is already over, so nothing else holds its reply. A kept state pauses
+    /// any remaining queue, as recovery does, so only an explicit Resume continues.
+    fn commit_or_keep(
+        &mut self,
+        mut session: SessionSnapshot,
+        event: serde_json::Value,
+    ) -> Result<(), ChatError> {
+        let Err(error) = self.commit(&session, event.clone()) else {
+            return Ok(());
+        };
+
+        session.paused |= !session.pending.is_empty();
+        self.publish(EngineEvent::SessionChanged(session.clone()));
+        self.unsaved.insert(session.id, Unsaved { session, event });
+
+        Err(error)
+    }
+
+    /// Writes a state the store refused earlier, if this conversation has one.
+    fn save_unsaved(&mut self, id: SessionId) -> Result<(), ChatError> {
+        let Some(unsaved) = self.unsaved.get(&id) else {
+            return Ok(());
+        };
+
+        self.store.commit(&unsaved.session, &unsaved.event)?;
+        self.unsaved.remove(&id);
+
+        Ok(())
+    }
+
+    fn save_all_unsaved(&mut self) -> Result<(), ChatError> {
+        let ids: Vec<SessionId> = self.unsaved.keys().copied().collect();
+
+        for id in ids {
+            self.save_unsaved(id)?;
+        }
 
         Ok(())
     }
@@ -1064,13 +1132,27 @@ impl Worker {
             return Err(ChatError::NotQueued);
         };
 
+        let Some(position) = session
+            .messages
+            .iter()
+            .position(|message| message.id == target)
+        else {
+            return Err(ChatError::Inconsistent("a queued input has no message"));
+        };
+
         session.pending.remove(index);
-        session.messages.retain(|message| message.id != target);
+        let message = session.messages.remove(position);
         if session.steered_through == Some(target) {
             session.steered_through = None;
         }
         session.updated_at_ms = now_ms();
-        self.commit(&session, json!({"kind": "dequeued", "message_id": target}))?;
+        self.save_unsaved(id)?;
+        self.store.withdraw(
+            &session,
+            &json!({"kind": "dequeued", "message_id": target}),
+            &message,
+        )?;
+        self.committed(&session);
         self.release(id, target)?;
 
         self.load(id)
@@ -1503,8 +1585,8 @@ impl Worker {
             session.last_error = Some(message.clone());
             session.last_failure = Some(failure);
 
-            return self.commit(
-                &session,
+            return self.commit_or_keep(
+                session,
                 json!({"kind": "compaction_failed", "error": message, "failure": failure}),
             );
         }
@@ -1520,7 +1602,7 @@ impl Worker {
         let event = json!({"kind": "compacted", "compaction": &record});
         session.compactions.push(record);
         let id = session.id;
-        self.commit(&session, event)?;
+        self.commit_or_keep(session, event)?;
 
         self.start(id, after)
     }
@@ -1536,7 +1618,7 @@ impl Worker {
         session.paused = true;
         session.updated_at_ms = now_ms();
 
-        self.commit(&session, json!({"kind": "compaction_stopped"}))
+        self.commit_or_keep(session, json!({"kind": "compaction_stopped"}))
     }
 
     fn update(&mut self, run_id: RunId, update: ProviderUpdate) -> Result<(), ChatError> {
@@ -1700,8 +1782,8 @@ impl Worker {
         active.session.last_error.clone_from(&error);
         active.session.last_failure = failure;
         active.session.updated_at_ms = now_ms();
-        self.commit(
-            &active.session,
+        self.commit_or_keep(
+            active.session,
             json!({"kind": "run_finished", "run_id": active.run_id, "status": status, "error": error, "failure": failure, "message": message}),
         )
     }
@@ -1838,10 +1920,10 @@ impl Worker {
         Ok(session)
     }
 
+    /// Stops a run whose output can no longer be saved, keeping its reply in memory.
     fn storage_failed(&mut self, error: ChatError) {
-        if let Some(active) = self.active.take() {
-            active.task.abort();
-        }
+        // A failed write here was kept as unsaved state; `error` already reports it.
+        let _ = self.finish(RunStatus::Interrupted, None);
 
         self.publish(EngineEvent::StorageFailed(error.to_string()));
     }
@@ -2124,6 +2206,7 @@ mod tests {
             instructions: String::new(),
             fast_models: Vec::new(),
             titles: HashMap::new(),
+            unsaved: HashMap::new(),
         };
         let (sender, events) = async_channel::bounded(SUBSCRIBER_BACKLOG);
         worker.subscribers.push((sender, events.clone()));
@@ -2161,6 +2244,7 @@ mod tests {
             instructions: String::new(),
             fast_models: Vec::new(),
             titles: HashMap::new(),
+            unsaved: HashMap::new(),
         };
         let session = SessionSnapshot::new("private-session-marker".into(), now_ms());
         worker
