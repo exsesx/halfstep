@@ -6,8 +6,8 @@ use gpui_kit::component::{
     Sizable,
     input::{InputEvent, Textarea, TextareaState},
 };
-use gpui_kit::{AnyElement, Context, Entity, Subscription, Window, prelude::*};
-use halfstep_core::SessionId;
+use gpui_kit::{AnyElement, App, Context, Entity, Subscription, Window, prelude::*};
+use halfstep_core::{ChatError, SessionId};
 
 use super::{ChatView, Screen};
 use crate::appearance::UiMetrics;
@@ -63,11 +63,9 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Saves the field when it differs from the conversation's chat context.
-    fn save_chat_context(&mut self, cx: &mut Context<Self>) {
-        let (Some(engine), Some(id)) = (self.engine.clone(), self.chat_context.session) else {
-            return;
-        };
+    /// The field's text when it differs from the conversation's chat context.
+    fn unsaved_chat_context(&self, cx: &App) -> Option<(SessionId, String)> {
+        let id = self.chat_context.session?;
         let text = self.chat_context.input.read(cx).value().trim().to_owned();
         let saved = self
             .snapshot
@@ -76,9 +74,15 @@ impl ChatView {
             .and_then(|session| session.chat_context.as_deref())
             .unwrap_or_default();
 
-        if text == saved {
+        (text != saved).then_some((id, text))
+    }
+
+    /// Saves the field when it differs from the conversation's chat context.
+    fn save_chat_context(&mut self, cx: &mut Context<Self>) {
+        let (Some(engine), Some((id, text))) = (self.engine.clone(), self.unsaved_chat_context(cx))
+        else {
             return;
-        }
+        };
 
         // The saved conversation arrives as an engine event, like other changes.
         cx.spawn(async move |view, cx| {
@@ -90,6 +94,37 @@ impl ChatView {
             }
         })
         .detach();
+    }
+
+    /// Stops the engine for quitting. Quitting does not blur the field, so its edit
+    /// is saved first. `close` closes even when saving fails; otherwise a failure
+    /// keeps the engine open so quitting again can still save.
+    pub(crate) fn stop_engine(
+        &self,
+        close: bool,
+        cx: &App,
+    ) -> impl Future<Output = Result<(), ChatError>> + use<> {
+        let engine = self.engine.clone();
+        let edit = self.unsaved_chat_context(cx);
+
+        async move {
+            let Some(engine) = engine else {
+                return Ok(());
+            };
+            let saved = match edit {
+                Some((id, text)) => engine.set_chat_context(id, Some(text)).await.map(drop),
+                None => Ok(()),
+            };
+
+            if close {
+                let closed = engine.close().await;
+
+                return saved.and(closed);
+            }
+            saved?;
+
+            engine.shutdown().await
+        }
     }
 
     pub(super) fn render_chat_context(

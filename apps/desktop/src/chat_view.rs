@@ -520,10 +520,6 @@ impl ChatView {
         }
     }
 
-    pub(crate) fn engine(&self) -> Option<ChatEngine> {
-        self.engine.clone()
-    }
-
     pub(crate) fn pause_for_connection_change(
         &mut self,
         reply: async_channel::Sender<Result<(), String>>,

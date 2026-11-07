@@ -474,15 +474,12 @@ impl Halfstep {
             if !this.shutdown_finished {
                 this.connections_view
                     .update(cx, |view, cx| view.cancel_pending(cx));
-                let engine = this.chat.read(cx).engine();
+                let stop = this.chat.read(cx).stop_engine(true, cx);
                 let connections = this.connections.clone();
                 // GPUI invokes this body before its 200 ms async-hook deadline. The
                 // committed OS quit must wait for independent Tokio/Keychain work.
                 let result = this.runtime.block_on(async move {
-                    let result = match engine {
-                        Some(engine) => engine.close().await,
-                        None => Ok(()),
-                    };
+                    let result = stop.await;
                     settle_credentials(&connections).await;
 
                     result
@@ -1261,16 +1258,12 @@ impl Halfstep {
         self.quitting = true;
         self.connections_view
             .update(cx, |view, cx| view.cancel_pending(cx));
-        let engine = self.chat.read(cx).engine();
+        let quit_anyway = self.quit_save_failed;
+        let stop = self.chat.read(cx).stop_engine(quit_anyway, cx);
         let connections = self.connections.clone();
         let runtime = self.runtime.clone();
-        let quit_anyway = self.quit_save_failed;
         self.quit_task = Some(cx.spawn(async move |view, cx| {
-            let result = match engine {
-                Some(engine) if quit_anyway => engine.close().await,
-                Some(engine) => engine.shutdown().await,
-                None => Ok(()),
-            };
+            let result = stop.await;
             // On the Tokio runtime, whose timer the time limit needs.
             let _ = runtime
                 .spawn(async move { settle_credentials(&connections).await })
