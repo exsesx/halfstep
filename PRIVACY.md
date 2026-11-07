@@ -16,6 +16,8 @@ Local storage does not make cloud inference local or end-to-end encrypted.
   credentials. Settings and conversation storage do not contain these credentials.
 - Appearance, behavior, selected account/model identifiers, and your standing
   instructions are stored in `settings.json` beside the conversation database.
+- Loaded model lists, each with the account it came from but no credentials, are
+  kept in `model-catalogs.json` there, so the model menu fills before a refresh.
 - Copy and export actions put the chosen text, Markdown or JSON on the system
   clipboard. Other clipboard tools may retain it independently of Halfstep. Export's
   Save writes one file, only where you choose in the macOS save panel.

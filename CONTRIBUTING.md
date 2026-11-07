@@ -47,4 +47,4 @@ For a release, update the workspace version, run the checks, and review the deve
 
 The GitHub workflow runs the same checks on a macOS 15 Apple Silicon runner. Outside pull requests it then selects Xcode 26, which Icon Composer assets need, packages the development app, and uploads a zip plus generated notes. Main branch builds contain an unreleased preview; version tag builds contain that release's notes. The workflow does not publish GitHub releases or commit generated files.
 
-An uploaded build is a development artifact. Validate screen capture permissions, window selection, and the visible app behavior on a real Mac when changing those paths. Automated tests cannot establish that system permission dialogs or ScreenCaptureKit sessions behave correctly.
+An uploaded build is a development artifact. Validate screen capture permissions, the captured display, and the visible app behavior on a real Mac when changing those paths. Automated tests cannot establish that system permission dialogs or ScreenCaptureKit sessions behave correctly.
