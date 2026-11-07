@@ -84,7 +84,25 @@ mod tests {
         );
 
         assert!(write_replacing(&directory.join("missing/chat.json"), "new").is_err());
-        assert_eq!(std::fs::read_to_string(&path).expect("read file"), "new");
+
+        let occupied = directory.join("occupied");
+        std::fs::create_dir(&occupied).expect("create occupied path");
+        std::fs::write(occupied.join("kept"), "kept").expect("fill occupied path");
+        assert!(
+            write_replacing(&occupied, "new").is_err(),
+            "a file cannot replace a non-empty directory"
+        );
+        assert_eq!(
+            std::fs::read_dir(&directory)
+                .expect("list directory")
+                .count(),
+            2,
+            "the failed write leaves no partial file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(occupied.join("kept")).expect("read kept file"),
+            "kept"
+        );
         std::fs::remove_dir_all(&directory).expect("test cleanup");
     }
 }
