@@ -22,6 +22,9 @@ pub(super) struct ChatContextEditor {
     input: Entity<TextareaState>,
     /// The conversation whose context the field holds.
     session: Option<SessionId>,
+    /// That conversation's context as last loaded or saved, so an edit already saved
+    /// is not sent again after the conversation changes or is deleted.
+    saved: String,
     _events: Subscription,
 }
 
@@ -41,6 +44,7 @@ impl ChatContextEditor {
         Self {
             input,
             session: None,
+            saved: String::new(),
             _events: events,
         }
     }
@@ -55,6 +59,7 @@ impl ChatView {
         let text = session.chat_context.clone().unwrap_or_default();
 
         self.chat_context.session = Some(session.id);
+        self.chat_context.saved = text.trim().to_owned();
         self.stop_dictation(cx);
         self.chat_context
             .input
@@ -63,18 +68,12 @@ impl ChatView {
         cx.notify();
     }
 
-    /// The field's text when it differs from the conversation's chat context.
+    /// The field's text when it differs from what was last loaded or saved.
     fn unsaved_chat_context(&self, cx: &App) -> Option<(SessionId, String)> {
         let id = self.chat_context.session?;
         let text = self.chat_context.input.read(cx).value().trim().to_owned();
-        let saved = self
-            .snapshot
-            .as_ref()
-            .filter(|session| session.id == id)
-            .and_then(|session| session.chat_context.as_deref())
-            .unwrap_or_default();
 
-        (text != saved).then_some((id, text))
+        (text != self.chat_context.saved).then_some((id, text))
     }
 
     /// Saves the field when it differs from the conversation's chat context.
@@ -86,12 +85,17 @@ impl ChatView {
 
         // The saved conversation arrives as an engine event, like other changes.
         cx.spawn(async move |view, cx| {
-            if let Err(error) = engine.set_chat_context(id, Some(text)).await {
-                let _ = view.update(cx, |this, cx| {
-                    this.error = Some(error.to_string());
-                    cx.notify();
-                });
-            }
+            let result = engine.set_chat_context(id, Some(text.clone())).await;
+            let _ = view.update(cx, |this, cx| {
+                match result {
+                    Ok(_) if this.chat_context.session == Some(id) => {
+                        this.chat_context.saved = text;
+                    }
+                    Ok(_) => {}
+                    Err(error) => this.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -218,6 +222,23 @@ mod tests {
                 chat.chat_context.input.read(cx).value().as_ref(),
                 "Postgres 17 migration"
             );
+        });
+
+        // Leaving and deleting the conversation leaves nothing to save at quit.
+        window_cx.update(|_, cx| view.update(cx, |chat, _| chat.snapshot = None));
+        window_cx.update(|_, cx| assert!(view.read(cx).unsaved_chat_context(cx).is_none()));
+
+        window_cx.update(|window, cx| {
+            view.update(cx, |chat, cx| {
+                chat.chat_context
+                    .input
+                    .update(cx, |input, cx| input.set_value("Edited", window, cx));
+            });
+        });
+        window_cx.update(|_, cx| {
+            let unsaved = view.read(cx).unsaved_chat_context(cx);
+
+            assert_eq!(unsaved.map(|(_, text)| text).as_deref(), Some("Edited"));
         });
     }
 }
