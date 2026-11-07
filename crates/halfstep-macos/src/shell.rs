@@ -32,19 +32,19 @@ use objc2_foundation::{
 };
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle};
 
-// Menu actions are infrequent; this bounds queued clicks while the UI is busy.
+/// Menu actions are infrequent; this bounds queued clicks while the UI is busy.
 const MENU_ACTION_CAPACITY: usize = 16;
-// Menu bar artwork is rendered at 2x but displayed at the standard 18-point size.
+/// Menu bar artwork is rendered at 2x but displayed at the standard 18-point size.
 const MENU_ICON_POINTS: f64 = 18.0;
 const MENU_ICON_PIXELS: u16 = 36;
-// The same vector mark the panel header uses; the menu icon is derived from it.
+/// The same vector mark the panel header uses; the menu icon is derived from it.
 const MARK_SVG: &[u8] = include_bytes!("../../../assets/brand/halfstep-mark-mono.svg");
-// A presentation change's fade: long enough to read as one surface, short enough
-// that opening never waits on it.
+/// A presentation change's fade: long enough to read as one surface, short enough
+/// that opening never waits on it.
 const PANEL_FADE_SECONDS: f64 = 0.18;
 
-// Whether Halfstep's windows ask other processes not to capture them. Windows
-// created later, such as the permission guide card, read it when they open.
+/// Whether Halfstep's windows ask other processes not to capture them. Windows
+/// created later, such as the permission guide card, read it when they open.
 static HIDDEN_FROM_SCREEN_SHARING: AtomicBool = AtomicBool::new(true);
 
 /// The two visible forms of the same conversation panel.

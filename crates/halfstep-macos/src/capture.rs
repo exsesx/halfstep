@@ -8,7 +8,7 @@ pub struct CaptureMetadata {
     pub width: usize,
     /// Encoded JPEG height in pixels.
     pub height: usize,
-    /// Core Graphics identifier of the main display selected for this capture.
+    /// Core Graphics identifier of the display this capture shows.
     pub display_id: u32,
     /// Local time when ScreenCaptureKit delivered the image, not its presentation timestamp.
     pub captured_at: SystemTime,
@@ -16,7 +16,7 @@ pub struct CaptureMetadata {
     pub excluded_application_pid: u32,
 }
 
-/// One main-display screenshot, encoded in memory with Halfstep's windows excluded.
+/// One display screenshot, encoded in memory with Halfstep's windows excluded.
 ///
 /// The JPEG has a maximum edge of 2576 pixels and contains at most 5 MiB.
 /// This owned result may cross executor threads. Debug output omits image bytes.
@@ -46,7 +46,7 @@ pub enum CaptureError {
     UnsupportedPlatform,
     /// macOS declined Screen Recording access.
     PermissionDenied,
-    /// The main display was absent from the shareable content returned by macOS.
+    /// The requested display was absent from the shareable content returned by macOS.
     DisplayUnavailable,
     /// The current application could not be identified for exclusion.
     ApplicationUnavailable,
@@ -79,7 +79,7 @@ impl fmt::Display for CaptureError {
             Self::PermissionDenied => formatter.write_str(
                 "screen recording permission denied; enable Halfstep in System Settings > Privacy & Security > Screen & System Audio Recording, then retry",
             ),
-            Self::DisplayUnavailable => formatter.write_str("main display is unavailable for capture"),
+            Self::DisplayUnavailable => formatter.write_str("display is unavailable for capture"),
             Self::ApplicationUnavailable => formatter.write_str(
                 "cannot identify Halfstep for exclusion; keep its window open and retry",
             ),
