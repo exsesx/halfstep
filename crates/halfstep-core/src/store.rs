@@ -441,8 +441,9 @@ fn schema_version(connection: &Connection) -> Result<i64, ChatError> {
 /// Brings any older schema to [`SCHEMA_VERSION`] in one transaction.
 ///
 /// Version 0 also covers a file whose earlier, non-transactional setup created the base
-/// tables before recording a version. A snapshot that cannot be decoded aborts the whole
-/// migration, leaving the database at its original version rather than hiding a session.
+/// tables before recording a version. In the steps that decode snapshots (2 and 5), one
+/// that cannot be decoded aborts the whole migration, leaving the database at its
+/// original version rather than hiding a session.
 fn migrate(connection: &mut Connection) -> Result<(), ChatError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Re-read under the write lock in case another process migrated meanwhile.

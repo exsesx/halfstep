@@ -602,6 +602,11 @@ async fn chat_context_marks_a_conversation_written_in_before_and_after_migration
         .set_chat_context(with_context.id, Some("Postgres migration notes".to_owned()))
         .await
         .expect("save chat context");
+    // Snapshot JSON escapes the quotes, so the backfill's text search cannot match.
+    engine
+        .rename_session(without.id, r#"x "chat_context": y"#.to_owned())
+        .await
+        .expect("rename");
     let listed = engine.list_sessions().await.expect("list");
     engine.shutdown().await.expect("shutdown");
 

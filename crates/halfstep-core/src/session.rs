@@ -351,8 +351,8 @@ pub struct SessionSummary {
     pub updated_at_ms: u64,
     pub paused: bool,
     pub pending_count: usize,
-    /// Messages in the transcript, queued inputs included. Zero means the
-    /// conversation was never written in, whatever its title says.
+    /// Messages in the transcript, queued inputs included. With no chat context,
+    /// zero means the conversation was never written in, whatever its title says.
     #[serde(default)]
     pub message_count: usize,
     /// Whether the conversation has chat context, which also makes it written in.

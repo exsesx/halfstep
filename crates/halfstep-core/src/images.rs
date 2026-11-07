@@ -76,7 +76,6 @@ pub struct ImageAttachment {
 }
 
 impl ImageAttachment {
-    /// Whether this attachment is a PDF rather than an image.
     pub fn is_pdf(&self) -> bool {
         self.mime_type == PDF_MIME_TYPE
     }

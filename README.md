@@ -113,7 +113,7 @@ Other screen-capture apps can ignore macOS window-sharing exclusion, so Halfstep
 
 See [privacy and data handling](PRIVACY.md) for what is stored locally and what
 leaves the Mac. Architecture is documented in each crate's rustdoc: run
-`cargo doc --open` for the chat engine (`halfstep-core`), the native shell and screen
+`cargo doc --no-deps --open` for the chat engine (`halfstep-core`), the native shell and screen
 capture (`halfstep-macos`), and provider connections (`halfstep-providers`).
 
 ## License
