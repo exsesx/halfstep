@@ -27,6 +27,8 @@ jobs:
     steps:
       - name: Check out source and release tags
         uses: actions/checkout@v7
+        # Pull requests test the branch tip: the default merge commit message is not a
+        # Conventional Commit, and the changelog step rejects it.
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -39,7 +41,7 @@ jobs:
           install_args: --include-task-tools
 
       - name: Install the toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain
+        run: rustup toolchain install
 
       # The image defaults to Xcode 16, whose actool cannot compile the Icon Composer
       # .icon; packaging needs Xcode 26 or later.

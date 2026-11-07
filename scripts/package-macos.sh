@@ -26,6 +26,8 @@ esac
 
 target_dir=${CARGO_TARGET_DIR:-target}
 bundle=dist/Halfstep.app
+# Start clean so files from an earlier build are never signed into the bundle.
+rm -rf "$bundle"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$target_dir/$target/release/halfstep" "$bundle/Contents/MacOS/halfstep"
 cp packaging/macos/Info.plist "$bundle/Contents/Info.plist"
