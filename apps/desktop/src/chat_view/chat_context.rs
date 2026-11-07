@@ -117,10 +117,23 @@ impl ChatView {
 
     /// Conversations with a Context edit not yet saved, which the list keeps showing.
     pub(super) fn unsaved_context_sessions(&self, cx: &App) -> Vec<SessionId> {
-        self.unsaved_chat_contexts(cx)
+        let field = self
+            .chat_context
+            .session
+            .filter(|_| self.unsaved_chat_context(cx).is_some());
+
+        field
             .into_iter()
-            .map(|(id, _)| id)
+            .chain(self.chat_context.drafts.keys().copied())
             .collect()
+    }
+
+    /// Drops the Context limit row, which Quit's own message replaces.
+    pub(crate) fn clear_context_limit_error(&mut self, cx: &mut Context<Self>) {
+        if self.error.as_deref() == Some(context_limit_message().as_str()) {
+            self.error = None;
+            cx.notify();
+        }
     }
 
     /// The title of a conversation whose edit is too long to save, which Quit must
@@ -147,10 +160,7 @@ impl ChatView {
 
     /// Saves the field when it differs from what was last loaded or saved.
     fn save_chat_context(&mut self, cx: &mut Context<Self>) {
-        let too_long = format!(
-            "Chat context is limited to {} KB and was not saved.",
-            MAX_INSTRUCTIONS_BYTES / 1024
-        );
+        let too_long = context_limit_message();
         let unsaved = self.unsaved_chat_context(cx);
 
         if unsaved
@@ -181,7 +191,12 @@ impl ChatView {
                     Ok(_) if this.chat_context.session == Some(id) => {
                         this.chat_context.saved = text;
                     }
-                    Ok(_) => {}
+                    // Moved aside while saving, when another Context opened.
+                    Ok(_) => {
+                        if this.chat_context.drafts.get(&id) == Some(&text) {
+                            this.chat_context.drafts.remove(&id);
+                        }
+                    }
                     Err(error) => this.error = Some(error.to_string()),
                 }
                 cx.notify();
@@ -264,6 +279,13 @@ impl ChatView {
             .as_ref()
             .is_some_and(|session| session.chat_context.is_some())
     }
+}
+
+fn context_limit_message() -> String {
+    format!(
+        "Chat context is limited to {} KB and was not saved.",
+        MAX_INSTRUCTIONS_BYTES / 1024
+    )
 }
 
 #[cfg(test)]
@@ -427,6 +449,7 @@ mod tests {
         let long = "x".repeat(MAX_INSTRUCTIONS_BYTES + 1);
         let first =
             window_cx.update(|_, cx| view.read(cx).snapshot.clone().expect("a conversation"));
+        let first_id = first.id;
         let second = halfstep_core::SessionSnapshot {
             id: serde_json::from_str("\"00000000-0000-4000-8000-0000000000b2\"")
                 .expect("a conversation id"),
@@ -465,6 +488,18 @@ mod tests {
                 view.read(cx).chat_context.input.read(cx).value().as_ref(),
                 long
             );
+        });
+
+        window_cx.update(|_, cx| {
+            view.update(cx, |chat, cx| {
+                chat.handle_event(halfstep_core::EngineEvent::SessionDeleted(first_id), cx);
+            });
+        });
+        window_cx.update(|_, cx| {
+            let chat = view.read(cx);
+
+            assert!(chat.chat_context_too_long(cx).is_none());
+            assert!(chat.unsaved_context_sessions(cx).is_empty());
         });
     }
 }

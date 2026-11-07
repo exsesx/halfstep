@@ -1296,8 +1296,12 @@ impl Halfstep {
     /// Saves and closes. Without `discard`, a failed save keeps Halfstep open with
     /// the unsaved text; with it, Halfstep saves what it can and closes regardless.
     fn quit(&mut self, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // Quitting from the menu bar or with Command-Q does not blur the field.
-        self.commit_instructions(cx);
+        let too_long = (!discard).then(|| self.edit_too_long_to_save(cx)).flatten();
+        // Quitting from the menu bar or with Command-Q does not blur the field. An
+        // edit too long to save is left out, so its row does not replace another error.
+        if too_long.is_none() {
+            self.commit_instructions(cx);
+        }
         if self.quitting {
             return;
         }
@@ -1306,11 +1310,13 @@ impl Halfstep {
 
             return;
         }
-        if !discard && let Some(message) = self.edit_too_long_to_save(cx) {
-            // The quit message says it instead of the Instructions limit row.
+        if let Some(message) = too_long {
+            // The quit message says it instead of the limit rows a blur left.
             if self.settings_error == Some(instructions_too_long()) {
                 self.settings_error = None;
             }
+            self.chat
+                .update(cx, |chat, cx| chat.clear_context_limit_error(cx));
             self.quit_error = Some(message);
             self.reveal(window, cx);
 
@@ -1350,7 +1356,7 @@ impl Halfstep {
                 .await;
             let _ = view.update_in(cx, |this, window, cx| match result {
                 // A pending sign-in is cancelled only once quitting goes ahead, so
-                // Keep working keeps it going.
+                // "Keep working" keeps it going.
                 Ok(()) => {
                     this.shutdown_finished = true;
                     this.connections_view
@@ -2011,7 +2017,6 @@ fn too_long_to_quit(instructions: bool, context: Option<&str>) -> Option<String>
     })
 }
 
-/// Whether `error` means the disk is full.
 fn out_of_space(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
@@ -2661,7 +2666,6 @@ mod pill_layout_tests {
     }
 }
 
-/// The context compaction row: when earlier messages are summarized.
 fn compaction_setting(threshold: AnyElement, cx: &App) -> AnyElement {
     setting_row(
         "Context compaction",
@@ -2678,7 +2682,6 @@ fn compaction_setting(threshold: AnyElement, cx: &App) -> AnyElement {
     .into_any_element()
 }
 
-/// The "Hide from screen sharing" row: help text beside its switch.
 fn screen_sharing_setting(switch: impl IntoElement, cx: &App) -> AnyElement {
     setting_row(
         "Hide from screen sharing",
