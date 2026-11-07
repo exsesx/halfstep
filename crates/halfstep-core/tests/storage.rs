@@ -620,6 +620,44 @@ async fn listing_reads_summary_columns_without_decoding_transcripts() {
 }
 
 #[tokio::test]
+async fn an_unreadable_unfinished_conversation_does_not_keep_the_rest_from_opening() {
+    let database = TestDb::new();
+    populate_v1(&database);
+    let backend = Arc::new(CountingBackend::default());
+    open(&database, &backend)
+        .await
+        .shutdown()
+        .await
+        .expect("migrate and close");
+    database
+        .connect()
+        .execute(
+            "UPDATE sessions SET snapshot = 'not a transcript' WHERE id = ?1",
+            [WAITING],
+        )
+        .expect("make the waiting transcript undecodable");
+
+    let engine = open(&database, &backend).await;
+    let summaries = engine.list_sessions().await.expect("list");
+    let waiting = engine.session(summary(&summaries, WAITING).id).await;
+    let crashed = engine
+        .session(summary(&summaries, CRASHED).id)
+        .await
+        .expect("load the recovered conversation");
+    engine.shutdown().await.expect("shutdown");
+
+    assert!(matches!(waiting, Err(ChatError::Serialization(_))));
+    assert!(
+        crashed
+            .runs
+            .iter()
+            .all(|run| run.status != RunStatus::Running),
+        "recovery still finishes the other conversations"
+    );
+    assert_eq!(backend.0.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn undecodable_v1_snapshot_rolls_back_the_whole_migration() {
     let database = TestDb::new();
     populate_v1(&database);

@@ -618,7 +618,21 @@ struct Unsaved {
 impl Worker {
     fn recover(&mut self) -> Result<(), ChatError> {
         for id in self.store.unfinished()? {
-            let mut session = self.store.load(id)?;
+            let mut session = match self.store.load(id) {
+                Ok(session) => session,
+                // One unreadable conversation must not keep the rest from opening;
+                // opening it later reports the same error.
+                Err(error @ (ChatError::Serialization(_) | ChatError::Inconsistent(_))) => {
+                    tracing::warn!(
+                        target: "halfstep::diagnostics",
+                        parent: None,
+                        %error,
+                        "skipped an unreadable conversation during recovery"
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let interrupted = session
                 .runs
                 .iter()
