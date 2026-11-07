@@ -15,15 +15,11 @@ use rig_core::{
 };
 use rig_reqwest::ReqwestClient;
 
+use crate::network::STREAM_IDLE_TIMEOUT;
 use crate::{
     AvailableModel, TokenUsage, context_windows, emit_usage, failure, fast_mode, images, responses,
     unreachable_provider, web,
 };
-
-/// Longest silence accepted from a streaming reply. The inference client has no read
-/// timeout, so without this a stalled connection streams until the user stops it.
-/// Generous because reasoning models can think for minutes between events.
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Reply cap for a Claude model released after Rig's catalog was compiled.
 const UNLISTED_CLAUDE_OUTPUT_TOKENS: u64 = 32_000;

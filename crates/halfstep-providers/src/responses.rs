@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
 use halfstep_core::{
@@ -9,6 +11,12 @@ use serde_json::{Value, json};
 use crate::{
     TokenUsage, emit_usage, failure, fast_mode, images, network_failure, unreachable_provider, web,
 };
+
+/// Longest silence accepted between stream events; tests wait less.
+#[cfg(not(test))]
+const IDLE_TIMEOUT: Duration = crate::network::STREAM_IDLE_TIMEOUT;
+#[cfg(test)]
+const IDLE_TIMEOUT: Duration = Duration::from_millis(300);
 
 pub(crate) fn body(request: &ChatRequest) -> Result<Value, BackendError> {
     images::validate_roles(request)?;
@@ -78,16 +86,22 @@ pub(crate) async fn stream_body(
     access_token: &str,
     body: Value,
 ) -> Result<ChatStream, BackendError> {
-    let response = http
+    let sent = http
         .post(endpoint)
         .bearer_auth(access_token)
         .json(&body)
-        .send()
+        .send();
+    let response = tokio::time::timeout(IDLE_TIMEOUT, sent)
         .await
+        .map_err(|_| unreachable_provider(Transport::Timeout))?
         .map_err(|error| network_failure(&error))?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.json::<Value>().await.unwrap_or(Value::Null);
+        let body = tokio::time::timeout(IDLE_TIMEOUT, response.json::<Value>())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(Value::Null);
 
         return Err(api_error(
             Some(status.as_u16()),
@@ -101,7 +115,13 @@ pub(crate) async fn stream_body(
         let mut completed = false;
         let mut wrote_text = false;
         let mut after_web_step = false;
-        while let Some(event) = events.next().await {
+        loop {
+            let next = tokio::time::timeout(IDLE_TIMEOUT, events.next())
+                .await
+                .map_err(|_| unreachable_provider(Transport::Timeout))?;
+            let Some(event) = next else {
+                break;
+            };
             let event = event.map_err(|error| match error {
                 EventStreamError::Transport(error) => network_failure(&error),
                 EventStreamError::Utf8(_) | EventStreamError::Parser(_) => {
@@ -533,6 +553,52 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_falls_silent_fails_with_a_retryable_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut chunk = [0; 4096];
+            let _ = socket.read(&mut chunk).await;
+            let event = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n";
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{event}\r\n",
+                event.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            // Holds the connection open without another event.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            stream(
+                &crate::network::stream_client().unwrap(),
+                &endpoint,
+                "fake-token",
+                &request(),
+            )
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+        })
+        .await
+        .expect("the idle limit ends the stream");
+        server.abort();
+
+        assert!(
+            matches!(events.first(), Some(Ok(StreamEvent::TextDelta(text))) if text == "partial")
+        );
+        let error = events.last().unwrap().as_ref().unwrap_err();
+        assert_eq!(error.kind(), FailureKind::Network);
+        assert_eq!(error.diagnostic().transport, Some(Transport::Timeout));
+        assert!(error.is_retryable());
     }
 
     /// Serves one canned HTTP reply on loopback and returns its endpoint.

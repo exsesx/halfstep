@@ -103,6 +103,8 @@ pub struct Connections {
 
 pub(crate) struct Inner {
     pub http: reqwest::Client,
+    /// ChatGPT streams; see [`crate::network::stream_client`].
+    pub streams: reqwest::Client,
     /// Rig reply streams; see [`crate::network::inference_client`].
     pub inference: rig_reqwest::ReqwestClient,
     pub vault: Arc<dyn Vault>,
@@ -151,11 +153,13 @@ impl Connections {
             )
         };
         let http = crate::network::client().map_err(unavailable)?;
+        let streams = crate::network::stream_client().map_err(unavailable)?;
         let inference = crate::network::inference_client().map_err(unavailable)?;
 
         Ok(Self {
             inner: Arc::new(Inner {
                 http,
+                streams,
                 inference,
                 vault,
                 auth_origin: crate::oauth::ISSUER.to_owned(),
@@ -447,7 +451,7 @@ impl Connections {
             let token = oauth::access_token(self, account_id).await?;
 
             return responses::stream(
-                &self.inner.http,
+                &self.inner.streams,
                 "https://api.openai.com/v1/responses",
                 &token,
                 &request,
@@ -481,7 +485,7 @@ impl Connections {
             let token = oauth::access_token(self, account_id).await?;
 
             return responses::stream_body(
-                &self.inner.http,
+                &self.inner.streams,
                 "https://api.openai.com/v1/responses",
                 &token,
                 suggestions::responses_body(&request)?,

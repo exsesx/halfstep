@@ -9,6 +9,11 @@ use reqwest::{Client, ClientBuilder, redirect::Policy};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Longest silence accepted from a streaming reply. Stream clients have no read
+/// timeout, so without this a stalled connection streams until the user stops it.
+/// Generous because reasoning models can think for minutes between events.
+pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// A builder that follows no redirects, the start of every client in this crate.
 #[expect(
     clippy::disallowed_methods,
@@ -22,7 +27,7 @@ pub(crate) fn builder() -> ClientBuilder {
     Client::builder().redirect(Policy::none())
 }
 
-/// Halfstep's own requests: sign-in, ChatGPT replies, and API model catalogs.
+/// Halfstep's own requests: sign-in and API model catalogs.
 pub(crate) fn client() -> reqwest::Result<Client> {
     builder()
         .connect_timeout(CONNECT_TIMEOUT)
@@ -30,10 +35,14 @@ pub(crate) fn client() -> reqwest::Result<Client> {
         .build()
 }
 
-/// Rig reply streams. No read timeout: reasoning models can stay silent for minutes,
-/// so the stream adapter enforces its own idle limit instead.
-pub(crate) fn inference_client() -> reqwest::Result<rig_reqwest::ReqwestClient> {
-    let client = builder().connect_timeout(CONNECT_TIMEOUT).build()?;
+/// ChatGPT reply, title, and suggestion streams. No read timeout: reasoning models
+/// can stay silent for minutes, so the stream adapter enforces
+/// [`STREAM_IDLE_TIMEOUT`] instead.
+pub(crate) fn stream_client() -> reqwest::Result<Client> {
+    builder().connect_timeout(CONNECT_TIMEOUT).build()
+}
 
-    Ok(client.into())
+/// Rig reply streams, with [`stream_client`]'s timeouts.
+pub(crate) fn inference_client() -> reqwest::Result<rig_reqwest::ReqwestClient> {
+    Ok(stream_client()?.into())
 }
