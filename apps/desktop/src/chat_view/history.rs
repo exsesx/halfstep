@@ -33,18 +33,19 @@ pub(super) struct DayGroup<'a> {
 }
 
 /// Groups `sessions`, already newest first, under day labels. Conversations never
-/// written in are left out, except the open one, so new chats do not pile up. A
-/// conversation with messages always shows, even one renamed to the placeholder.
+/// written in are left out, except those in `kept` (the open one, and any with a
+/// Context edit not yet saved, so it can be reached), so new chats do not pile up.
+/// A conversation with messages always shows, even one renamed to the placeholder.
 pub(super) fn day_groups<'a>(
     sessions: &'a [SessionSummary],
-    current: Option<SessionId>,
+    kept: &[SessionId],
     now: LocalTime,
 ) -> Vec<DayGroup<'a>> {
     let mut groups: Vec<DayGroup<'a>> = Vec::new();
 
     for session in sessions {
         let untouched = session.message_count == 0;
-        if untouched && Some(session.id) != current {
+        if untouched && !kept.contains(&session.id) {
             continue;
         }
 
@@ -226,7 +227,11 @@ impl ChatView {
         );
         let now = halfstep_macos::local_time(now_ms());
         let current = self.snapshot.as_ref().map(|session| session.id);
-        let groups = day_groups(&self.sessions, current, now);
+        let kept: Vec<SessionId> = current
+            .into_iter()
+            .chain(self.unsaved_context_sessions(cx))
+            .collect();
+        let groups = day_groups(&self.sessions, &kept, now);
         let ids: Vec<Vec<SessionId>> = groups
             .iter()
             .map(|group| group.sessions.iter().map(|session| session.id).collect())
@@ -492,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn groups_by_day_and_hides_untouched_conversations_but_the_open_one() {
+    fn groups_by_day_and_hides_untouched_conversations_but_the_kept_ones() {
         const DAY: u64 = 86_400_000;
         let now_ms = 1_800_000_000_000;
         let sessions = [
@@ -504,8 +509,13 @@ mod tests {
             summary(5, UNTITLED, now_ms - DAY - 2_000, 2),
         ];
         let open = sessions[2].id;
+        let with_unsaved_context = sessions[1].id;
 
-        let groups = day_groups(&sessions, Some(open), halfstep_macos::local_time(now_ms));
+        let groups = day_groups(
+            &sessions,
+            &[open, with_unsaved_context],
+            halfstep_macos::local_time(now_ms),
+        );
         let titles = groups
             .iter()
             .map(|group| {
@@ -521,7 +531,11 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(titles.len(), 2, "today and yesterday");
-        assert_eq!(titles[0].1, [sessions[0].id, open]);
+        assert_eq!(
+            titles[0].1,
+            [sessions[0].id, with_unsaved_context, open],
+            "an untouched conversation with an unsaved Context edit stays reachable"
+        );
         assert_eq!(
             titles[1].1,
             [sessions[3].id, sessions[4].id],

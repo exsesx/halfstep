@@ -115,6 +115,14 @@ impl ChatView {
         field.into_iter().chain(kept).collect()
     }
 
+    /// Conversations with a Context edit not yet saved, which the list keeps showing.
+    pub(super) fn unsaved_context_sessions(&self, cx: &App) -> Vec<SessionId> {
+        self.unsaved_chat_contexts(cx)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
     /// The title of a conversation whose edit is too long to save, which Quit must
     /// not drop.
     pub(crate) fn chat_context_too_long(&self, cx: &App) -> Option<String> {

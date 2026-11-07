@@ -640,6 +640,7 @@ impl ChatView {
             }
             EngineEvent::SessionDeleted(id) => {
                 self.sessions.retain(|session| session.id != id);
+                self.forget_chat_context(id);
                 if self
                     .snapshot
                     .as_ref()
@@ -1237,7 +1238,6 @@ impl ChatView {
                             this.apply_snapshot(snapshot, cx);
                             this.error = unreadable;
                         }
-                        this.forget_chat_context(id);
                         this.screen = Screen::History;
                     }
                     Err(error) => this.error = Some(error.to_string()),
