@@ -36,6 +36,8 @@ run = "cargo run --locked --package halfstep"
 
 [tasks.build]
 description = "Build the optimized desktop app"
+# The same deployment target as packaging, so both share one release build.
+env.MACOSX_DEPLOYMENT_TARGET = "15.0"
 run = "cargo build --locked --release --package halfstep"
 
 [tasks.package]

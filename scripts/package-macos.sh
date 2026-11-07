@@ -11,8 +11,7 @@ fi
 
 export CARGO_TERM_COLOR=never
 export MACOSX_DEPLOYMENT_TARGET=15.0
-target=aarch64-apple-darwin
-cargo build --locked --release --target "$target" -p halfstep
+cargo build --locked --release -p halfstep
 
 package_id=$(cargo pkgid --locked -p halfstep)
 package_version=${package_id##*@}
@@ -29,7 +28,7 @@ bundle=dist/Halfstep.app
 # Start clean so files from an earlier build are never signed into the bundle.
 rm -rf "$bundle"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
-cp "$target_dir/$target/release/halfstep" "$bundle/Contents/MacOS/halfstep"
+cp "$target_dir/release/halfstep" "$bundle/Contents/MacOS/halfstep"
 cp packaging/macos/Info.plist "$bundle/Contents/Info.plist"
 cp LICENSE "$bundle/Contents/Resources/LICENSE"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $package_version" "$bundle/Contents/Info.plist"
