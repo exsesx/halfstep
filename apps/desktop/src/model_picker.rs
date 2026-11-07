@@ -201,7 +201,7 @@ pub(crate) fn build_menu(
     }
 
     if groups.is_empty() {
-        menu = menu.item(group_label("Star models in Connections to list them here"));
+        menu = menu.item(group_label("Star models in Providers to list them here"));
     }
 
     menu.separator().item(

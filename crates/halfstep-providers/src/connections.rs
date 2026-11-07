@@ -248,7 +248,7 @@ impl Connections {
         })
     }
 
-    /// Save an API key after the user explicitly chooses Save in Connections.
+    /// Save an API key after the user explicitly chooses Save in Providers.
     ///
     /// This never verifies the key or submits a billed inference request.
     pub async fn save_api_key(
@@ -397,7 +397,7 @@ impl Connections {
             .ok_or_else(|| {
                 failure(
                     FailureKind::Configuration,
-                    "Save an API key for the selected provider in Connections.",
+                    "Save an API key for the selected provider in Providers.",
                 )
             })
     }
@@ -438,14 +438,14 @@ impl Connections {
         if request.selection.model.trim().is_empty() {
             return Err(failure(
                 FailureKind::Configuration,
-                "Choose a model in Connections before sending.",
+                "Choose a model in Providers before sending.",
             ));
         }
         if request.selection.provider == Provider::ChatGpt {
             let account_id = request.selection.account_id.as_deref().ok_or_else(|| {
                 failure(
                     FailureKind::Configuration,
-                    "Choose a ChatGPT account and model in Connections before sending.",
+                    "Choose a ChatGPT account and model in Providers before sending.",
                 )
             })?;
             let token = oauth::access_token(self, account_id).await?;
@@ -479,7 +479,7 @@ impl Connections {
             let account_id = request.selection.account_id.as_deref().ok_or_else(|| {
                 failure(
                     FailureKind::Configuration,
-                    "Choose a ChatGPT account and model in Connections before sending.",
+                    "Choose a ChatGPT account and model in Providers before sending.",
                 )
             })?;
             let token = oauth::access_token(self, account_id).await?;

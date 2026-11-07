@@ -98,7 +98,7 @@ pub(crate) struct Settings {
     pub model_selection: Option<ModelSelection>,
     /// Starred models offered by the composer's model menu.
     pub favorite_models: Vec<ModelSelection>,
-    /// Providers switched off in Connections; their saved credentials are kept.
+    /// Providers switched off in Providers; their saved credentials are kept.
     pub disabled_providers: Vec<Provider>,
     /// Models whose replies run in the provider's faster, pricier mode.
     pub fast_models: Vec<ModelSelection>,

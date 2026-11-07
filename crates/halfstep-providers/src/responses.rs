@@ -253,11 +253,11 @@ pub(crate) fn classify(status: Option<u16>, code: Option<&str>) -> BackendError 
         ),
         Some(SubscriptionSharingUsageLimitExceeded) => (
             FailureKind::UsageLimit,
-            "ChatGPT plan usage is at its limit. Open Manage usage in Connections, or try again after the limit resets.",
+            "ChatGPT plan usage is at its limit. Open Manage usage in Providers, or try again after the limit resets.",
         ),
         Some(SubscriptionSharingUsageUnavailable) => (
             FailureKind::ProviderUnavailable,
-            "ChatGPT plan usage is temporarily unavailable. Open Manage usage in Connections and try again later.",
+            "ChatGPT plan usage is temporarily unavailable. Open Manage usage in Providers and try again later.",
         ),
         Some(SubscriptionSharingUnsupportedCapability | SubscriptionSharingRouteNotSupported) => (
             FailureKind::ModelUnavailable,

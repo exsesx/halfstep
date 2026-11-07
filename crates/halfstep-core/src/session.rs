@@ -444,7 +444,7 @@ pub enum ChatError {
         "conversation images exceed the encoded-image context limit ({bytes}/{budget} bytes); start a new conversation, existing images remain saved"
     )]
     ImageContextLimit { bytes: usize, budget: usize },
-    #[error("choose a model in Connections before sending")]
+    #[error("choose a model in Providers before sending")]
     EmptyModel,
     #[error("message is not part of this conversation")]
     InvalidSource,
