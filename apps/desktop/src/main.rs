@@ -1173,10 +1173,7 @@ impl Halfstep {
     /// Saves the instructions field when it differs from the saved instructions.
     fn commit_instructions(&mut self, cx: &mut Context<Self>) {
         let text = self.instructions_input.read(cx).value().trim().to_owned();
-        let too_long = format!(
-            "Instructions are limited to {} KB and were not saved.",
-            MAX_INSTRUCTIONS_BYTES / 1024
-        );
+        let too_long = instructions_too_long();
 
         if text.len() > MAX_INSTRUCTIONS_BYTES {
             self.settings_error = Some(too_long);
@@ -1311,7 +1308,9 @@ impl Halfstep {
         }
         if !discard && let Some(message) = self.edit_too_long_to_save(cx) {
             // The quit message says it instead of the Instructions limit row.
-            self.settings_error = None;
+            if self.settings_error == Some(instructions_too_long()) {
+                self.settings_error = None;
+            }
             self.quit_error = Some(message);
             self.reveal(window, cx);
 
@@ -1985,6 +1984,13 @@ impl Halfstep {
             ))
             .into_any_element()
     }
+}
+
+fn instructions_too_long() -> String {
+    format!(
+        "Instructions are limited to {} KB and were not saved.",
+        MAX_INSTRUCTIONS_BYTES / 1024
+    )
 }
 
 /// Why Quit stops for an edit too long to save: over-limit Instructions, or the

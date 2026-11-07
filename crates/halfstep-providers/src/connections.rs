@@ -184,7 +184,8 @@ impl Connections {
 
     /// Wait for already-started credential writes and token renewal before shutting down the runtime.
     ///
-    /// Stop inference and prevent new connection actions before calling this method.
+    /// Stop inference before calling this method. A sign-in still waiting on the
+    /// browser is not credential work, so it keeps running until the caller cancels it.
     pub async fn settle_credentials(&self) {
         loop {
             let finished = self.inner.pending_credentials.finished.notified();
