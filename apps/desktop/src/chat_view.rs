@@ -1369,7 +1369,6 @@ impl ChatView {
                             },
                         )),
                     )
-                    // A dot on the button says this conversation has chat context.
                     .when(self.has_chat_context(), |this| {
                         this.child(
                             div()
@@ -1504,7 +1503,6 @@ impl ChatView {
         let text_to_copy = parts.typed.to_owned();
         let link_owner = cx.weak_entity();
         let gap = metrics.spacing(8.);
-        // Chat text, in a bubble or not, is set like the rest of the interface.
         let font_size = px(metrics.body_font_size);
         let line_height = px(metrics.body_line_height);
 
@@ -1677,7 +1675,6 @@ impl ChatView {
 
                 this.child(status("thinking", label))
             })
-            // A reply still thinking has nothing else to show yet.
             .when(!thinking, |this| {
                 this.child(column)
                     .when_some(held, |this, held| {
@@ -1690,11 +1687,8 @@ impl ChatView {
         let footer =
             reply_actions.map(|actions| MessageFooter::new().content_inset(false).child(actions));
 
-        // A conversation opens with when it started, and a new day gets its own
-        // marker, the way chat apps date a transcript.
-        // A centered divider names the day only; each message's time is in its
-        // footer. Kit's labeled Separator paints an opaque box behind its label,
-        // which would show as a block on the glass panel.
+        // Kit's labeled Separator paints an opaque box behind its label, which
+        // would show as a block on the glass panel.
         let day_marker = self.day_marker(session, index).map(|label| {
             let rule = || div().flex_1().h(px(1.)).bg(cx.theme().border);
 
@@ -1880,8 +1874,6 @@ impl ChatView {
                 )
             })
             .unwrap_or_else(|| "Choose a model".to_owned());
-        // The menu groups models by provider, so the label names only the model and
-        // truncates at the space the row leaves it.
         let model_label = self
             .selection
             .as_ref()
@@ -2018,7 +2010,6 @@ impl ChatView {
                                     .child(
                                         Textarea::new(&self.input)
                                             .with_size(metrics.control_size())
-                                            // Typed text matches the transcript's.
                                             .text_size(px(metrics.body_font_size))
                                             .line_height(px(metrics.body_line_height))
                                             .h(composer_editor_height(metrics))
@@ -2453,7 +2444,6 @@ impl Render for ChatView {
                     v_flex()
                         .flex_1()
                         .min_h_0()
-                        // Images dropped anywhere on the conversation attach to the draft.
                         .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                             this.attach_paths(paths.paths().to_vec(), window, cx)
                         }))

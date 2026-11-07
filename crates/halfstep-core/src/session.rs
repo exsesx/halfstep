@@ -59,7 +59,8 @@ id_type!(
 pub enum InputMode {
     /// Wait for earlier requests, then get an answer of its own.
     Queue,
-    /// Stop the active generation and answer every unanswered input together.
+    /// Stop the active reply and answer this input together with the turn it
+    /// interrupts; anything else queued keeps waiting for the turns after.
     Steer,
 }
 

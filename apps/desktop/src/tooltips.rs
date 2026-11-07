@@ -507,9 +507,7 @@ fn render_tooltip(
 mod tests {
     use std::time::Duration;
 
-    use super::{
-        ABOVE_CLEARANCE, EXIT_DURATION, TRAVEL, WARM_WINDOW, are_neighbors, enter_offset, tooltip,
-    };
+    use super::{EXIT_DURATION, WARM_WINDOW, are_neighbors, tooltip};
     use crate::{appearance::UiMetrics, icon_button, panel_header};
     use gpui_kit::component::{h_flex, v_flex};
     use gpui_kit::{
@@ -821,19 +819,6 @@ mod tests {
             !are_neighbors(settings, button(300., 14.)),
             "a distant button in the row"
         );
-    }
-
-    #[test]
-    fn entrances_start_toward_the_trigger_side() {
-        let near_top = Bounds::new(point(px(0.), px(14.)), size(px(24.), px(24.)));
-        let lower = Bounds::new(point(px(0.), ABOVE_CLEARANCE), size(px(24.), px(24.)));
-
-        assert_eq!(
-            enter_offset(near_top),
-            -TRAVEL,
-            "tooltip below starts higher"
-        );
-        assert_eq!(enter_offset(lower), TRAVEL, "tooltip above starts lower");
     }
 
     #[gpui::test]

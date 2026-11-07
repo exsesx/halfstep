@@ -1,11 +1,12 @@
 //! Durable, portable chat sessions with explicit queue and cancellation control.
 //!
 //! This crate owns local conversations independently of GPUI, AppKit, Rig, and
-//! provider-specific history. It runs no capture, audio, client-side tools, retrieval,
-//! or background model work. Replies may use the provider's own web tools
-//! ([`WebAccess::Search`]): their steps stream as [`StreamEvent::Web`] into a run's
-//! unsaved activity, and cited pages are saved with the run. History stays on disk
-//! until the user deletes a conversation.
+//! provider-specific history. It runs no capture, audio, client-side tools, or
+//! retrieval. Besides replies, it asks a model only for context summaries,
+//! conversation titles, and, when the app asks, next-message suggestions. Replies may
+//! use the provider's own web tools ([`WebAccess::Search`]): their steps stream as
+//! [`StreamEvent::Web`] into a run's unsaved activity, and cited pages are saved with
+//! the run. History stays on disk until the user deletes a conversation.
 //!
 //! # Integration
 //!

@@ -286,14 +286,12 @@ impl Render for CodeBlockView {
                     .w_full()
                     .mt(metrics.spacing(8.))
                     .px(metrics.spacing(8.))
-                    // A file-type icon and the language lead, set toward the top of
-                    // the row rather than centered on the round buttons; the
-                    // actions trail.
                     .justify_between()
                     .gap(metrics.spacing(8.))
                     .child(
                         h_flex()
                             .debug_selector(|| "code-language".to_owned())
+                            // Toward the top, not centered on the round buttons.
                             .self_start()
                             .pt(metrics.spacing(3.))
                             .min_w_0()

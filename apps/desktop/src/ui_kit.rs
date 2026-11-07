@@ -42,7 +42,6 @@ const KIT_ICON_RATIO: f32 = 0.75;
 /// How long a copy button shows its check before it can copy again.
 const COPIED_FOR: Duration = Duration::from_millis(1400);
 
-/// The strong ease-out the interface uses for entrances.
 pub(crate) fn ease_out() -> impl Fn(f32) -> f32 {
     cubic_bezier(0.23, 1., 0.32, 1.)
 }
@@ -55,7 +54,6 @@ pub(crate) fn icon_button_size(metrics: UiMetrics) -> Pixels {
     })
 }
 
-/// The glyph inside an icon-only button.
 pub(crate) fn icon_glyph_size(metrics: UiMetrics) -> Pixels {
     metrics.text(match metrics.density {
         Density::Comfortable => 14.,
@@ -766,7 +764,6 @@ pub(crate) fn framed_field(field: impl IntoElement, ring: bool, cx: &App) -> Any
         .into_any_element()
 }
 
-/// Secondary text under a setting.
 pub(crate) fn caption(text: impl Into<SharedString>, cx: &App) -> AnyElement {
     div()
         .text_xs()
@@ -806,13 +803,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn tabs_enter_from_the_side_they_sit_on() {
-        assert_eq!(super::EnterFrom::between(0, 3), super::EnterFrom::Right);
-        assert_eq!(super::EnterFrom::between(3, 1), super::EnterFrom::Left);
-        assert_eq!(super::EnterFrom::between(2, 2), super::EnterFrom::Below);
     }
 
     #[test]

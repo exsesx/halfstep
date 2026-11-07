@@ -392,7 +392,6 @@ impl ImagePreview {
         let header_height = self
             .header_height
             .unwrap_or(metrics.text(ESTIMATED_HEADER_HEIGHT) + metrics.spacing(HEADER_GAP));
-        // The dialog keeps this margin clear on every side of the window.
         let margin = cx.theme().spacing_tokens().lg;
         let frame = padding + px(DIALOG_BORDER);
         let window_size = window.viewport_size();
