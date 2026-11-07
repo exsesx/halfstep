@@ -5,7 +5,6 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 
 use halfstep_core::{
@@ -104,6 +103,8 @@ pub struct Connections {
 
 pub(crate) struct Inner {
     pub http: reqwest::Client,
+    /// Rig reply streams; see [`crate::network::inference_client`].
+    pub inference: rig_reqwest::ReqwestClient,
     pub vault: Arc<dyn Vault>,
     /// Origin of the ChatGPT identity server; tests point it at a loopback server.
     pub auth_origin: String,
@@ -143,21 +144,19 @@ impl Connections {
     }
 
     pub(crate) fn with_vault(vault: Arc<dyn Vault>) -> Result<Self, BackendError> {
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(120))
-            .build()
-            .map_err(|_| {
-                failure(
-                    FailureKind::Other,
-                    "Halfstep could not initialize its network client.",
-                )
-            })?;
+        let unavailable = |_| {
+            failure(
+                FailureKind::Other,
+                "Halfstep could not initialize its network client.",
+            )
+        };
+        let http = crate::network::client().map_err(unavailable)?;
+        let inference = crate::network::inference_client().map_err(unavailable)?;
 
         Ok(Self {
             inner: Arc::new(Inner {
                 http,
+                inference,
                 vault,
                 auth_origin: crate::oauth::ISSUER.to_owned(),
                 credentials: Mutex::new(()),
@@ -376,7 +375,7 @@ impl Connections {
             oauth::models(self).await
         } else {
             match self.api_key(provider).await {
-                Ok(key) => rig_backend::models(provider, key).await,
+                Ok(key) => rig_backend::models(provider, key, &self.inner.http).await,
                 Err(error) => Err(error),
             }
         };
@@ -459,7 +458,7 @@ impl Connections {
 
         let key = self.api_key(request.selection.provider).await?;
 
-        rig_backend::stream(request, key)
+        rig_backend::stream(request, key, &self.inner.inference)
     }
 
     /// Starts a next-message suggestion, or a conversation title, with the least
@@ -493,8 +492,13 @@ impl Connections {
 
         let key = self.api_key(request.selection.provider).await?;
 
-        rig_backend::send(&request.selection, key, suggestions::completion(&request)?)
-            .map_err(|error| error.during(Operation::Inference))
+        rig_backend::send(
+            &request.selection,
+            key,
+            suggestions::completion(&request)?,
+            &self.inner.inference,
+        )
+        .map_err(|error| error.during(Operation::Inference))
     }
 }
 

@@ -10,17 +10,18 @@ use rig_core::{
     completion::{CacheRetention, CompletionRequest, Media, Place, ReplayTarget},
     error::ErrorKind,
     message::{AssistantContent, Message, UserContent},
-    providers::{anthropic, openai, openrouter},
+    providers::{anthropic, openai},
     streaming::{Item, StreamEvent as RigEvent},
 };
+use rig_reqwest::ReqwestClient;
 
 use crate::{
     AvailableModel, TokenUsage, context_windows, emit_usage, failure, fast_mode, images, responses,
     unreachable_provider, web,
 };
 
-/// Longest silence accepted from a streaming reply. Rig's shared HTTP client has no
-/// read timeout, so without this a stalled connection streams until the user stops it.
+/// Longest silence accepted from a streaming reply. The inference client has no read
+/// timeout, so without this a stalled connection streams until the user stops it.
 /// Generous because reasoning models can think for minutes between events.
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -127,10 +128,14 @@ fn cache_reply(completion: CompletionRequest, request: &ChatRequest) -> Completi
     }
 }
 
-pub(crate) fn stream(request: ChatRequest, key: String) -> Result<ChatStream, BackendError> {
+pub(crate) fn stream(
+    request: ChatRequest,
+    key: String,
+    http: &ReqwestClient,
+) -> Result<ChatStream, BackendError> {
     let completion = self::request(&request)?;
 
-    send(&request.selection, key, completion)
+    send(&request.selection, key, completion, http)
 }
 
 /// Streams a prepared completion; see [`request`].
@@ -138,21 +143,26 @@ pub(crate) fn send(
     selection: &ModelSelection,
     key: String,
     completion: CompletionRequest,
+    http: &ReqwestClient,
 ) -> Result<ChatStream, BackendError> {
     let model = &selection.model;
     let stream = match selection.provider {
         Provider::OpenAi => {
-            let target = openai::OpenAI::new(key).responses(model);
+            let target = openai::OpenAIConfig::new(key)
+                .connect(http.clone())
+                .responses(model);
             ensure_image_support(&target.wire, model, &completion)?;
             target.stream(completion)
         }
         Provider::Anthropic => {
-            let target = anthropic::Anthropic::new(key).completion(model);
+            let target = anthropic::AnthropicConfig::new(key)
+                .connect(http.clone())
+                .completion(model);
             ensure_image_support(&target.wire, model, &completion)?;
             target.stream(completion)
         }
         Provider::OpenRouter => {
-            let target = openrouter::new(key).chat(model);
+            let target = openrouter(key).connect(http.clone()).chat(model);
             ensure_image_support(&target.wire, model, &completion)?;
             target.stream(completion)
         }
@@ -166,6 +176,10 @@ pub(crate) fn send(
     .map_err(error)?;
 
     Ok(adapt_stream(stream, selection.provider))
+}
+
+fn openrouter(key: String) -> openai::OpenAIConfig {
+    openai::OpenAIConfig::with_key(&openai::wire::OPENROUTER, key)
 }
 
 fn ensure_image_support(
@@ -291,25 +305,30 @@ fn adapt_stream(
     })
 }
 
-/// The longest an API model catalog may take. Rig's shared client sets no request
-/// timeout, so without this a server that accepts the request and never answers
-/// would keep Connections loading for good.
+/// The longest an API model catalog may take, every page included. The client's read
+/// timeout only bounds each silence, so a server that trickles bytes would otherwise
+/// keep Connections loading for good.
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) async fn models(
     provider: Provider,
     key: String,
+    http: &reqwest::Client,
 ) -> Result<Vec<AvailableModel>, BackendError> {
+    let http = ReqwestClient::from(http.clone());
     let models = match provider {
-        Provider::OpenAi => bounded(openai::OpenAI::new(key).list_models(), CATALOG_TIMEOUT).await,
-        Provider::Anthropic => {
-            bounded(
-                anthropic::Anthropic::new(key).list_models(),
-                CATALOG_TIMEOUT,
-            )
-            .await
+        Provider::OpenAi => {
+            let client = openai::OpenAIConfig::new(key).connect(http);
+            bounded(client.list_models(), CATALOG_TIMEOUT).await
         }
-        Provider::OpenRouter => bounded(openrouter::new(key).list_models(), CATALOG_TIMEOUT).await,
+        Provider::Anthropic => {
+            let client = anthropic::AnthropicConfig::new(key).connect(http);
+            bounded(client.list_models(), CATALOG_TIMEOUT).await
+        }
+        Provider::OpenRouter => {
+            let client = openrouter(key).connect(http);
+            bounded(client.list_models(), CATALOG_TIMEOUT).await
+        }
         Provider::ChatGpt => {
             return Err(failure(
                 FailureKind::Configuration,
@@ -376,10 +395,15 @@ fn error(error: rig_core::error::ProviderError) -> BackendError {
 mod tests {
     use super::*;
     use rig_core::{
-        test_utils::{MockCompletionModel, MockStreamEvent},
+        test_utils::{MockCompletionModel, MockStreamEvent, SilentStreamingClient},
         wire::{Body, Mode, Wire},
     };
     use serde_json::Value;
+
+    /// An OpenAI client whose transport never answers; these tests only encode.
+    fn offline_openai() -> openai::OpenAI {
+        openai::OpenAIConfig::new("test-key").connect(SilentStreamingClient)
+    }
 
     fn encoded_body(encoded: rig_core::wire::Encoded) -> Value {
         let Body::Bytes(bytes) = encoded.request.body() else {
@@ -394,7 +418,7 @@ mod tests {
         let mut input = crate::responses::tests::request();
         input.selection.provider = Provider::OpenAi;
         let openai = encoded_body(
-            openai::OpenAI::new("test-key")
+            offline_openai()
                 .responses("gpt-4.1")
                 .wire
                 .encode(request(&input).unwrap(), Mode::Streaming)
@@ -464,19 +488,22 @@ mod tests {
                 let completion = request(&input).unwrap();
                 let encoded = match provider {
                     Provider::OpenAi => {
-                        let target = openai::OpenAI::new("test-key").responses("gpt-4.1");
+                        let target = offline_openai().responses("gpt-4.1");
                         ensure_image_support(&target.wire, "gpt-4.1", &completion).unwrap();
                         target.wire.encode(completion, Mode::Streaming).unwrap()
                     }
                     Provider::Anthropic => {
-                        let target =
-                            anthropic::Anthropic::new("test-key").completion("claude-sonnet-4-6");
+                        let target = anthropic::AnthropicConfig::new("test-key")
+                            .connect(SilentStreamingClient)
+                            .completion("claude-sonnet-4-6");
                         ensure_image_support(&target.wire, "claude-sonnet-4-6", &completion)
                             .unwrap();
                         target.wire.encode(completion, Mode::Streaming).unwrap()
                     }
                     Provider::OpenRouter => {
-                        let target = openrouter::new("test-key").chat("openai/gpt-4.1");
+                        let target = openrouter("test-key".into())
+                            .connect(SilentStreamingClient)
+                            .chat("openai/gpt-4.1");
                         ensure_image_support(&target.wire, "openai/gpt-4.1", &completion).unwrap();
                         target.wire.encode(completion, Mode::Streaming).unwrap()
                     }
@@ -543,7 +570,8 @@ mod tests {
         input.selection.model = "gpt-3.5-turbo".into();
         input.messages[1].images.push(images::tests::fixture());
 
-        let error = match stream(input.clone(), "test-key".into()) {
+        let http = crate::network::inference_client().unwrap();
+        let error = match stream(input.clone(), "test-key".into(), &http) {
             Err(error) => error,
             Ok(_) => panic!("text-only model must reject image without issuing a request"),
         };
@@ -695,7 +723,7 @@ mod tests {
 
     fn openai_body(input: &ChatRequest) -> Value {
         encoded_body(
-            openai::OpenAI::new("test-key")
+            offline_openai()
                 .responses("gpt-6-luna")
                 .wire
                 .encode(request(input).unwrap(), Mode::Streaming)
@@ -928,7 +956,7 @@ mod tests {
         input.selection.provider = Provider::OpenAi;
         input.selection.model = "gpt-6.1-sol".into();
         let openai = encoded_body(
-            openai::OpenAI::new("test-key")
+            offline_openai()
                 .responses("gpt-6.1-sol")
                 .wire
                 .encode(request(&input).unwrap(), Mode::Streaming)

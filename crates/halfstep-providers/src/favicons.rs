@@ -87,8 +87,7 @@ impl Favicons {
 
 /// No redirects, so every request stays on the service; no cookie store.
 fn client() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+    crate::network::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
 }

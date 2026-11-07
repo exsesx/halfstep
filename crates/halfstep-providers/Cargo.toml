@@ -13,8 +13,11 @@ base64.workspace = true
 eventsource-stream = "0.2"
 futures-util.workspace = true
 openidconnect = { version = "4", default-features = false }
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
-rig-core = { version = "=0.46.0", default-features = false, features = ["reqwest", "rustls"] }
+# One reqwest for Halfstep and Rig: rustls with ring, trusting the macOS trust store.
+reqwest = { version = "0.13", default-features = false, features = ["charset", "form", "http2", "json", "rustls-no-provider", "stream", "system-proxy"] }
+rig-core = { version = "=0.46.0", default-features = false }
+rig-reqwest = { version = "=0.46.0", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

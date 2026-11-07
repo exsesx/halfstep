@@ -84,6 +84,7 @@ mod credentials;
 mod fast_mode;
 mod favicons;
 mod images;
+mod network;
 mod oauth;
 mod responses;
 mod rig_backend;

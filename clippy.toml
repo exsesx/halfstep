@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "reqwest::Client::new", reason = "use halfstep-providers' network module, which installs the rustls provider" },
+    { path = "reqwest::Client::builder", reason = "use halfstep-providers' network module, which installs the rustls provider" },
+    { path = "reqwest::ClientBuilder::new", reason = "use halfstep-providers' network module, which installs the rustls provider" },
+]

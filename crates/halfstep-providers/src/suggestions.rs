@@ -239,7 +239,8 @@ mod tests {
         input.selection.provider = Provider::OpenAi;
         input.selection.model = "gpt-5-nano".to_owned();
         let nano = encoded(
-            openai::OpenAI::new("test-key")
+            openai::OpenAIConfig::new("test-key")
+                .connect(rig_core::test_utils::SilentStreamingClient)
                 .responses("gpt-5-nano")
                 .wire
                 .encode(completion(&input).unwrap(), Mode::Streaming)

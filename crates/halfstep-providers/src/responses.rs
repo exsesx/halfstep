@@ -492,11 +492,16 @@ pub(crate) mod tests {
                     }
                 }
             });
-            let events = stream(&reqwest::Client::new(), &endpoint, "fake-token", &request())
-                .await
-                .unwrap()
-                .collect::<Vec<_>>()
-                .await;
+            let events = stream(
+                &crate::network::client().unwrap(),
+                &endpoint,
+                "fake-token",
+                &request(),
+            )
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
             let sent = server.await.unwrap();
 
             assert_eq!(sent, body(&request()).unwrap());
@@ -584,8 +589,13 @@ pub(crate) mod tests {
             ),
         ] {
             let endpoint = serve_once(status, body).await;
-            let Err(error) =
-                stream(&reqwest::Client::new(), &endpoint, "fake-token", &request()).await
+            let Err(error) = stream(
+                &crate::network::client().unwrap(),
+                &endpoint,
+                "fake-token",
+                &request(),
+            )
+            .await
             else {
                 panic!("{status} must fail");
             };
@@ -604,11 +614,16 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn unreadable_events_and_unreachable_hosts_are_classified_without_their_text() {
         let endpoint = serve_once("200 OK", "data: {\"type\": private-secret-text\n\n").await;
-        let events = stream(&reqwest::Client::new(), &endpoint, "fake-token", &request())
-            .await
-            .unwrap()
-            .collect::<Vec<_>>()
-            .await;
+        let events = stream(
+            &crate::network::client().unwrap(),
+            &endpoint,
+            "fake-token",
+            &request(),
+        )
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
         let error = events[0].as_ref().unwrap_err();
         assert_eq!(error.kind(), FailureKind::MalformedResponse);
         assert!(error.diagnostic().json.is_some());
@@ -617,7 +632,13 @@ pub(crate) mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let closed = format!("http://{}/v1/responses", listener.local_addr().unwrap());
         drop(listener);
-        let Err(error) = stream(&reqwest::Client::new(), &closed, "fake-token", &request()).await
+        let Err(error) = stream(
+            &crate::network::client().unwrap(),
+            &closed,
+            "fake-token",
+            &request(),
+        )
+        .await
         else {
             panic!("a closed port must fail");
         };
@@ -699,12 +720,17 @@ pub(crate) mod tests {
         let mut input = request();
         input.web = WebAccess::Search;
 
-        let events: Vec<_> = stream(&reqwest::Client::new(), &endpoint, "fake-token", &input)
-            .await
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
-            .await;
+        let events: Vec<_> = stream(
+            &crate::network::client().unwrap(),
+            &endpoint,
+            "fake-token",
+            &input,
+        )
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
 
         assert_eq!(
             events,
