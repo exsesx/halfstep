@@ -362,7 +362,7 @@ fn close_button(tile: &DragTile, main_thread: MainThreadMarker) -> Option<Retain
     };
     button.setBordered(false);
     button.setContentTintColor(Some(&NSColor::tertiaryLabelColor()));
-    button.setToolTip(Some(&NSString::from_str("Not now")));
+    button.setToolTip(Some(&NSString::from_str("Close")));
 
     Some(button)
 }
