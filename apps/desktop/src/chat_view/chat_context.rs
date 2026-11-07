@@ -7,7 +7,7 @@ use gpui_kit::component::{
     input::{InputEvent, Textarea, TextareaState},
 };
 use gpui_kit::{AnyElement, App, Context, Entity, Subscription, Window, prelude::*};
-use halfstep_core::{ChatError, SessionId};
+use halfstep_core::{ChatError, MAX_INSTRUCTIONS_BYTES, SessionId};
 
 use super::{ChatView, Screen};
 use crate::appearance::UiMetrics;
@@ -76,12 +76,28 @@ impl ChatView {
         (text != self.chat_context.saved).then_some((id, text))
     }
 
+    /// Drops the field's tie to a deleted conversation, so nothing is saved into it.
+    pub(super) fn forget_chat_context(&mut self, deleted: SessionId) {
+        if self.chat_context.session == Some(deleted) {
+            self.chat_context.session = None;
+        }
+    }
+
     /// Saves the field when it differs from the conversation's chat context.
     fn save_chat_context(&mut self, cx: &mut Context<Self>) {
         let (Some(engine), Some((id, text))) = (self.engine.clone(), self.unsaved_chat_context(cx))
         else {
             return;
         };
+        if text.len() > MAX_INSTRUCTIONS_BYTES {
+            self.error = Some(format!(
+                "Chat context is limited to {} KB and was not saved.",
+                MAX_INSTRUCTIONS_BYTES / 1024
+            ));
+            cx.notify();
+
+            return;
+        }
 
         // The saved conversation arrives as an engine event, like other changes.
         cx.spawn(async move |view, cx| {
@@ -109,7 +125,10 @@ impl ChatView {
         cx: &App,
     ) -> impl Future<Output = Result<(), ChatError>> + use<> {
         let engine = self.engine.clone();
-        let edit = self.unsaved_chat_context(cx);
+        // Blurring already reported an edit too long to save; it cannot block quitting.
+        let edit = self
+            .unsaved_chat_context(cx)
+            .filter(|(_, text)| text.len() <= MAX_INSTRUCTIONS_BYTES);
 
         async move {
             let Some(engine) = engine else {

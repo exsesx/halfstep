@@ -418,15 +418,12 @@ impl ChatView {
                 engine.set_fast_models(fast_models).await?;
                 let events = engine.subscribe().await?;
                 let sessions = engine.list_sessions().await?;
-                let snapshot = match sessions.first() {
-                    Some(session) => engine.session(session.id).await?,
-                    None => engine.create_session("New conversation".to_owned()).await?,
-                };
+                let (snapshot, unreadable) = open_newest(&engine, &sessions).await?;
 
-                Ok::<_, ChatError>((engine, events, sessions, snapshot))
+                Ok::<_, ChatError>((engine, events, sessions, snapshot, unreadable))
             }
             .await;
-            let (engine, events, sessions, snapshot) = match result {
+            let (engine, events, sessions, snapshot, unreadable) = match result {
                 Ok(ready) => ready,
                 Err(error) => {
                     let _ = view.update(cx, |this, cx| {
@@ -444,6 +441,7 @@ impl ChatView {
                     this.sessions = sessions;
                     this.busy = false;
                     this.apply_snapshot(snapshot, cx);
+                    this.error = unreadable.map(unreadable_message);
                 })
                 .is_err()
             {
@@ -1221,10 +1219,7 @@ impl ChatView {
                 engine.delete_session(id).await?;
                 let sessions = engine.list_sessions().await?;
                 let replacement = if selected == Some(id) {
-                    Some(match sessions.first() {
-                        Some(session) => engine.session(session.id).await?,
-                        None => engine.create_session("New conversation".to_owned()).await?,
-                    })
+                    Some(open_newest(&engine, &sessions).await?)
                 } else {
                     None
                 };
@@ -1237,11 +1232,13 @@ impl ChatView {
                 match result {
                     Ok((sessions, replacement)) => {
                         this.sessions = sessions;
-                        if let Some(snapshot) = replacement {
-                            this.apply_snapshot(snapshot, cx);
-                        }
-                        this.screen = Screen::History;
                         this.error = None;
+                        if let Some((snapshot, unreadable)) = replacement {
+                            this.apply_snapshot(snapshot, cx);
+                            this.error = unreadable.map(unreadable_message);
+                        }
+                        this.forget_chat_context(id);
+                        this.screen = Screen::History;
                     }
                     Err(error) => this.error = Some(error.to_string()),
                 }
@@ -1306,7 +1303,7 @@ impl ChatView {
                 .as_ref()
                 .map_or("Conversation", |session| session.title.as_str()),
             Screen::History | Screen::ConfirmDelete(_) => "Conversations",
-            Screen::Context => "Conversation context",
+            Screen::Context => "Chat context",
         };
         // No back button moves the title: the button that opened a screen stays
         // selected on it, and a second click in the same place goes back, as the
@@ -2614,6 +2611,33 @@ fn now_ms() -> u64 {
         .map_or(0, |elapsed| {
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
         })
+}
+
+/// Opens the newest conversation that can be read, or a new one when none can, so
+/// one damaged conversation leaves the rest usable; it stays listed for deletion.
+/// Also returns the first read error, to show.
+async fn open_newest(
+    engine: &ChatEngine,
+    sessions: &[SessionSummary],
+) -> Result<(SessionSnapshot, Option<ChatError>), ChatError> {
+    let mut unreadable = None;
+
+    for session in sessions {
+        match engine.session(session.id).await {
+            Ok(snapshot) => return Ok((snapshot, unreadable)),
+            Err(error @ (ChatError::Serialization(_) | ChatError::Inconsistent(_))) => {
+                unreadable.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let snapshot = engine.create_session(history::UNTITLED.to_owned()).await?;
+
+    Ok((snapshot, unreadable))
+}
+
+fn unreadable_message(error: ChatError) -> String {
+    format!("A conversation could not be opened: {error}.")
 }
 
 fn has_unfinished_work(session: &SessionSnapshot) -> bool {
