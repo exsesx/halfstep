@@ -467,7 +467,7 @@ impl Connections {
     }
 
     /// Starts a next-message suggestion, or a conversation title, with the least
-    /// reasoning the model allows and a short output limit. Send it to
+    /// reasoning the model allows and a short output limit where supported. Send it to
     /// [`crate::suggestion_model`]'s choice.
     ///
     /// # Errors

@@ -142,7 +142,6 @@ fn open(
 
         // The preview's own header carries the title and Done, so the dialog
         // adds no title row, footer row or close button around the image.
-        // A plain fade in and out: the preview appears where it rests.
         dialog
             .centered()
             .entrance(DialogEntrance::Fade)

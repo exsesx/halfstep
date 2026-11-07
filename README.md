@@ -62,7 +62,8 @@ GPT-6 Luna) unless you choose the chat model itself.
 
 Markdown code blocks have Copy and wrap/unwrap controls, and Mermaid diagrams draw in
 the panel. History, Markdown or JSON export, deletion, and a context inspector are
-available from the conversation view. Context follows the selected model's context
+available from the conversation view; the inspector also holds the conversation's
+chat context, sent with every reply in it. Context follows the selected model's context
 window and is shown in estimated tokens by a small ring below the composer. When a
 conversation reaches the summary threshold (90% of the window by default), the
 selected model summarizes the earliest exchanges and the conversation continues; the
