@@ -525,6 +525,13 @@ impl ConnectionsView {
 
     /// Saves the loaded catalogs. A failed write only costs a fetch next launch, so
     /// it is not reported.
+    /// Writes catalogs still queued, so quitting right after a change keeps it.
+    pub(crate) fn write_queued_catalogs(&self) {
+        if let Some(cache) = &self.catalog_cache {
+            let _ = cache.file.write_queued();
+        }
+    }
+
     fn save_catalogs(&self, cx: &mut Context<Self>) {
         let Some(cache) = self.catalog_cache.clone() else {
             return;

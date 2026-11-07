@@ -40,7 +40,7 @@ use gpui_kit::{
     prelude::*, px, size, transparent_black,
 };
 use halfstep_core::{
-    DEFAULT_COMPACT_AT_PERCENT, MAX_COMPACT_AT_PERCENT, MAX_INSTRUCTIONS_BYTES,
+    ChatError, DEFAULT_COMPACT_AT_PERCENT, MAX_COMPACT_AT_PERCENT, MAX_INSTRUCTIONS_BYTES,
     MIN_COMPACT_AT_PERCENT,
 };
 use halfstep_macos::{
@@ -345,6 +345,8 @@ struct Halfstep {
     settings: Settings,
     settings_store: Option<SettingsStore>,
     settings_error: Option<String>,
+    /// Why the settings file was not saved; only saving sets or clears it.
+    settings_save_error: Option<String>,
     shell_error: Option<String>,
     settings_open: bool,
     /// The Settings tab shown; kept while the app runs, so Settings reopens on it.
@@ -475,6 +477,7 @@ impl Halfstep {
             {
                 eprintln!("Could not save settings while quitting: {error}");
             }
+            this.connections_view.read(cx).write_queued_catalogs();
             if !this.shutdown_finished {
                 this.connections_view
                     .update(cx, |view, cx| view.cancel_pending(cx));
@@ -629,6 +632,7 @@ impl Halfstep {
             settings,
             settings_store,
             settings_error,
+            settings_save_error: None,
             shell_error,
             settings_open: false,
             settings_tab: SettingsTab::General,
@@ -1198,7 +1202,7 @@ impl Halfstep {
         }
 
         let Some(store) = self.settings_store.clone() else {
-            self.settings_error = Some(
+            self.settings_save_error = Some(
                 "Settings cannot be saved because the home directory is unavailable.".to_owned(),
             );
             cx.notify();
@@ -1206,7 +1210,7 @@ impl Halfstep {
             return;
         };
         if let Err(error) = store.queue(&self.settings) {
-            self.settings_error = Some(unsaved(&error));
+            self.settings_save_error = Some(unsaved(&error));
             cx.notify();
 
             return;
@@ -1221,7 +1225,7 @@ impl Halfstep {
                 return;
             };
             let _ = view.update(cx, |this, cx| {
-                this.settings_error = written.err().map(|error| unsaved(&error));
+                this.settings_save_error = written.err().map(|error| unsaved(&error));
                 cx.notify();
             });
         })
@@ -1317,9 +1321,13 @@ impl Halfstep {
                 // quitting again can still save it.
                 Err(error) => {
                     this.quitting = false;
-                    this.quit_error = Some(format!(
-                        "Could not save the conversation: {error}. Free up space and quit again, or quit without saving the unsaved reply."
-                    ));
+                    this.quit_error = Some(if matches!(error, ChatError::Storage(_)) {
+                        format!(
+                            "Could not save the conversation: {error}. Free up space and quit again, or quit without saving."
+                        )
+                    } else {
+                        format!("Could not save before quitting: {error}. Quit without saving to close anyway.")
+                    });
                     // Quitting from the menu bar leaves the panel collapsed, where
                     // the error would not show.
                     this.reveal(window, cx);
@@ -2798,7 +2806,12 @@ impl Render for Halfstep {
             )
             .when_some(
                 (!self.panel_layout.is_collapsed())
-                    .then_some(self.settings_error.as_ref().or(self.shell_error.as_ref()))
+                    .then_some(
+                        self.settings_error
+                            .as_ref()
+                            .or(self.settings_save_error.as_ref())
+                            .or(self.shell_error.as_ref()),
+                    )
                     .flatten(),
                 |this, error| {
                     this.child(
@@ -2823,7 +2836,9 @@ impl Render for Halfstep {
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        if this.settings_error.take().is_none() {
+                                        if this.settings_error.take().is_none()
+                                            && this.settings_save_error.take().is_none()
+                                        {
                                             this.shell_error = None;
                                         }
                                         cx.notify();
