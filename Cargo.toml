@@ -16,7 +16,8 @@ publish = false
 
 [workspace.dependencies]
 # Exact pins on gpui-kit and bezel-mermaid: layout and rendering tests depend on
-# their output, so upgrades are deliberate. resvg matches gpui-pre's copy.
+# their output, so upgrades are deliberate. resvg matches gpui-pre's copy;
+# gpui-component still brings resvg 0.45, a duplicate only upstream can drop.
 async-channel = "2.5"
 base64 = "0.23"
 bezel-mermaid = "=0.2.24"

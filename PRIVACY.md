@@ -159,7 +159,8 @@ ChatGPT sign-in, model catalog, and short response were verified during developm
 on November 1, 2026. Other providers, live token renewal/revocation, and a full
 network-traffic audit remain unverified.
 
-This is a development build, not a security certification. `cargo audit` reports
-one open advisory (RUSTSEC-2023-0071, RSA private-key timing) in a dependency;
-Halfstep uses that code only to verify public RS256 signatures, and the timing
-attack needs private-key operations, so it does not apply.
+This is a development build, not a security certification. As of 0.1
+(November 2026), `cargo audit` reports one open advisory (RUSTSEC-2023-0071, RSA
+private-key timing) in a dependency; Halfstep uses that code only to verify
+public RS256 signatures, and the timing attack needs private-key operations, so
+it does not apply.

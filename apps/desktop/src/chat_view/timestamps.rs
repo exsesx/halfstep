@@ -101,7 +101,6 @@ pub(super) fn export_time(at: LocalTime, clock_24h: bool) -> String {
     format!("{} {}", full_date(at, i32::MIN), clock_time(at, clock_24h))
 }
 
-/// Whether two times fall on the same calendar day.
 pub(super) fn same_day(a: LocalTime, b: LocalTime) -> bool {
     days_from_epoch(a) == days_from_epoch(b)
 }

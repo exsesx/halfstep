@@ -27,7 +27,6 @@ impl Chord {
         Self { command, shift }
     }
 
-    /// The GPUI keystroke for this chord.
     pub(crate) fn keystroke(self) -> &'static str {
         match (self.command, self.shift) {
             (false, false) => "enter",

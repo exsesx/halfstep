@@ -41,7 +41,7 @@ fn media_type(image: &ImageInput) -> Result<ImageMediaType, BackendError> {
     }
 }
 
-/// Whether an attachment is a PDF, which goes as a document rather than an image.
+/// PDFs go to providers as documents rather than images.
 pub(crate) fn is_pdf(attachment: &ImageInput) -> bool {
     attachment.mime_type == PDF_MIME_TYPE
 }
