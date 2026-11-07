@@ -2073,7 +2073,6 @@ fn place_new_inputs(session: &mut SessionSnapshot, inputs: &[MessageId]) {
     session.messages.extend(moved);
 }
 
-/// The part of a batch before the input being edited, which waits with everything after it.
 /// Rejects instructions or chat context too long to send with every reply.
 fn within_instructions_limit(text: &str) -> Result<(), ChatError> {
     if text.len() > MAX_INSTRUCTIONS_BYTES {
@@ -2085,6 +2084,7 @@ fn within_instructions_limit(text: &str) -> Result<(), ChatError> {
     Ok(())
 }
 
+/// The part of a batch before the input being edited, which waits with everything after it.
 fn held_back(mut inputs: Vec<MessageId>, held: Option<&MessageId>) -> Vec<MessageId> {
     if let Some(position) = held.and_then(|held| inputs.iter().position(|input| input == held)) {
         inputs.truncate(position);

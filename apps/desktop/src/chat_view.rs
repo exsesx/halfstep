@@ -1632,7 +1632,6 @@ impl ChatView {
             .text_color(cx.theme().muted_foreground)
             .child(sent_at);
         let copy = (!parts.typed.is_empty()).then(|| {
-            // Copy takes only the typed text, not attached text.
             ui_kit::copy_button(("copy", index), "Copy message", "Copied", move |cx| {
                 copy_owner
                     .upgrade()
@@ -2285,7 +2284,6 @@ impl ChatView {
         } else {
             "Earlier exchanges are included automatically, so there is nothing to select. When the context fills, the oldest are summarized."
         };
-        // What the last reply was sent with, beyond the messages.
         let mut request_rows = Vec::new();
         if let Some(run) = latest {
             if let Some(layers) = included_layers(&run.context) {

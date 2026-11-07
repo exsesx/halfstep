@@ -65,8 +65,6 @@ pub(super) fn clock_time(at: LocalTime, clock_24h: bool) -> String {
     format!("{hour}:{:02} {period}", at.minute)
 }
 
-/// Days since 1970-01-01 of the date's Gregorian day, after Howard Hinnant's
-/// `days_from_civil`.
 /// The day alone, for a divider above a day's first message: "Today",
 /// "Yesterday", a weekday within the week, then a date.
 pub(super) fn day_label(at: LocalTime, now: LocalTime) -> String {
@@ -108,6 +106,8 @@ pub(super) fn same_day(a: LocalTime, b: LocalTime) -> bool {
     days_from_epoch(a) == days_from_epoch(b)
 }
 
+/// Days since 1970-01-01 of the date's Gregorian day, after Howard Hinnant's
+/// `days_from_civil`.
 fn days_from_epoch(date: LocalTime) -> i64 {
     let month = i64::from(date.month);
     let year = i64::from(date.year) - i64::from(month <= 2);

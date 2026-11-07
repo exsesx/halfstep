@@ -1264,7 +1264,6 @@ impl Halfstep {
         let runtime = self.runtime.clone();
         self.quit_task = Some(cx.spawn_in(window, async move |view, cx| {
             let result = stop.await;
-            // On the Tokio runtime, whose timer the time limit needs.
             let _ = runtime
                 .spawn(async move { settle_credentials(&connections).await })
                 .await;

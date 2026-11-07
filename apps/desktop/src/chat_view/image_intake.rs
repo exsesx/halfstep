@@ -287,7 +287,6 @@ fn accept(label: String, mime_type: &str, data: Vec<u8>) -> Result<ImageIntake, 
     })
 }
 
-/// How every PDF file begins.
 const PDF_HEADER: &[u8] = b"%PDF-";
 
 fn sniff(header: &[u8]) -> Option<&'static str> {
