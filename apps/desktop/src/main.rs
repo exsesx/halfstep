@@ -329,8 +329,8 @@ struct Halfstep {
     runtime: Handle,
     quitting: bool,
     shutdown_finished: bool,
-    /// A Quit could not save everything; the next one closes the engine regardless.
-    quit_save_failed: bool,
+    /// Why the last Quit could not save; the panel offers to quit without saving.
+    quit_error: Option<String>,
     quit_task: Option<Task<()>>,
     shortcut_recorder: Entity<ShortcutRecorder>,
     ask_screen_shortcut_recorder: Entity<ShortcutRecorder>,
@@ -612,7 +612,7 @@ impl Halfstep {
             runtime,
             quitting: false,
             shutdown_finished: false,
-            quit_save_failed: false,
+            quit_error: None,
             quit_task: None,
             shortcut_recorder,
             ask_screen_shortcut_recorder,
@@ -1245,6 +1245,12 @@ impl Halfstep {
     }
 
     fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quit(false, window, cx);
+    }
+
+    /// Saves and closes. Without `discard`, a failed save keeps Halfstep open with
+    /// the unsaved text; with it, Halfstep saves what it can and closes regardless.
+    fn quit(&mut self, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
         // Quitting from the menu bar or with Command-Q does not blur the field.
         self.commit_instructions(cx);
         if self.quitting {
@@ -1256,10 +1262,10 @@ impl Halfstep {
             return;
         }
         self.quitting = true;
+        self.quit_error = None;
         self.connections_view
             .update(cx, |view, cx| view.cancel_pending(cx));
-        let quit_anyway = self.quit_save_failed;
-        let stop = self.chat.read(cx).stop_engine(quit_anyway, cx);
+        let stop = self.chat.read(cx).stop_engine(discard, cx);
         let connections = self.connections.clone();
         let runtime = self.runtime.clone();
         self.quit_task = Some(cx.spawn_in(window, async move |view, cx| {
@@ -1272,7 +1278,7 @@ impl Halfstep {
                     this.shutdown_finished = true;
                     cx.quit();
                 }
-                Err(error) if quit_anyway => {
+                Err(error) if discard => {
                     eprintln!("Quit without saving the conversation: {error}");
                     this.shutdown_finished = true;
                     cx.quit();
@@ -1281,9 +1287,8 @@ impl Halfstep {
                 // quitting again can still save it.
                 Err(error) => {
                     this.quitting = false;
-                    this.quit_save_failed = true;
-                    this.shell_error = Some(format!(
-                        "Could not save the conversation: {error}. Quit again to try once more; if saving still fails, Halfstep closes without the unsaved reply."
+                    this.quit_error = Some(format!(
+                        "Could not save the conversation: {error}. Free up space and quit again, or quit without saving the unsaved reply."
                     ));
                     // Quitting from the menu bar leaves the panel collapsed, where
                     // the error would not show.
@@ -2720,6 +2725,49 @@ impl Render for Halfstep {
             })
             .when_some(
                 (!self.panel_layout.is_collapsed())
+                    .then_some(self.quit_error.as_ref())
+                    .flatten(),
+                |this, error| {
+                    this.child(
+                        v_flex()
+                            .items_start()
+                            .gap(metrics.spacing(8.))
+                            .px(metrics.spacing(16.))
+                            .pb(metrics.spacing(12.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().danger)
+                                    .child(error.clone()),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(metrics.spacing(8.))
+                                    .child(
+                                        Button::new("quit-without-saving")
+                                            .outline()
+                                            .small()
+                                            .label("Quit without saving")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.quit(true, window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("dismiss-quit-error")
+                                            .ghost()
+                                            .small()
+                                            .label("Keep working")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.quit_error = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                },
+            )
+            .when_some(
+                (!self.panel_layout.is_collapsed())
                     .then_some(self.settings_error.as_ref().or(self.shell_error.as_ref()))
                     .flatten(),
                 |this, error| {
@@ -2745,11 +2793,8 @@ impl Render for Halfstep {
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        // Only the error on show; a quit error under
-                                        // a settings error keeps its retry.
                                         if this.settings_error.take().is_none() {
                                             this.shell_error = None;
-                                            this.quit_save_failed = false;
                                         }
                                         cx.notify();
                                     },
