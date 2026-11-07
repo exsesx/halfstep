@@ -1435,6 +1435,17 @@ impl ChatView {
         pointed || self.message_views[index].actions_focus.is_focused(window)
     }
 
+    fn typed_text(&self, id: MessageId) -> Option<String> {
+        let message = self
+            .snapshot
+            .as_ref()?
+            .messages
+            .iter()
+            .find(|message| message.id == id)?;
+
+        Some(split_message(&message.content).typed.to_owned())
+    }
+
     /// One transcript row, laid out like a messaging app: what you sent in a
     /// bubble at the trailing edge, replies as plain text across the column.
     fn render_message(
@@ -1498,9 +1509,9 @@ impl ChatView {
         } else {
             MessageAlignment::Start
         };
-        // Attached text shows as cards, and each card's preview copies its own text.
         let parts = split_message(&message.content);
-        let text_to_copy = parts.typed.to_owned();
+        let message_id = message.id;
+        let copy_owner = cx.weak_entity();
         let link_owner = cx.weak_entity();
         let gap = metrics.spacing(8.);
         let font_size = px(metrics.body_font_size);
@@ -1597,8 +1608,12 @@ impl ChatView {
             .text_color(cx.theme().muted_foreground)
             .child(sent_at);
         let copy = (!parts.typed.is_empty()).then(|| {
-            ui_kit::copy_button(("copy", index), "Copy message", "Copied", move |_| {
-                text_to_copy.clone()
+            // Copy takes only the typed text, not attached text.
+            ui_kit::copy_button(("copy", index), "Copy message", "Copied", move |cx| {
+                copy_owner
+                    .upgrade()
+                    .and_then(|view| view.read(cx).typed_text(message_id))
+                    .unwrap_or_default()
             })
             .track_focus(&self.message_views[index].actions_focus)
         });
