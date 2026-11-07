@@ -7,6 +7,8 @@ use super::{ChatEvent, ChatView, Retry, Screen};
 /// Sent with the screenshot when the ask-about-screen shortcut is pressed.
 pub(super) const SCREEN_PROMPT: &str = "Here's my screen. Help me with what I'm looking at.";
 
+const BUSY_TOAST: &str = "Finishing the last request. Try again in a moment.";
+
 impl ChatView {
     /// Captures one display and sends it to the open conversation with a generic prompt.
     ///
@@ -15,6 +17,8 @@ impl ChatView {
     /// Returns false when the capture could not start.
     pub(crate) fn ask_about_screen(&mut self, display_id: u32, cx: &mut Context<Self>) -> bool {
         if self.capturing || self.busy {
+            self.show_toast(BUSY_TOAST, cx);
+
             return false;
         }
 
@@ -97,5 +101,58 @@ impl ChatView {
         }));
 
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{
+        AppContext, Bounds, Point, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
+        px, size,
+    };
+
+    use super::*;
+    use crate::{appearance::UiMetrics, chat_view::alignment_tests::fixture};
+
+    #[gpui::test]
+    fn asking_while_a_request_runs_says_to_try_again(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(UiMetrics::default());
+        });
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(440.), px(600.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        let mut view = fixture(window, cx);
+                        view.busy = true;
+
+                        view
+                    })
+                },
+            )
+            .expect("open screen ask fixture")
+        });
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+
+        let started =
+            window_cx.update(|_, cx| view.update(cx, |chat, cx| chat.ask_about_screen(1, cx)));
+
+        assert!(!started);
+        view.read_with(&window_cx, |chat, _| {
+            assert!(!chat.capturing);
+            assert_eq!(
+                chat.toast.as_ref().map(|toast| toast.text.as_ref()),
+                Some(BUSY_TOAST)
+            );
+        });
     }
 }
