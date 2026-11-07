@@ -1202,10 +1202,10 @@ impl Halfstep {
         cx.notify();
     }
 
+    /// Keeps a pending sign-in waiting on the browser; only its Cancel or quitting
+    /// stops it.
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
-        self.connections_view
-            .update(cx, |view, cx| view.cancel_pending(cx));
         self.chat
             .update(cx, |chat, cx| chat.focus_input(window, cx));
         cx.notify();
