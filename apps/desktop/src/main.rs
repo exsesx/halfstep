@@ -329,6 +329,8 @@ struct Halfstep {
     runtime: Handle,
     quitting: bool,
     shutdown_finished: bool,
+    /// A Quit could not save everything; the next one closes the engine regardless.
+    quit_save_failed: bool,
     quit_task: Option<Task<()>>,
     shortcut_recorder: Entity<ShortcutRecorder>,
     ask_screen_shortcut_recorder: Entity<ShortcutRecorder>,
@@ -478,7 +480,7 @@ impl Halfstep {
                 // committed OS quit must wait for independent Tokio/Keychain work.
                 let result = this.runtime.block_on(async move {
                     let result = match engine {
-                        Some(engine) => engine.shutdown().await,
+                        Some(engine) => engine.close().await,
                         None => Ok(()),
                     };
                     settle_credentials(&connections).await;
@@ -613,6 +615,7 @@ impl Halfstep {
             runtime,
             quitting: false,
             shutdown_finished: false,
+            quit_save_failed: false,
             quit_task: None,
             shortcut_recorder,
             ask_screen_shortcut_recorder,
@@ -1261,9 +1264,11 @@ impl Halfstep {
         let engine = self.chat.read(cx).engine();
         let connections = self.connections.clone();
         let runtime = self.runtime.clone();
+        let quit_anyway = self.quit_save_failed;
         self.quit_task = Some(cx.spawn(async move |view, cx| {
             let result = match engine {
-                Some(engine) => engine.shutdown().await.map_err(|error| error.to_string()),
+                Some(engine) if quit_anyway => engine.close().await,
+                Some(engine) => engine.shutdown().await,
                 None => Ok(()),
             };
             // On the Tokio runtime, whose timer the time limit needs.
@@ -1275,11 +1280,16 @@ impl Halfstep {
                     this.shutdown_finished = true;
                     cx.quit();
                 }
-                // The engine is closed either way, so a second quit cannot save more;
-                // it closes the app instead of failing the same way again.
+                Err(error) if quit_anyway => {
+                    eprintln!("Quit without saving the conversation: {error}");
+                    this.shutdown_finished = true;
+                    cx.quit();
+                }
+                // The engine stays open with the unsaved text, so freeing space and
+                // quitting again can still save it.
                 Err(error) => {
                     this.quitting = false;
-                    this.shutdown_finished = true;
+                    this.quit_save_failed = true;
                     this.shell_error = Some(format!(
                         "Could not finish saving the conversation: {error}. Quit again to close Halfstep."
                     ));
@@ -2743,6 +2753,7 @@ impl Render for Halfstep {
                                     |this, _, _, cx| {
                                         this.settings_error = None;
                                         this.shell_error = None;
+                                        this.quit_save_failed = false;
                                         cx.notify();
                                     },
                                 )),
