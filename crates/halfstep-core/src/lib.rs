@@ -14,7 +14,9 @@
 //! and an `Arc<dyn Backend>` to [`ChatEngine::open`]. Opening performs recovery only and
 //! never contacts a provider. Open one engine per database path, keep the runtime alive
 //! for the engine's lifetime, and await [`ChatEngine::shutdown`] before shutting the
-//! runtime down; dropping the last handle also closes the worker and checkpoints an
+//! runtime down. Shutdown closes the worker only once everything is saved; when it
+//! cannot, the engine stays open with its unsaved state, and [`ChatEngine::close`]
+//! closes it anyway. Dropping the last handle also closes the worker and checkpoints an
 //! active run. A blocking worker owns the SQLite connection, so the UI thread does no
 //! database I/O, and there is one active inference run across the engine.
 //!
@@ -108,7 +110,8 @@
 //! acknowledged input. A failed write instead stops the run, reports
 //! [`EngineEvent::StorageFailed`], and keeps the conversation's interrupted, paused
 //! state in memory; the next change to that conversation, its export, or shutdown writes
-//! it first, and shutdown returns the error while it still cannot.
+//! it first. Shutdown returns the error while it still cannot and keeps the state for
+//! another try; only [`ChatEngine::close`] or dropping every handle discards it.
 //!
 //! Recovery visits only conversations with pending inputs or unprojected output, marks
 //! running attempts interrupted, keeps partial text, and pauses. Nothing restarts

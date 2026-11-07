@@ -61,6 +61,7 @@ enum Command {
     RegenerateTitle(SessionId, Reply<SessionSnapshot>),
     Rename(SessionId, String, Reply<SessionSnapshot>),
     Shutdown(Reply<()>),
+    Close(Reply<()>),
     Provider(RunId, ProviderUpdate),
     /// A title request finished; `None` means the model wrote nothing usable.
     Titled(SessionId, Result<Option<String>, BackendError>),
@@ -507,10 +508,23 @@ impl ChatEngine {
 
     /// Checkpoints and stops local work before the owning runtime shuts down.
     ///
+    /// The worker closes only when everything is saved. When a write still fails, the
+    /// active run stays stopped and the worker keeps its unsaved state and serves
+    /// commands, so shutdown or an export can be tried again.
+    ///
     /// # Errors
     /// Returns storage errors or an already-closed worker.
     pub async fn shutdown(&self) -> Result<(), ChatError> {
         self.request(Command::Shutdown).await
+    }
+
+    /// Saves what it can, like [`Self::shutdown`], then closes the worker even when a
+    /// write fails, discarding the state it could not save.
+    ///
+    /// # Errors
+    /// Returns the storage error that lost unsaved state, or an already-closed worker.
+    pub async fn close(&self) -> Result<(), ChatError> {
+        self.request(Command::Close).await
     }
 }
 
@@ -769,6 +783,16 @@ impl Worker {
                 Command::Rename(id, title, reply) => respond(reply, self.rename(id, &title)),
                 Command::Titled(id, result) => self.titled(id, result),
                 Command::Shutdown(reply) => {
+                    match self.stop_active().and_then(|()| self.save_all_unsaved()) {
+                        Ok(()) => {
+                            self.commands.close();
+
+                            return Some((reply, Ok(())));
+                        }
+                        Err(error) => respond(reply, Err(error)),
+                    }
+                }
+                Command::Close(reply) => {
                     let result = self.stop_active().and_then(|()| self.save_all_unsaved());
                     self.commands.close();
 

@@ -316,6 +316,47 @@ async fn a_refused_final_write_is_saved_before_the_next_change_to_its_conversati
 }
 
 #[tokio::test]
+async fn a_refused_shutdown_keeps_the_engine_and_its_unsaved_reply() {
+    let database = TestDb::new();
+    let (backend, requests) = backend();
+    let engine = open(&database, &backend).await;
+    let events = engine.subscribe().await.expect("subscribe");
+    let (id, attempt) = streaming(&engine, &events, &requests).await;
+
+    database.refuse_writes();
+    stream_text(&attempt, &events, " and kept", "Saved and kept").await;
+    storage_failed(&events).await;
+
+    assert!(
+        matches!(engine.shutdown().await, Err(ChatError::Storage(_))),
+        "shutdown reports the state it could not save"
+    );
+    let kept = engine
+        .session(id)
+        .await
+        .expect("engine still serves commands");
+    assert_eq!(reply(&kept), ("Saved and kept", MessageStatus::Interrupted));
+
+    database.allow_writes();
+    engine
+        .shutdown()
+        .await
+        .expect("shutdown once storage returns");
+
+    let reopened = open(&database, &backend).await;
+    let recovered = reopened.session(id).await.expect("load after restart");
+    reopened.shutdown().await.expect("shutdown reopened");
+
+    assert_eq!(
+        reply(&recovered),
+        ("Saved and kept", MessageStatus::Interrupted)
+    );
+    assert_eq!(recovered.runs[0].status, RunStatus::Interrupted);
+    assert!(recovered.paused);
+    assert_no_attempt(&requests, "recovery starts no provider work").await;
+}
+
+#[tokio::test]
 async fn a_reply_that_still_cannot_be_saved_recovers_from_its_last_checkpoint() {
     let database = TestDb::new();
     let (backend, requests) = backend();
@@ -328,8 +369,12 @@ async fn a_reply_that_still_cannot_be_saved_recovers_from_its_last_checkpoint() 
     storage_failed(&events).await;
 
     assert!(
-        matches!(engine.shutdown().await, Err(ChatError::Storage(_))),
-        "shutdown reports the state it could not save"
+        matches!(engine.close().await, Err(ChatError::Storage(_))),
+        "close reports the state it could not save"
+    );
+    assert!(
+        matches!(engine.session(id).await, Err(ChatError::Closed)),
+        "close stops the worker even when saving fails"
     );
 
     database.allow_writes();
