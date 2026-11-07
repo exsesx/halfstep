@@ -40,7 +40,6 @@ pub(super) enum HeldBlock {
 }
 
 impl HeldBlock {
-    /// The status shown where the block will appear.
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Diagram => "Drawing a diagram…",

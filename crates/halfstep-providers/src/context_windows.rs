@@ -35,7 +35,6 @@ pub(crate) fn catalog_entry(selection: &ModelSelection) -> Option<Resolved<'stat
         .ok()
 }
 
-/// The catalog's name for `provider`'s connection.
 fn vendor(provider: Provider) -> &'static str {
     match provider {
         Provider::ChatGpt => "chatgpt",

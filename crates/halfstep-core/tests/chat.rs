@@ -2559,7 +2559,7 @@ async fn fail(attempt: &Attempt) {
         .expect("active stream accepts failure");
 }
 
-/// A short wait that proves nothing was scheduled.
+/// Fails if an attempt arrives within a short wait.
 async fn assert_no_attempt(requests: &Receiver<Attempt>, why: &str) {
     let attempt = tokio::time::timeout(Duration::from_millis(200), requests.recv()).await;
 

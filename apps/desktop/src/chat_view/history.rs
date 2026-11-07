@@ -165,7 +165,6 @@ impl ChatView {
         window.focus(&input, cx);
     }
 
-    /// Saves the name typed in the rename dialog.
     fn finish_rename(&mut self, cx: &mut Context<Self>) {
         let (Some(id), Some(engine)) = (self.renaming.take(), self.engine.clone()) else {
             return;

@@ -1,7 +1,8 @@
 //! Halfstep's small layer over GPUI Kit: the few shared pieces that give every
 //! screen the same icon buttons, shortcut hints, and screen entrance.
 //!
-//! These only set sizes and tokens on Kit components; behavior stays Kit's.
+//! They set sizes and tokens on Kit components and add the little behavior Kit
+//! lacks: copy feedback timing, entrance motion, and the keyboard-focus ring.
 
 use std::time::Duration;
 
