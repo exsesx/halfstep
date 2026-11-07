@@ -311,7 +311,7 @@ struct Halfstep {
     /// Both global shortcuts are unregistered while either recorder records.
     global_shortcuts_paused: bool,
     opacity_slider: Entity<SliderState>,
-    /// The standing instructions, saved to `settings` when the field loses focus.
+    /// The standing instructions, saved to `settings` on blur and on quit.
     instructions_input: Entity<TextareaState>,
     opacity_focus: FocusHandle,
     opacity_drag_start: Option<u8>,
@@ -444,6 +444,7 @@ impl Halfstep {
         )
         .detach();
         cx.on_app_quit(|this, cx| {
+            this.commit_instructions(cx);
             if !this.shutdown_finished {
                 this.connections_view
                     .update(cx, |view, cx| view.cancel_pending(cx));
@@ -563,31 +564,11 @@ impl Halfstep {
 
             state
         });
-        cx.subscribe_in(
-            &instructions_input,
-            window,
-            |this, input, event, window, cx| {
-                if let InputEvent::Blur = event {
-                    let text = input.read(cx).value().trim().to_owned();
-
-                    if text.len() > MAX_INSTRUCTIONS_BYTES {
-                        this.settings_error = Some(format!(
-                            "Instructions are limited to {} KB and were not saved.",
-                            MAX_INSTRUCTIONS_BYTES / 1024
-                        ));
-                        cx.notify();
-
-                        return;
-                    }
-
-                    if text != this.settings.instructions {
-                        let mut settings = this.settings.clone();
-                        settings.instructions = text;
-                        this.update_settings(settings, window, cx);
-                    }
-                }
-            },
-        )
+        cx.subscribe_in(&instructions_input, window, |this, _, event, _, cx| {
+            if let InputEvent::Blur = event {
+                this.commit_instructions(cx);
+            }
+        })
         .detach();
 
         // Keep the bounds observer in its own entity: bounds_changed is also
@@ -1157,6 +1138,30 @@ impl Halfstep {
         true
     }
 
+    /// Saves the instructions field when it differs from the saved instructions.
+    fn commit_instructions(&mut self, cx: &mut Context<Self>) {
+        let text = self.instructions_input.read(cx).value().trim().to_owned();
+
+        if text.len() > MAX_INSTRUCTIONS_BYTES {
+            self.settings_error = Some(format!(
+                "Instructions are limited to {} KB and were not saved.",
+                MAX_INSTRUCTIONS_BYTES / 1024
+            ));
+            cx.notify();
+
+            return;
+        }
+
+        if text == self.settings.instructions {
+            return;
+        }
+
+        self.chat
+            .update(cx, |chat, cx| chat.set_instructions(text.clone(), cx));
+        self.settings.instructions = text;
+        self.persist_settings(cx);
+    }
+
     fn persist_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_error = match &self.settings_store {
             Some(store) => store.save(&self.settings).err().map(|error| {
@@ -1216,6 +1221,8 @@ impl Halfstep {
     }
 
     fn request_quit(&mut self, cx: &mut Context<Self>) {
+        // Quitting from the menu bar or with Command-Q does not blur the field.
+        self.commit_instructions(cx);
         if self.quitting {
             return;
         }
