@@ -90,7 +90,8 @@ pub(crate) fn show_pdf(
                     viewer.pdf = Some(PdfPages {
                         data,
                         count: pages.max(1),
-                        current: 1,
+                        shown: 1,
+                        requested: 1,
                         frame: image_size,
                         drawn: HashMap::from([(1, (image, image_size))]),
                     });
@@ -112,8 +113,10 @@ fn page_source(page: PdfPageImage) -> (ImageSource, Size<Pixels>) {
 struct PdfPages {
     data: Arc<Vec<u8>>,
     count: usize,
-    /// Counted from 1.
-    current: usize,
+    /// The page on screen, counted from 1, which the header names.
+    shown: usize,
+    /// The page last navigated to; ahead of `shown` while it is drawn.
+    requested: usize,
     /// The first page's size, which sizes the frame for every page: trimmed pages
     /// differ, and a frame that followed them would jump while paging.
     frame: Size<Pixels>,
@@ -334,12 +337,13 @@ impl ImagePreview {
         let Some(pdf) = self.pdf.as_mut() else {
             return;
         };
-        if number == 0 || number > pdf.count || number == pdf.current {
+        if number == 0 || number > pdf.count || number == pdf.requested {
             return;
         }
 
-        pdf.current = number;
+        pdf.requested = number;
         if let Some((image, image_size)) = pdf.drawn.get(&number).cloned() {
+            pdf.shown = number;
             self.show_page(image, image_size);
             cx.notify();
 
@@ -352,23 +356,39 @@ impl ImagePreview {
         });
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let Some(page) = drawing.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                let (image, image_size) = page_source(page);
-                let Some(pdf) = this.pdf.as_mut() else {
-                    return;
-                };
-                pdf.drawn.insert(number, (image.clone(), image_size));
-                // A later click may have moved on while this page was drawn.
-                if pdf.current == number {
-                    this.show_page(image, image_size);
-                    cx.notify();
-                }
-            });
+            let page = drawing.await.map(page_source);
+            let _ = this.update(cx, |this, cx| this.page_drawn(number, page, cx));
         })
         .detach();
+    }
+
+    /// Shows page `number` with its number once drawn, unless a later request moved
+    /// on. A page that could not be drawn leaves the shown page in place, and asking
+    /// for it again retries.
+    fn page_drawn(
+        &mut self,
+        number: usize,
+        page: Option<(ImageSource, Size<Pixels>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pdf) = self.pdf.as_mut() else {
+            return;
+        };
+        if let Some(drawn) = &page {
+            pdf.drawn.insert(number, drawn.clone());
+        }
+        if pdf.requested != number {
+            return;
+        }
+
+        match page {
+            Some((image, image_size)) => {
+                pdf.shown = number;
+                self.show_page(image, image_size);
+            }
+            None => pdf.requested = pdf.shown,
+        }
+        cx.notify();
     }
 
     fn show_page(&mut self, image: ImageSource, image_size: Size<Pixels>) {
@@ -379,11 +399,11 @@ impl ImagePreview {
     }
 
     fn step_page(&mut self, step: isize, cx: &mut Context<Self>) {
-        let Some(current) = self.pdf.as_ref().map(|pdf| pdf.current) else {
+        let Some(requested) = self.pdf.as_ref().map(|pdf| pdf.requested) else {
             return;
         };
 
-        self.go_to_page(current.saturating_add_signed(step), cx);
+        self.go_to_page(requested.saturating_add_signed(step), cx);
     }
 
     fn layout(&self, window: &Window, cx: &App) -> PreviewLayout {
@@ -486,7 +506,10 @@ impl Render for ImagePreview {
         let viewport_owner = cx.weak_entity();
         let radius = cx.theme().radius_lg;
         let surface = cx.theme().tokens.background;
-        let page_position = self.pdf.as_ref().map(|pdf| (pdf.current, pdf.count));
+        let page_position = self
+            .pdf
+            .as_ref()
+            .map(|pdf| (pdf.shown, pdf.requested, pdf.count));
         let percentage = if self.viewport.scale() > 0. {
             // Encoded image pixels and Retina display pixels coincide at 100%.
             format!(
@@ -522,7 +545,7 @@ impl Render for ImagePreview {
                             .items_center()
                             .gap(metrics.spacing(4.))
                             .map(|left| match page_position {
-                                Some((current, count)) => left
+                                Some((shown, requested, count)) => left
                                     .child(tooltip(
                                         "preview-previous-page-tooltip",
                                         "Previous page (←)",
@@ -531,7 +554,7 @@ impl Render for ImagePreview {
                                             .with_size(metrics.control_size())
                                             .icon(assets::IconName::ChevronLeft)
                                             .accessibility_label("Previous page")
-                                            .disabled(current <= 1)
+                                            .disabled(requested <= 1)
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| {
                                                     this.step_page(-1, cx)
@@ -543,7 +566,7 @@ impl Render for ImagePreview {
                                             .flex_none()
                                             .text_sm()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(format!("{current} of {count}")),
+                                            .child(format!("{shown} of {count}")),
                                     )
                                     .child(tooltip(
                                         "preview-next-page-tooltip",
@@ -553,7 +576,7 @@ impl Render for ImagePreview {
                                             .with_size(metrics.control_size())
                                             .icon(assets::IconName::ChevronRight)
                                             .accessibility_label("Next page")
-                                            .disabled(current >= count)
+                                            .disabled(requested >= count)
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| this.step_page(1, cx)),
                                             ),
@@ -851,7 +874,8 @@ mod tests {
                         preview.pdf = Some(PdfPages {
                             data: Arc::new(Vec::new()),
                             count: 2,
-                            current: 1,
+                            shown: 1,
+                            requested: 1,
                             frame: size(px(1700.), px(2000.)),
                             drawn: HashMap::new(),
                         });
@@ -884,6 +908,74 @@ mod tests {
         assert!(
             (zoom.center().x - first.center().x).abs() < px(1.),
             "the zoom buttons are centered: {zoom:?} in {first:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_pdf_names_the_page_it_shows(cx: &mut TestAppContext) {
+        let page_size = size(px(1700.), px(2000.));
+        let (window, viewer) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(UiMetrics::default());
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| {
+                    let mut preview =
+                        ImagePreview::new("report.pdf".into(), test_image().into(), page_size, cx);
+                    preview.pdf = Some(PdfPages {
+                        data: Arc::new(Vec::new()),
+                        count: 3,
+                        shown: 1,
+                        requested: 1,
+                        frame: page_size,
+                        drawn: HashMap::from([(1, (test_image().into(), page_size))]),
+                    });
+
+                    preview
+                })
+            })
+            .expect("open preview fixture")
+        });
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let drawn = || Some((ImageSource::from(test_image()), page_size));
+        let update =
+            |cx: &mut VisualTestContext,
+             change: &dyn Fn(&mut ImagePreview, &mut Context<ImagePreview>)| {
+                cx.update(|_, cx| viewer.update(cx, |viewer, cx| change(viewer, cx)));
+                viewer.read_with(cx, |viewer, _| {
+                    let pdf = viewer.pdf.as_ref().expect("a PDF");
+
+                    (pdf.shown, pdf.requested)
+                })
+            };
+
+        let failed = update(&mut cx, &|viewer, cx| {
+            viewer.pdf.as_mut().expect("a PDF").requested = 2;
+            viewer.page_drawn(2, None, cx);
+        });
+        assert_eq!(
+            failed,
+            (1, 1),
+            "a failed page keeps the shown page, so it can be retried"
+        );
+
+        let overtaken = update(&mut cx, &|viewer, cx| {
+            viewer.pdf.as_mut().expect("a PDF").requested = 3;
+            viewer.page_drawn(2, drawn(), cx);
+        });
+        assert_eq!(
+            overtaken,
+            (1, 3),
+            "a page finishing after a later request is not shown"
+        );
+
+        let arrived = update(&mut cx, &|viewer, cx| viewer.page_drawn(3, drawn(), cx));
+        assert_eq!(arrived, (3, 3));
+
+        let cached = update(&mut cx, &|viewer, cx| viewer.go_to_page(2, cx));
+        assert_eq!(
+            cached,
+            (2, 2),
+            "the overtaken page was kept and shows at once"
         );
     }
 
