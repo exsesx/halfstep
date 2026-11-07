@@ -482,7 +482,7 @@ impl ChatView {
             rejections.push(Rejection::Overflow(overflow));
         }
 
-        // Short text files read like a paste; several are kept apart by a blank line.
+        // Short text files read like a paste.
         if !inline.is_empty() {
             self.insert_in_composer(&inline.join("\n\n"), window, cx);
         }

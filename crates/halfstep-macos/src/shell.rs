@@ -256,7 +256,8 @@ pub(super) fn apply_screen_sharing_preference(window: &NSWindow) {
     window.setSharingType(sharing);
 }
 
-/// Changes between the compact overlay and expanded panel while keeping its top-left position.
+/// Changes between the compact overlay and expanded panel while keeping its top center,
+/// moved as needed to stay on the visible screen.
 ///
 /// Collapsed panels use the supplied size, with [`PanelSize::COLLAPSED`] as their
 /// minimum, and cannot be resized manually. Expanding
