@@ -935,7 +935,7 @@ impl Halfstep {
         let registered = match &mut self.menu_bar {
             Some(menu_bar) => shortcut
                 .register(menu_bar, value.as_deref())
-                .map_err(|error| sentence(&error.to_string())),
+                .map_err(|error| ui_kit::sentence(&error.to_string())),
             None => Err("The menu bar must be available to register a global shortcut.".to_owned()),
         };
 
@@ -1173,15 +1173,20 @@ impl Halfstep {
     /// Saves the instructions field when it differs from the saved instructions.
     fn commit_instructions(&mut self, cx: &mut Context<Self>) {
         let text = self.instructions_input.read(cx).value().trim().to_owned();
+        let too_long = format!(
+            "Instructions are limited to {} KB and were not saved.",
+            MAX_INSTRUCTIONS_BYTES / 1024
+        );
 
         if text.len() > MAX_INSTRUCTIONS_BYTES {
-            self.settings_error = Some(format!(
-                "Instructions are limited to {} KB and were not saved.",
-                MAX_INSTRUCTIONS_BYTES / 1024
-            ));
+            self.settings_error = Some(too_long);
             cx.notify();
 
             return;
+        }
+        if self.settings_error.as_ref() == Some(&too_long) {
+            self.settings_error = None;
+            cx.notify();
         }
 
         if text == self.settings.instructions {
@@ -1192,6 +1197,18 @@ impl Halfstep {
             .update(cx, |chat, cx| chat.set_instructions(text.clone(), cx));
         self.settings.instructions = text;
         self.persist_settings(cx);
+    }
+
+    /// Names the field whose edit is too long to save, which Quit must not drop.
+    fn edit_too_long_to_save(&self, cx: &App) -> Option<&'static str> {
+        if self.instructions_input.read(cx).value().trim().len() > MAX_INSTRUCTIONS_BYTES {
+            return Some("Instructions");
+        }
+
+        self.chat
+            .read(cx)
+            .chat_context_too_long(cx)
+            .then_some("Chat context")
     }
 
     /// Queues the settings and writes them on a background thread; quitting writes
@@ -1295,10 +1312,17 @@ impl Halfstep {
 
             return;
         }
+        if !discard && let Some(field) = self.edit_too_long_to_save(cx) {
+            self.quit_error = Some(format!(
+                "{field} is over {} KB and was not saved. Shorten it and quit again, or quit without saving.",
+                MAX_INSTRUCTIONS_BYTES / 1024
+            ));
+            self.reveal(window, cx);
+
+            return;
+        }
         self.quitting = true;
         self.quit_error = None;
-        self.connections_view
-            .update(cx, |view, cx| view.cancel_pending(cx));
         let settings = self.settings_store.clone();
         let stop = self.chat.read(cx).stop_engine(discard, cx);
         let connections = self.connections.clone();
@@ -1313,14 +1337,23 @@ impl Halfstep {
             if !discard && let Some(Err(error)) = settings_saved {
                 let _ = view.update_in(cx, |this, window, cx| {
                     this.quitting = false;
-                    this.quit_error = Some(format!(
-                        "Could not save settings: {error}. Free up space and quit again, or quit without saving."
-                    ));
+                    this.quit_error = Some(if out_of_space(&error) {
+                        format!(
+                            "Could not save settings: {error}. Free up space and quit again, or quit without saving."
+                        )
+                    } else {
+                        format!("Could not save settings: {error}. Quit without saving to close anyway.")
+                    });
                     this.reveal(window, cx);
                 });
 
                 return;
             }
+            // Only once quitting goes ahead, so Keep working keeps a sign-in going.
+            let _ = view.update(cx, |this, cx| {
+                this.connections_view
+                    .update(cx, |view, cx| view.cancel_pending(cx));
+            });
             let result = stop.await;
             let _ = runtime
                 .spawn(async move { settle_credentials(&connections).await })
@@ -1958,21 +1991,15 @@ impl Halfstep {
 }
 
 /// Starts a native error with a capital and ends it with a period, for a caption.
-fn sentence(text: &str) -> String {
-    let mut chars = text.chars();
-    let Some(first) = chars.next() else {
-        return String::new();
-    };
-    let mut sentence: String = first.to_uppercase().chain(chars).collect();
-
-    if !sentence.ends_with('.') {
-        sentence.push('.');
-    }
-
-    sentence
+/// Which model writes suggestions, and what each one sends.
+/// Whether `error` means the disk is full.
+fn out_of_space(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    )
 }
 
-/// Which model writes suggestions, and what each one sends.
 fn suggestion_caption(settings: &Settings) -> String {
     let Some(chat) = &settings.model_selection else {
         return "Suggestions use your chat model's connection once you choose a model.".to_owned();
@@ -3054,10 +3081,11 @@ mod tests {
 
     use super::{
         PillPointerState, SendAlternate, SendMessage, Stop, composer_bindings, opacity_after_key,
-        sentence, stepped_compact_at,
+        stepped_compact_at,
     };
     use crate::composer_keys::{Chord, ChordRole, chord_role};
     use crate::settings::SendMode;
+    use crate::ui_kit::sentence;
 
     fn pill_mouse_click() -> ClickEvent {
         let position = point(px(20.), px(15.));

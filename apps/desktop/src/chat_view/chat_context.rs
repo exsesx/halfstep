@@ -23,7 +23,7 @@ pub(super) struct ChatContextEditor {
     /// The conversation whose context the field holds.
     session: Option<SessionId>,
     /// That conversation's context as last loaded or saved, so an edit already saved
-    /// is not sent again after the conversation changes or is deleted.
+    /// is not sent again after the conversation changes; deleting it clears `session`.
     saved: String,
     _events: Subscription,
 }
@@ -51,19 +51,25 @@ impl ChatContextEditor {
 }
 
 impl ChatView {
-    /// Shows the Context screen with the open conversation's saved chat context.
+    /// Shows the Context screen with the open conversation's saved chat context, or
+    /// with its edit that could not be saved, so the edit can be shortened.
     pub(super) fn open_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.snapshot else {
             return;
         };
+        let id = session.id;
         let text = session.chat_context.clone().unwrap_or_default();
+        let keeps_edit =
+            self.chat_context.session == Some(id) && self.unsaved_chat_context(cx).is_some();
 
-        self.chat_context.session = Some(session.id);
-        self.chat_context.saved = text.trim().to_owned();
         self.stop_dictation(cx);
-        self.chat_context
-            .input
-            .update(cx, |input, cx| input.set_value(text, window, cx));
+        if !keeps_edit {
+            self.chat_context.session = Some(id);
+            self.chat_context.saved = text.trim().to_owned();
+            self.chat_context
+                .input
+                .update(cx, |input, cx| input.set_value(text, window, cx));
+        }
         self.screen = Screen::Context;
         cx.notify();
     }
@@ -83,10 +89,15 @@ impl ChatView {
         }
     }
 
-    /// Saves the field when it differs from the conversation's chat context.
+    /// Whether the field holds an edit too long to save, which Quit must not drop.
+    pub(crate) fn chat_context_too_long(&self, cx: &App) -> bool {
+        self.unsaved_chat_context(cx)
+            .is_some_and(|(_, text)| text.len() > MAX_INSTRUCTIONS_BYTES)
+    }
+
+    /// Saves the field when it differs from what was last loaded or saved.
     fn save_chat_context(&mut self, cx: &mut Context<Self>) {
-        let (Some(engine), Some((id, text))) = (self.engine.clone(), self.unsaved_chat_context(cx))
-        else {
+        let Some((id, text)) = self.unsaved_chat_context(cx) else {
             return;
         };
         if text.len() > MAX_INSTRUCTIONS_BYTES {
@@ -98,6 +109,9 @@ impl ChatView {
 
             return;
         }
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
 
         // The saved conversation arrives as an engine event, like other changes.
         cx.spawn(async move |view, cx| {
@@ -125,7 +139,7 @@ impl ChatView {
         cx: &App,
     ) -> impl Future<Output = Result<(), ChatError>> + use<> {
         let engine = self.engine.clone();
-        // Blurring already reported an edit too long to save; it cannot block quitting.
+        // Quit stops for an edit too long to save; quitting without saving drops it.
         let edit = self
             .unsaved_chat_context(cx)
             .filter(|(_, text)| text.len() <= MAX_INSTRUCTIONS_BYTES);
@@ -243,21 +257,79 @@ mod tests {
             );
         });
 
-        // Leaving and deleting the conversation leaves nothing to save at quit.
+        // Text that matches what was loaded is not an edit, even after the
+        // conversation is no longer open.
         window_cx.update(|_, cx| view.update(cx, |chat, _| chat.snapshot = None));
         window_cx.update(|_, cx| assert!(view.read(cx).unsaved_chat_context(cx).is_none()));
 
+        let edit = |text: String, window_cx: &mut VisualTestContext| {
+            window_cx.update(|window, cx| {
+                view.update(cx, |chat, cx| {
+                    chat.chat_context
+                        .input
+                        .update(cx, |input, cx| input.set_value(text, window, cx));
+                });
+            });
+        };
+
+        edit("x".repeat(MAX_INSTRUCTIONS_BYTES + 1), &mut window_cx);
+        window_cx.update(|_, cx| assert!(view.read(cx).chat_context_too_long(cx)));
+
+        edit("Edited".to_owned(), &mut window_cx);
+        let id = window_cx.update(|_, cx| {
+            let chat = view.read(cx);
+            let unsaved = chat.unsaved_chat_context(cx);
+
+            assert!(!chat.chat_context_too_long(cx));
+            assert_eq!(
+                unsaved.as_ref().map(|(_, text)| text.as_str()),
+                Some("Edited")
+            );
+
+            unsaved.expect("an edit").0
+        });
+
+        window_cx.update(|_, cx| view.update(cx, |chat, _| chat.forget_chat_context(id)));
+        window_cx.update(|_, cx| {
+            assert!(
+                view.read(cx).unsaved_chat_context(cx).is_none(),
+                "a deleted conversation's edit is not saved at quit"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn reopening_context_keeps_an_edit_that_could_not_be_saved(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(UiMetrics::default());
+        });
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| fixture(window, cx))
+            })
+            .expect("open chat context fixture")
+        });
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+        let long = "x".repeat(MAX_INSTRUCTIONS_BYTES + 1);
+
         window_cx.update(|window, cx| {
             view.update(cx, |chat, cx| {
+                chat.open_context(window, cx);
                 chat.chat_context
                     .input
-                    .update(cx, |input, cx| input.set_value("Edited", window, cx));
+                    .update(cx, |input, cx| input.set_value(long.clone(), window, cx));
+                chat.save_chat_context(cx);
+                chat.back_to_conversation(window, cx);
+                chat.open_context(window, cx);
             });
         });
-        window_cx.update(|_, cx| {
-            let unsaved = view.read(cx).unsaved_chat_context(cx);
 
-            assert_eq!(unsaved.map(|(_, text)| text).as_deref(), Some("Edited"));
+        window_cx.update(|_, cx| {
+            let chat = view.read(cx);
+
+            assert!(chat.error.is_some(), "the refused save is reported");
+            assert_eq!(chat.chat_context.input.read(cx).value().as_ref(), long);
         });
     }
 }

@@ -774,6 +774,22 @@ pub(crate) fn caption(text: impl Into<SharedString>, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// `text` as a sentence: a capital first letter and a final period, for engine
+/// and system errors shown beside Halfstep's own messages.
+pub(crate) fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut sentence: String = first.to_uppercase().chain(chars).collect();
+
+    if !sentence.ends_with('.') {
+        sentence.push('.');
+    }
+
+    sentence
+}
+
 #[cfg(test)]
 mod tests {
     use super::text_label;

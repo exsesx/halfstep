@@ -441,7 +441,7 @@ impl ChatView {
                     this.sessions = sessions;
                     this.busy = false;
                     this.apply_snapshot(snapshot, cx);
-                    this.error = unreadable.map(unreadable_message);
+                    this.error = unreadable;
                 })
                 .is_err()
             {
@@ -1235,7 +1235,7 @@ impl ChatView {
                         this.error = None;
                         if let Some((snapshot, unreadable)) = replacement {
                             this.apply_snapshot(snapshot, cx);
-                            this.error = unreadable.map(unreadable_message);
+                            this.error = unreadable;
                         }
                         this.forget_chat_context(id);
                         this.screen = Screen::History;
@@ -1303,7 +1303,7 @@ impl ChatView {
                 .as_ref()
                 .map_or("Conversation", |session| session.title.as_str()),
             Screen::History | Screen::ConfirmDelete(_) => "Conversations",
-            Screen::Context => "Chat context",
+            Screen::Context => "Context",
         };
         // No back button moves the title: the button that opened a screen stays
         // selected on it, and a second click in the same place goes back, as the
@@ -1353,7 +1353,7 @@ impl ChatView {
                             if in_context {
                                 "Back to conversation"
                             } else {
-                                "Inspect conversation context"
+                                "Context"
                             },
                         )
                         .selected(in_context)
@@ -2399,7 +2399,7 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let metrics = UiMetrics::read(cx);
         self.sync_suggestion(window, cx);
-        let error = self.visible_error();
+        let error = self.visible_error().map(|error| ui_kit::sentence(&error));
 
         let toast = self.toast.clone().map(|toast| {
             let pill = h_flex()
@@ -2614,18 +2614,20 @@ fn now_ms() -> u64 {
 
 /// Opens the newest conversation that can be read, or a new one when none can, so
 /// one damaged conversation leaves the rest usable; it stays listed for deletion.
-/// Also returns the first read error, to show.
+/// Also returns a message naming the first one that could not be read.
 async fn open_newest(
     engine: &ChatEngine,
     sessions: &[SessionSummary],
-) -> Result<(SessionSnapshot, Option<ChatError>), ChatError> {
+) -> Result<(SessionSnapshot, Option<String>), ChatError> {
     let mut unreadable = None;
 
     for session in sessions {
         match engine.session(session.id).await {
             Ok(snapshot) => return Ok((snapshot, unreadable)),
             Err(error @ (ChatError::Serialization(_) | ChatError::Inconsistent(_))) => {
-                unreadable.get_or_insert(error);
+                unreadable.get_or_insert_with(|| {
+                    format!("“{}” could not be opened: {error}.", session.title)
+                });
             }
             Err(error) => return Err(error),
         }
@@ -2633,10 +2635,6 @@ async fn open_newest(
     let snapshot = engine.create_session(history::UNTITLED.to_owned()).await?;
 
     Ok((snapshot, unreadable))
-}
-
-fn unreadable_message(error: ChatError) -> String {
-    format!("A conversation could not be opened: {error}.")
 }
 
 fn has_unfinished_work(session: &SessionSnapshot) -> bool {
