@@ -1586,7 +1586,6 @@ impl ChatView {
                 } else {
                     BubbleVariant::Ghost
                 })
-                // The sent column below caps the width; the bubble fills up to it.
                 .max_w_full()
                 .when(has_code, |bubble| bubble.w_full())
                 .content(surface.text_size(font_size).line_height(line_height))
@@ -1597,7 +1596,7 @@ impl ChatView {
                         .child(text),
                 )
         });
-        // Attachments lead what you sent, as they do in the composer, and follow a reply.
+        // Attachments lead sent messages and follow replies.
         let images = self.render_message_attachments(
             session.id,
             message.id,
