@@ -88,13 +88,15 @@ struct ExportImage {
 }
 
 impl ExportImage {
-    fn new(id: ImageId, image: ImageInput) -> Self {
+    /// The stored bytes carry only their type, so the name and page count come from the
+    /// message's descriptor.
+    fn new(attachment: &ImageAttachment, image: ImageInput) -> Self {
         Self {
-            id,
+            id: attachment.id,
             mime_type: image.mime_type,
             data: image.data,
-            name: image.name,
-            pages: image.pages,
+            name: attachment.name.clone(),
+            pages: attachment.pages,
         }
     }
 }
@@ -370,10 +372,7 @@ impl Store {
 
         for message in &session.messages {
             for attachment in &message.images {
-                images.push(ExportImage::new(
-                    attachment.id,
-                    self.image(id, attachment.id)?,
-                ));
+                images.push(ExportImage::new(attachment, self.image(id, attachment.id)?));
             }
         }
 

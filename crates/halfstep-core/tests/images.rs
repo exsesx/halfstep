@@ -5,8 +5,8 @@ use base64::Engine as _;
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatError, ChatRequest, ChatStream,
     EngineEvent, ImageInput, InputMode, MAX_CONTEXT_IMAGE_BYTES, MAX_IMAGE_BYTES,
-    MAX_IMAGE_DIMENSION, MAX_IMAGES_PER_MESSAGE, ModelSelection, Provider, SessionSnapshot,
-    StreamEvent,
+    MAX_IMAGE_DIMENSION, MAX_IMAGES_PER_MESSAGE, ModelSelection, PDF_MIME_TYPE, Provider,
+    SessionSnapshot, StreamEvent,
 };
 use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
 use rusqlite::Connection;
@@ -334,6 +334,40 @@ async fn images_are_durable_isolated_and_replayed_without_entering_snapshot_payl
         .unwrap();
     assert_eq!(count, 0, "conversation deletion cascades to image bytes");
     reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn exports_keep_attachment_names_and_pdf_page_counts() {
+    let database = TestDb::new();
+    let (backend, _requests) = backend();
+    let engine = ChatEngine::open(&database.0, backend, &Handle::current())
+        .await
+        .unwrap();
+    let session = engine.create_session("Report".into()).await.unwrap();
+    engine.stop(session.id).await.unwrap();
+    let pdf = ImageInput {
+        mime_type: PDF_MIME_TYPE.into(),
+        data: b"%PDF-1.7 fixture".to_vec(),
+        name: Some("report.pdf".into()),
+        pages: Some(3),
+    };
+
+    engine
+        .submit_with_images(
+            session.id,
+            "Summarize this".into(),
+            InputMode::Queue,
+            selection(),
+            vec![pdf],
+        )
+        .await
+        .unwrap();
+    let export: serde_json::Value =
+        serde_json::from_str(&engine.export_session(session.id).await.unwrap()).unwrap();
+
+    assert_eq!(export["images"][0]["name"], "report.pdf");
+    assert_eq!(export["images"][0]["pages"], 3);
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
