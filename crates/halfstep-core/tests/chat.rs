@@ -1029,6 +1029,61 @@ async fn context_blocked_input_can_be_removed_from_the_queue_before_it_runs() {
 }
 
 #[tokio::test]
+async fn withdrawing_every_queued_input_leaves_none_of_their_text_in_the_export() {
+    let database = TestDb::new();
+    let (backend, requests) = backend();
+    let engine = ChatEngine::open_with_config(
+        &database.0,
+        backend,
+        &Handle::current(),
+        EngineConfig {
+            context_budget_bytes: Some(256),
+            response_limit_bytes: 1024,
+            ..EngineConfig::default()
+        },
+    )
+    .await
+    .expect("open");
+    let events = engine.subscribe().await.expect("subscribe");
+    let session = engine
+        .create_session("New conversation".to_owned())
+        .await
+        .expect("create");
+
+    let blocked = engine
+        .submit(session.id, "x".repeat(300), InputMode::Queue, model())
+        .await
+        .expect("accept oversized input");
+    wait_for(&events, |session| session.paused).await;
+    let waiting = engine
+        .submit(
+            session.id,
+            "second-secret-draft".to_owned(),
+            InputMode::Queue,
+            model(),
+        )
+        .await
+        .expect("queue behind the blocked input");
+    let titled = engine
+        .remove_queued(session.id, blocked.message_id)
+        .await
+        .expect("withdraw the blocked input");
+    let emptied = engine
+        .remove_queued(session.id, waiting.message_id)
+        .await
+        .expect("withdraw the waiting input");
+
+    assert_eq!(titled.title, "second-secret-draft");
+    assert_eq!(emptied.title, "New conversation");
+    assert!(emptied.messages.is_empty());
+    assert!(requests.try_recv().is_err(), "nothing was sent");
+    let exported = engine.export_session(session.id).await.expect("export");
+    assert!(!exported.contains("secret-draft"), "{exported}");
+    assert!(!exported.contains("xxxxxxxxxx"), "{exported}");
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn registered_account_binding_survives_queued_restart() {
     let database = TestDb::new();
     let (backend, requests) = backend();

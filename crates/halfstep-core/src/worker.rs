@@ -1179,7 +1179,9 @@ impl Worker {
         if summary_unneeded {
             session.compacting = false;
         }
-        let mut event = json!({"kind": "dequeued", "message_id": target});
+        // No title in the event: it can come from another queued input, and the
+        // journal would keep it after that input is withdrawn too.
+        let event = json!({"kind": "dequeued", "message_id": target});
         if titled_from(&session, &message) {
             session.title = session
                 .messages
@@ -1189,7 +1191,6 @@ impl Worker {
                     || UNTITLED.to_owned(),
                     |next| conversation_title(&next.content),
                 );
-            event["title"] = json!(session.title);
         }
         session.updated_at_ms = now_ms();
         self.save_unsaved(id)?;
