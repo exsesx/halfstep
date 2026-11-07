@@ -1,4 +1,12 @@
-use std::{borrow::Cow, future::Future, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    cell::{OnceCell, RefCell},
+    future::Future,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 use gpui_kit::base::motion::{Transition, transition};
 use gpui_kit::component::ThemeStyled as _;
@@ -127,6 +135,9 @@ struct MessageView {
     appeared: Option<std::time::Instant>,
     /// Focuses the message's Copy button, whose row shows while it holds focus.
     actions_focus: FocusHandle,
+    /// The outline's preview of the message, made on first use and forgotten
+    /// when the message's text or attachments change.
+    preview: OnceCell<Option<SharedString>>,
 }
 
 impl MessageView {
@@ -152,6 +163,7 @@ impl MessageView {
             code_blocks: CodeBlocks::new(|_| {}),
             appeared: None,
             actions_focus: cx.focus_handle().tab_stop(true),
+            preview: OnceCell::new(),
         }
     }
 
@@ -170,6 +182,16 @@ impl MessageView {
     }
 }
 
+/// The composer's context readout and what it was counted from. Counting copies
+/// the retained conversation, so frames that change none of it, such as those
+/// releasing streamed words, reuse the last count.
+struct CachedUsage {
+    window_tokens: Option<usize>,
+    compact_at_percent: u8,
+    instructions: String,
+    usage: ContextUsage,
+}
+
 pub(crate) struct ChatView {
     input: Entity<TextareaState>,
     send_mode: SendMode,
@@ -186,6 +208,9 @@ pub(crate) struct ChatView {
     instructions: String,
     engine: Option<ChatEngine>,
     snapshot: Option<SessionSnapshot>,
+    /// The open conversation's context usage, until the snapshot or a setting it
+    /// counts changes. Cleared whenever `snapshot` is replaced.
+    context_usage: RefCell<Option<CachedUsage>>,
     sessions: Vec<SessionSummary>,
     message_views: Vec<MessageView>,
     /// The transcript's rows: one per message, hidden ones drawn empty.
@@ -211,7 +236,8 @@ pub(crate) struct ChatView {
     /// entrance and lets only the latest one hide itself.
     toast: Option<export::Toast>,
     toast_task: Option<Task<()>>,
-    /// Whether times use the 24-hour clock, as the system shows them; read each frame.
+    /// Whether times use the 24-hour clock, as the system shows them; read again
+    /// each time the window becomes active, since the setting is changed elsewhere.
     clock_24h: bool,
     /// Which transcript rows were last drawn in view, for the outline.
     visible_rows: outline::SharedRows,
@@ -284,6 +310,7 @@ impl ChatView {
             instructions: settings.instructions.clone(),
             engine: None,
             snapshot: None,
+            context_usage: RefCell::default(),
             sessions: Vec::new(),
             message_views: Vec::new(),
             scroller,
@@ -330,6 +357,18 @@ impl ChatView {
             let empty = input.read(cx).value().trim().is_empty();
             if empty != this.draft_empty {
                 this.draft_empty = empty;
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                return;
+            }
+
+            let clock_24h = halfstep_macos::uses_24_hour_clock();
+            if clock_24h != this.clock_24h {
+                this.clock_24h = clock_24h;
                 cx.notify();
             }
         })
@@ -610,6 +649,7 @@ impl ChatView {
                     .is_some_and(|current| current.id == id)
                 {
                     self.snapshot = None;
+                    self.context_usage.get_mut().take();
                     self.message_views.clear();
                     self.scroller
                         .update(cx, |scroller, cx| scroller.reset(0, cx));
@@ -683,14 +723,19 @@ impl ChatView {
                     self.scroller
                         .update(cx, |scroller, cx| scroller.splice(index..index + 1, 1, cx));
                 }
-                // A reply that stops or fails gains its note without new text.
-                let restated = self
+                let previous = self
                     .snapshot
                     .as_ref()
                     .and_then(|session| session.messages.get(index))
-                    .is_some_and(|previous| {
-                        previous.id == message.id && previous.status != message.status
-                    });
+                    .filter(|previous| previous.id == message.id);
+                let rewritten = previous.is_none_or(|previous| {
+                    previous.content != message.content || previous.images != message.images
+                });
+                if rewritten {
+                    view.preview.take();
+                }
+                // A reply that stops or fails gains its note without new text.
+                let restated = previous.is_some_and(|previous| previous.status != message.status);
                 if restated {
                     self.scroller.update(cx, |scroller, cx| {
                         scroller.remeasure_items(index..index + 1, cx)
@@ -754,6 +799,7 @@ impl ChatView {
         });
         self.update_summary(&snapshot);
         self.snapshot = Some(snapshot);
+        self.context_usage.get_mut().take();
         if reveal {
             self.start_reveal(cx);
         }
@@ -1345,6 +1391,39 @@ impl ChatView {
         }
     }
 
+    /// How full the next request's context is, counted again only when the
+    /// conversation, the model's window, the compaction threshold or the
+    /// instructions changed since the last count.
+    fn context_usage(&self) -> ContextUsage {
+        let Some(session) = &self.snapshot else {
+            return ContextUsage::default();
+        };
+        let window_tokens = self
+            .selection
+            .as_ref()
+            .and_then(halfstep_providers::context_window);
+        let mut cached = self.context_usage.borrow_mut();
+
+        if let Some(cached) = cached.as_ref().filter(|cached| {
+            cached.window_tokens == window_tokens
+                && cached.compact_at_percent == self.compact_at_percent
+                && cached.instructions == self.instructions
+        }) {
+            return cached.usage;
+        }
+
+        let usage =
+            session.context_usage(window_tokens, self.compact_at_percent, &self.instructions);
+        *cached = Some(CachedUsage {
+            window_tokens,
+            compact_at_percent: self.compact_at_percent,
+            instructions: self.instructions.clone(),
+            usage,
+        });
+
+        usage
+    }
+
     /// Whether a message's Copy and time show. They fade in while the pointer is
     /// over the message, never while a reply is still being written; their row is
     /// always laid out, so nothing shifts. A message with a status note, such as
@@ -1836,18 +1915,7 @@ impl ChatView {
         } else {
             self.render_key_hint(&hint_items, None, cx)
         };
-        let usage = self
-            .snapshot
-            .as_ref()
-            .map_or_else(ContextUsage::default, |session| {
-                session.context_usage(
-                    self.selection
-                        .as_ref()
-                        .and_then(halfstep_providers::context_window),
-                    self.compact_at_percent,
-                    &self.instructions,
-                )
-            });
+        let usage = self.context_usage();
         let context = ContextReadout::new(&usage);
         let send_label = match (reply_state, self.composer_mode) {
             (ReplyState::Idle, _) => "Send message",
@@ -2307,7 +2375,6 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let metrics = UiMetrics::read(cx);
         self.sync_suggestion(window, cx);
-        self.clock_24h = halfstep_macos::uses_24_hour_clock();
         let error = self
             .error
             .as_ref()
@@ -2653,6 +2720,7 @@ mod alignment_tests {
             instructions: String::new(),
             engine: None,
             snapshot: Some(session),
+            context_usage: RefCell::default(),
             sessions: Vec::new(),
             scroller: ChatView::new_scroller(message_views.len(), cx),
             outline_hover: None,
@@ -2750,6 +2818,39 @@ mod alignment_tests {
             window_cx.debug_bounds("message-2-day").is_some(),
             "a later day is"
         );
+    }
+
+    #[gpui::test]
+    fn context_usage_is_counted_again_when_what_it_counts_changes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, view) = cx.update(|cx| {
+            cx.set_global(UiMetrics::default());
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| fixture(window, cx))
+            })
+            .expect("open context usage fixture")
+        });
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+
+        window_cx.update(|_, cx| {
+            view.update(cx, |chat, cx| {
+                let first = chat.context_usage();
+                assert_eq!(chat.context_usage(), first, "kept while nothing changes");
+
+                let mut longer = chat.snapshot.clone().expect("fixture conversation");
+                longer.chat_context = Some("Some context. ".repeat(100));
+                chat.apply_snapshot(longer, cx);
+                let grown = chat.context_usage();
+                assert!(grown.estimated_tokens > first.estimated_tokens);
+
+                chat.instructions = "Answer briefly. ".repeat(100);
+                let instructed = chat.context_usage();
+                assert!(instructed.estimated_tokens > grown.estimated_tokens);
+
+                chat.compact_at_percent = 50;
+                assert_ne!(chat.context_usage(), instructed);
+            })
+        });
     }
 
     #[gpui::test]

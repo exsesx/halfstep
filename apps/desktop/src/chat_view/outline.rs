@@ -71,8 +71,12 @@ pub(super) struct Turn {
 }
 
 /// The transcript's turns in order. Queued messages are not sent yet, so they
-/// have none; a reply is the first one with something to show.
-pub(super) fn turns(session: &SessionSnapshot) -> Vec<Turn> {
+/// have none; a reply is the first one with something to show. `preview_of`
+/// previews a message, given its row and the characters to keep; see [`preview`].
+fn turns(
+    session: &SessionSnapshot,
+    preview_of: impl Fn(usize, &Message, usize) -> Option<SharedString>,
+) -> Vec<Turn> {
     let mut turns: Vec<Turn> = Vec::new();
 
     for (index, message) in session.messages.iter().enumerate() {
@@ -83,12 +87,12 @@ pub(super) fn turns(session: &SessionSnapshot) -> Vec<Turn> {
         match message.role {
             MessageRole::User => turns.push(Turn {
                 index,
-                prompt: preview(message, PROMPT_CHARACTERS).unwrap_or_default(),
+                prompt: preview_of(index, message, PROMPT_CHARACTERS).unwrap_or_default(),
                 reply: None,
             }),
             MessageRole::Assistant => {
                 if let Some(turn) = turns.last_mut().filter(|turn| turn.reply.is_none()) {
-                    turn.reply = preview(message, REPLY_CHARACTERS);
+                    turn.reply = preview_of(index, message, REPLY_CHARACTERS);
                 }
             }
             MessageRole::System => {}
@@ -103,16 +107,30 @@ pub(super) fn turns(session: &SessionSnapshot) -> Vec<Turn> {
 /// attachments is described; an empty one has no preview.
 fn preview(message: &Message, limit: usize) -> Option<SharedString> {
     let parts = split_message(&message.content);
-    let text = parts
+    let words = parts
         .typed
         .lines()
         .map(|line| line.trim_start().trim_start_matches(['#', '>']))
         .filter(|line| !line.starts_with("```"))
         .flat_map(str::split_whitespace)
         .map(|word| word.replace(['*', '`'], ""))
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+        .filter(|word| !word.is_empty());
+    let mut text = String::new();
+    let mut characters = 0;
+
+    // One character past `limit` is enough for `truncate` to mark the cut.
+    for word in words {
+        if characters > limit {
+            break;
+        }
+
+        if !text.is_empty() {
+            text.push(' ');
+            characters += 1;
+        }
+        text.push_str(&word);
+        characters += word.chars().count();
+    }
 
     if !text.is_empty() {
         return Some(truncate(&text, limit).into());
@@ -308,7 +326,15 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let turns = self.snapshot.as_ref().map(turns).unwrap_or_default();
+        let turns = self
+            .snapshot
+            .as_ref()
+            .map(|session| {
+                turns(session, |index, message, limit| {
+                    self.preview(index, message, limit)
+                })
+            })
+            .unwrap_or_default();
         let scrolls = transcript_scrolls(self.scroller.read(cx));
         let in_view = {
             let mut rows = self.visible_rows.borrow_mut();
@@ -468,6 +494,15 @@ impl ChatView {
         )
     }
 
+    /// The message's preview, kept on its view until the message changes. A
+    /// message is always previewed at its role's `limit`, so one kept preview fits.
+    fn preview(&self, index: usize, message: &Message, limit: usize) -> Option<SharedString> {
+        match self.message_views.get(index) {
+            Some(view) => view.preview.get_or_init(|| preview(message, limit)).clone(),
+            None => preview(message, limit),
+        }
+    }
+
     fn hover_outline_tick(&mut self, position: usize, hovered: bool, cx: &mut Context<Self>) {
         if hovered {
             self.outline_hover = Some(position);
@@ -531,6 +566,10 @@ mod tests {
 
     use super::*;
     use crate::chat_view::alignment_tests::fixture_with;
+
+    fn turns(session: &SessionSnapshot) -> Vec<Turn> {
+        super::turns(session, |_, message, limit| preview(message, limit))
+    }
 
     /// A saved conversation of `(role, content, status)` messages, none queued.
     fn conversation(messages: &[(&str, &str, &str)]) -> SessionSnapshot {
@@ -871,6 +910,56 @@ mod tests {
             assert_eq!(chat.scroller.read(cx).logical_scroll_top().item_ix, 2);
         });
         assert!(rail_focused(&mut window_cx), "going to a turn keeps focus");
+    }
+
+    #[gpui::test]
+    fn a_kept_preview_follows_a_reply_as_it_streams(cx: &mut TestAppContext) {
+        init(cx);
+        let streaming = |reply: &str| {
+            conversation(&[
+                ("User", "Question", "Complete"),
+                ("Assistant", reply, "Streaming"),
+            ])
+        };
+        let (mut window_cx, view) = open(streaming("First words"), 600., cx);
+        let reply = |window_cx: &mut VisualTestContext| {
+            view.read_with(window_cx, |chat, _| {
+                let session = chat.snapshot.as_ref().expect("open conversation");
+
+                super::turns(session, |index, message, limit| {
+                    chat.preview(index, message, limit)
+                })[0]
+                    .reply
+                    .clone()
+            })
+        };
+        assert_eq!(reply(&mut window_cx).as_deref(), Some("First words"));
+
+        window_cx.update(|_, cx| {
+            view.update(cx, |chat, cx| {
+                chat.apply_snapshot(streaming("First words and more"), cx)
+            })
+        });
+
+        assert_eq!(
+            reply(&mut window_cx).as_deref(),
+            Some("First words and more")
+        );
+    }
+
+    #[test]
+    fn previews_stop_at_their_limit_and_mark_the_cut() {
+        let long = "word ".repeat(10_000);
+        let session = conversation(&[("User", long.as_str(), "Complete")]);
+
+        assert_eq!(
+            preview(&session.messages[0], 9).as_deref(),
+            Some("word word…")
+        );
+        assert_eq!(
+            preview(&session.messages[0], 100_000).map(|text| text.len()),
+            Some(long.trim_end().len())
+        );
     }
 
     #[gpui::test]
