@@ -68,6 +68,19 @@ const KEY_RECHECK_DELAYS: [std::time::Duration; 2] = [
 ];
 // Match GPUI's two-point drag threshold while also accounting for window movement.
 const PILL_DRAG_THRESHOLD: f64 = 2.;
+/// How long quitting waits for credential writes and token renewal, so a stuck
+/// Keychain call cannot keep Halfstep from closing.
+const SETTLE_CREDENTIALS_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Waits for started credential work, up to [`SETTLE_CREDENTIALS_FOR`]. Must run
+/// on the Tokio runtime.
+async fn settle_credentials(connections: &Connections) {
+    let settled = tokio::time::timeout(SETTLE_CREDENTIALS_FOR, connections.settle_credentials());
+
+    if settled.await.is_err() {
+        eprintln!("Quitting before credential work finished, after waiting 10 seconds.");
+    }
+}
 
 #[derive(Default)]
 struct PillPointerState {
@@ -457,7 +470,7 @@ impl Halfstep {
                         Some(engine) => engine.shutdown().await,
                         None => Ok(()),
                     };
-                    connections.settle_credentials().await;
+                    settle_credentials(&connections).await;
 
                     result
                 });
@@ -1236,12 +1249,16 @@ impl Halfstep {
             .update(cx, |view, cx| view.cancel_pending(cx));
         let engine = self.chat.read(cx).engine();
         let connections = self.connections.clone();
+        let runtime = self.runtime.clone();
         self.quit_task = Some(cx.spawn(async move |view, cx| {
             let result = match engine {
                 Some(engine) => engine.shutdown().await.map_err(|error| error.to_string()),
                 None => Ok(()),
             };
-            connections.settle_credentials().await;
+            // On the Tokio runtime, whose timer the time limit needs.
+            let _ = runtime
+                .spawn(async move { settle_credentials(&connections).await })
+                .await;
             let _ = view.update(cx, |this, cx| match result {
                 Ok(()) => {
                     this.shutdown_finished = true;
