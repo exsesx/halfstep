@@ -959,7 +959,7 @@ async fn context_blocked_input_can_be_removed_from_the_queue_before_it_runs() {
     .expect("open");
     let events = engine.subscribe().await.expect("subscribe");
     let session = engine
-        .create_session("Blocked".to_owned())
+        .create_session("New conversation".to_owned())
         .await
         .expect("create");
     let blocked_text = "x".repeat(300);
@@ -1007,6 +1007,12 @@ async fn context_blocked_input_can_be_removed_from_the_queue_before_it_runs() {
             .all(|message| message.id != blocked.message_id)
     );
     assert!(removed.pending.is_empty());
+    assert_eq!(
+        removed.title, "Replacement",
+        "the title no longer comes from the withdrawn input"
+    );
+    let exported = engine.export_session(session.id).await.expect("export");
+    assert!(!exported.contains("xxxxxxxxxx"), "{exported}");
     assert!(matches!(
         engine.remove_queued(session.id, blocked.message_id).await,
         Err(ChatError::NotQueued)

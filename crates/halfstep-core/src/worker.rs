@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 use crate::compaction::{self, Prepared};
 use crate::context::{self, next_batch};
 use crate::store::Store;
-use crate::title::{self, conversation_title};
+use crate::title::{self, UNTITLED, conversation_title};
 use crate::{
     AcceptedInput, Backend, BackendError, ChatError, ChatRequest, Compaction,
     DEFAULT_CONTEXT_TOKENS, EngineConfig, EngineEvent, Failure, FailureKind, ImageAttachment,
@@ -343,7 +343,8 @@ impl ChatEngine {
 
     /// Withdraws a queued input that no run has started answering, removing it from
     /// history: its images are deleted and its text is blanked in the journal, so no
-    /// later export contains it.
+    /// later export contains it. A first-line title taken from it is replaced with the
+    /// next user message's, or the new-conversation title when none is left.
     ///
     /// # Errors
     /// Returns not-queued, not found, storage, or closed-worker errors.
@@ -981,7 +982,7 @@ impl Worker {
 
         if session.messages.is_empty()
             && !session.title_edited
-            && (session.title.trim().is_empty() || session.title == "New conversation")
+            && (session.title.trim().is_empty() || session.title == UNTITLED)
         {
             session.title = conversation_title(&message.content);
             event["title"] = json!(session.title);
@@ -1145,13 +1146,21 @@ impl Worker {
         if session.steered_through == Some(target) {
             session.steered_through = None;
         }
+        let mut event = json!({"kind": "dequeued", "message_id": target});
+        if titled_from(&session, &message) {
+            session.title = session
+                .messages
+                .iter()
+                .find(|message| message.role == Role::User)
+                .map_or_else(
+                    || UNTITLED.to_owned(),
+                    |next| conversation_title(&next.content),
+                );
+            event["title"] = json!(session.title);
+        }
         session.updated_at_ms = now_ms();
         self.save_unsaved(id)?;
-        self.store.withdraw(
-            &session,
-            &json!({"kind": "dequeued", "message_id": target}),
-            &message,
-        )?;
+        self.store.withdraw(&session, &event, &message)?;
         self.committed(&session);
         self.release(id, target)?;
 
@@ -2057,6 +2066,18 @@ fn batch_len(session: &SessionSnapshot, batch: &Batch) -> usize {
             .map_or_else(|| next_batch(session).len(), |end| end + 1),
         Batch::Next => next_batch(session).len(),
     }
+}
+
+/// Whether the automatic first-line title of `session` came from `withdrawn`, the
+/// earliest input it was accepted with.
+fn titled_from(session: &SessionSnapshot, withdrawn: &Message) -> bool {
+    !session.title_edited
+        && session.title == conversation_title(&withdrawn.content)
+        && session
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .all(|message| message.created_at_ms >= withdrawn.created_at_ms)
 }
 
 /// Steering puts `target` first in line: right after the inputs of the turn it

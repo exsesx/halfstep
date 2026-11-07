@@ -22,6 +22,9 @@ pub(crate) const TITLE_CHARACTER_LIMIT: usize = 60;
 /// The longest title a user may give a conversation; longer names are cut.
 pub const MAX_TITLE_CHARS: usize = 200;
 
+/// The title of a conversation nothing has been sent to, which the first input replaces.
+pub(crate) const UNTITLED: &str = "New conversation";
+
 /// Instructions for the title request, sent as its only system message.
 const INSTRUCTIONS: &str = "You name conversations between a user and an AI assistant. Read the start of the conversation and write a short title for it: two to six words naming its subject, in the language the user writes in, in sentence case. Write only the title, with no quotes, labels, markdown, or closing period.";
 

@@ -260,7 +260,8 @@ impl Store {
     }
 
     /// Commits a snapshot without the withdrawn `message`, deleting its images and
-    /// blanking its text in the journal so no export can contain it.
+    /// blanking its text, and the first-line title taken from it, in the journal so no
+    /// export can contain it.
     ///
     /// Only output deltas are ever replayed, so the redacted events keep their shape
     /// purely as a record that the input was accepted and withdrawn.
@@ -283,7 +284,7 @@ impl Store {
         }
 
         transaction.execute(
-            "UPDATE events SET payload = json_set(json_remove(payload, '$.message.images'),
+            "UPDATE events SET payload = json_set(json_remove(payload, '$.message.images', '$.title'),
                  '$.message.content', '', '$.withdrawn', json('true'))
              WHERE session_id = ?1 AND json_extract(payload, '$.kind') = 'accepted'
              AND json_extract(payload, '$.message.id') = ?2",
