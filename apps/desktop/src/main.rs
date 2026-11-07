@@ -83,6 +83,17 @@ async fn settle_credentials(connections: &Connections) {
     }
 }
 
+/// The version as the Settings footer names it, major and minor only.
+fn short_version() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    let mut parts = version.split('.');
+
+    match (parts.next(), parts.next()) {
+        (Some(major), Some(minor)) => format!("{major}.{minor}"),
+        _ => version.to_owned(),
+    }
+}
+
 #[derive(Default)]
 struct PillPointerState {
     press: Option<PillPress>,
@@ -1852,7 +1863,10 @@ impl Halfstep {
                             div()
                                 .text_size(metrics.text(11.))
                                 .text_color(cx.theme().muted_foreground)
-                                .child("Halfstep 0.1 · Settings save automatically on this Mac."),
+                                .child(format!(
+                                    "Halfstep {} · Settings save automatically on this Mac.",
+                                    short_version()
+                                )),
                         ),
                 )
                 .into_any_element()

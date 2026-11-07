@@ -1018,7 +1018,7 @@ impl ConnectionsView {
                     h_flex()
                         .gap(metrics.spacing(12.))
                         .items_center()
-                        .child(div().text_xs().child("Finish signing in in your browser."))
+                        .child(div().text_xs().child("Finish signing in with your browser."))
                         .child(
                             Button::new("cancel-chatgpt-login")
                                 .ghost()
