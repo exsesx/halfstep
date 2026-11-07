@@ -687,7 +687,7 @@ impl Halfstep {
                                     }
                                 }
                                 MenuBarAction::AskAboutScreen => this.ask_about_screen(window, cx),
-                                MenuBarAction::Quit => this.request_quit(cx),
+                                MenuBarAction::Quit => this.request_quit(window, cx),
                                 MenuBarAction::AccessibilityChanged => {
                                     this.refresh_accessibility(window, cx)
                                 }
@@ -1244,7 +1244,7 @@ impl Halfstep {
         self.open_settings(Some(SettingsTab::Providers), window, cx);
     }
 
-    fn request_quit(&mut self, cx: &mut Context<Self>) {
+    fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Quitting from the menu bar or with Command-Q does not blur the field.
         self.commit_instructions(cx);
         if self.quitting {
@@ -1262,13 +1262,13 @@ impl Halfstep {
         let stop = self.chat.read(cx).stop_engine(quit_anyway, cx);
         let connections = self.connections.clone();
         let runtime = self.runtime.clone();
-        self.quit_task = Some(cx.spawn(async move |view, cx| {
+        self.quit_task = Some(cx.spawn_in(window, async move |view, cx| {
             let result = stop.await;
             // On the Tokio runtime, whose timer the time limit needs.
             let _ = runtime
                 .spawn(async move { settle_credentials(&connections).await })
                 .await;
-            let _ = view.update(cx, |this, cx| match result {
+            let _ = view.update_in(cx, |this, window, cx| match result {
                 Ok(()) => {
                     this.shutdown_finished = true;
                     cx.quit();
@@ -1284,9 +1284,11 @@ impl Halfstep {
                     this.quitting = false;
                     this.quit_save_failed = true;
                     this.shell_error = Some(format!(
-                        "Could not finish saving the conversation: {error}. Quit again to close Halfstep."
+                        "Could not save the conversation: {error}. Quit again to try once more; if saving still fails, Halfstep closes without the unsaved reply."
                     ));
-                    cx.notify();
+                    // Quitting from the menu bar leaves the panel collapsed, where
+                    // the error would not show.
+                    this.reveal(window, cx);
                 }
             });
         }));
@@ -2744,9 +2746,12 @@ impl Render for Halfstep {
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.settings_error = None;
-                                        this.shell_error = None;
-                                        this.quit_save_failed = false;
+                                        // Only the error on show; a quit error under
+                                        // a settings error keeps its retry.
+                                        if this.settings_error.take().is_none() {
+                                            this.shell_error = None;
+                                            this.quit_save_failed = false;
+                                        }
                                         cx.notify();
                                     },
                                 )),
@@ -2844,7 +2849,9 @@ fn main() {
             KeyBinding::new("cmd-.", Stop, Some("Halfstep")),
         ]);
         cx.bind_keys(composer_bindings());
-        cx.on_action(|_: &Quit, cx| with_main_window(cx, |view, _, cx| view.request_quit(cx)));
+        cx.on_action(|_: &Quit, cx| {
+            with_main_window(cx, |view, window, cx| view.request_quit(window, cx))
+        });
         cx.on_action(|_: &Hide, cx| {
             with_main_window(cx, |view, window, cx| view.collapse(window, cx))
         });
