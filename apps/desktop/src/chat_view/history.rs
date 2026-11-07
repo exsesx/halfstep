@@ -249,7 +249,7 @@ impl ChatView {
             .on_confirm({
                 let view = view.clone();
                 let ids = ids.clone();
-                move |index: IndexPath, _, cx| {
+                move |index: IndexPath, window, cx| {
                     let Some(id) = ids
                         .get(index.section)
                         .and_then(|group| group.get(index.row))
@@ -257,7 +257,7 @@ impl ChatView {
                     else {
                         return;
                     };
-                    let _ = view.update(cx, |this, cx| this.select_conversation(id, cx));
+                    let _ = view.update(cx, |this, cx| this.select_conversation(id, window, cx));
                 }
             })
             .empty(move |_, _, _| {

@@ -1130,7 +1130,7 @@ impl ChatView {
         );
     }
 
-    fn new_conversation(&mut self, cx: &mut Context<Self>) {
+    fn new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(engine) = self.engine.clone() else {
             return;
         };
@@ -1144,15 +1144,14 @@ impl ChatView {
             .as_ref()
             .is_some_and(|session| session.messages.is_empty() && session.pending.is_empty())
         {
-            self.screen = Screen::Conversation;
-            cx.notify();
+            self.back_to_conversation(window, cx);
 
             return;
         }
         self.busy = true;
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let result = engine.create_session(history::UNTITLED.to_owned()).await;
-            let _ = view.update(cx, |this, cx| {
+            let _ = view.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
                     Ok(snapshot) => {
@@ -1160,6 +1159,7 @@ impl ChatView {
                         this.error = None;
                         this.notice = None;
                         this.apply_snapshot(snapshot, cx);
+                        this.focus_input(window, cx);
                     }
                     Err(error) => this.error = Some(error.to_string()),
                 }
@@ -1169,7 +1169,7 @@ impl ChatView {
         .detach();
     }
 
-    fn select_conversation(&mut self, id: SessionId, cx: &mut Context<Self>) {
+    fn select_conversation(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(engine) = self.engine.clone() else {
             return;
         };
@@ -1183,7 +1183,7 @@ impl ChatView {
             .filter(|session| has_unfinished_work(session))
             .map(|session| session.id);
         self.busy = true;
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let result = async {
                 if let Some(previous) = previous.filter(|previous| *previous != id) {
                     engine.stop(previous).await?;
@@ -1192,7 +1192,7 @@ impl ChatView {
                 engine.session(id).await
             }
             .await;
-            let _ = view.update(cx, |this, cx| {
+            let _ = view.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
                     Ok(snapshot) => {
@@ -1200,6 +1200,7 @@ impl ChatView {
                         this.error = None;
                         this.notice = None;
                         this.apply_snapshot(snapshot, cx);
+                        this.focus_input(window, cx);
                     }
                     Err(error) => this.error = Some(error.to_string()),
                 }
@@ -1347,7 +1348,7 @@ impl ChatView {
                     "New conversation",
                 )
                 .disabled(self.busy)
-                .on_click(cx.listener(|this, _, _, cx| this.new_conversation(cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.new_conversation(window, cx))),
             )
             .child(
                 div()
