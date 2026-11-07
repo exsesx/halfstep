@@ -55,6 +55,7 @@ impl ChatView {
         let text = session.chat_context.clone().unwrap_or_default();
 
         self.chat_context.session = Some(session.id);
+        self.stop_dictation(cx);
         self.chat_context
             .input
             .update(cx, |input, cx| input.set_value(text, window, cx));

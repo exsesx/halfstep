@@ -66,6 +66,7 @@ impl ChatView {
     /// highlighted until the pointer or the arrow keys pick one.
     pub(super) fn show_history(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
         self.cancel_queued_edit(cx);
+        self.stop_dictation(cx);
         self.screen = Screen::History;
         self.history_query
             .update(cx, |query, cx| query.set_value("", window, cx));

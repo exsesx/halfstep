@@ -469,6 +469,23 @@ mod tests {
     }
 
     #[gpui::test]
+    fn leaving_the_composer_for_another_screen_stops_listening(cx: &mut TestAppContext) {
+        let screens: [fn(&mut ChatView, &mut Window, &mut Context<ChatView>); 2] =
+            [ChatView::show_history, ChatView::open_context];
+
+        for show in screens {
+            let (mut window_cx, view, _) = open(cx);
+            start(&mut window_cx, &view);
+            assert!(status(&mut window_cx, &view).is_capturing());
+
+            window_cx.update(|window, cx| view.update(cx, |chat, cx| show(chat, window, cx)));
+            window_cx.run_until_parked();
+
+            assert!(!status(&mut window_cx, &view).is_capturing());
+        }
+    }
+
+    #[gpui::test]
     fn denied_access_explains_where_to_turn_it_on(cx: &mut TestAppContext) {
         let (mut window_cx, view, recognizer) = open(cx);
 
