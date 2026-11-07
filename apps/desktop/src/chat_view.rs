@@ -247,6 +247,8 @@ pub(crate) struct ChatView {
     screen: Screen,
     busy: bool,
     error: Option<String>,
+    /// The conversation's saved error once dismissed, hidden until it changes.
+    dismissed_error: Option<String>,
     notice: Option<String>,
     capturing: bool,
     capture_task: Option<Task<()>>,
@@ -332,6 +334,7 @@ impl ChatView {
             screen: Screen::Conversation,
             busy: true,
             error: None,
+            dismissed_error: None,
             notice: None,
             capturing: false,
             capture_task: None,
@@ -682,6 +685,9 @@ impl ChatView {
     }
 
     fn apply_snapshot(&mut self, snapshot: SessionSnapshot, cx: &mut Context<Self>) {
+        if snapshot.last_error != self.dismissed_error {
+            self.dismissed_error = None;
+        }
         let switched = self
             .snapshot
             .as_ref()
@@ -1433,6 +1439,27 @@ impl ChatView {
         let pointed = (self.message_hover == Some(index) || noted) && !writing;
 
         pointed || self.message_views[index].actions_focus.is_focused(window)
+    }
+
+    /// The error under the composer: this view's own, or else the conversation's
+    /// saved one unless it was dismissed.
+    fn visible_error(&self) -> Option<String> {
+        let saved = self
+            .snapshot
+            .as_ref()
+            .and_then(|session| session.last_error.as_ref())
+            .filter(|saved| self.dismissed_error.as_ref() != Some(*saved));
+
+        self.error.as_ref().or(saved).cloned()
+    }
+
+    fn dismiss_error(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        self.dismissed_error = self
+            .snapshot
+            .as_ref()
+            .and_then(|session| session.last_error.clone());
+        cx.notify();
     }
 
     fn typed_text(&self, id: MessageId) -> Option<String> {
@@ -2381,15 +2408,7 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let metrics = UiMetrics::read(cx);
         self.sync_suggestion(window, cx);
-        let error = self
-            .error
-            .as_ref()
-            .or_else(|| {
-                self.snapshot
-                    .as_ref()
-                    .and_then(|session| session.last_error.as_ref())
-            })
-            .cloned();
+        let error = self.visible_error();
 
         let toast = self.toast.clone().map(|toast| {
             let pill = h_flex()
@@ -2487,12 +2506,23 @@ impl Render for ChatView {
             }))
             .when_some(error, |this, error| {
                 this.child(
-                    div()
+                    h_flex()
+                        .items_start()
+                        .gap(metrics.spacing(8.))
                         .px(metrics.spacing(16.))
                         .pb(metrics.spacing(12.))
-                        .text_xs()
-                        .text_color(cx.theme().danger)
-                        .child(error),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(error),
+                        )
+                        .child(
+                            icon_button("dismiss-chat-error", assets::IconName::Close, "Dismiss")
+                                .on_click(cx.listener(|this, _, _, cx| this.dismiss_error(cx))),
+                        ),
                 )
             })
             .children(self.render_screen_permission(cx))
@@ -2747,6 +2777,7 @@ mod alignment_tests {
             screen: Screen::Conversation,
             busy: false,
             error: None,
+            dismissed_error: None,
             notice: None,
             capturing: false,
             capture_task: None,
@@ -2856,6 +2887,45 @@ mod alignment_tests {
                 assert_ne!(chat.context_usage(), instructed);
             })
         });
+    }
+
+    #[gpui::test]
+    fn a_dismissed_error_stays_hidden_until_it_changes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, view) = cx.update(|cx| {
+            cx.set_global(UiMetrics::default());
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| fixture(window, cx))
+            })
+            .expect("open error fixture")
+        });
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+        let receive = |window_cx: &mut VisualTestContext, error: Option<&str>| {
+            window_cx.update(|_, cx| {
+                view.update(cx, |chat, cx| {
+                    let mut snapshot = chat.snapshot.clone().expect("a conversation");
+                    snapshot.last_error = error.map(str::to_owned);
+                    chat.apply_snapshot(snapshot, cx);
+
+                    chat.visible_error()
+                })
+            })
+        };
+
+        assert_eq!(
+            receive(&mut window_cx, Some("Rate limited")).as_deref(),
+            Some("Rate limited")
+        );
+
+        window_cx.update(|_, cx| view.update(cx, |chat, cx| chat.dismiss_error(cx)));
+        assert_eq!(receive(&mut window_cx, Some("Rate limited")), None);
+
+        assert_eq!(receive(&mut window_cx, None), None);
+        assert_eq!(
+            receive(&mut window_cx, Some("Rate limited")).as_deref(),
+            Some("Rate limited"),
+            "the same error after a cleared one is new"
+        );
     }
 
     #[gpui::test]
