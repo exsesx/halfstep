@@ -1126,6 +1126,17 @@ impl ChatView {
         );
     }
 
+    /// Whether the open conversation is still a new one, with no messages and no chat
+    /// context, saved or not, so New conversation can stay in it.
+    fn open_conversation_is_new(&self, cx: &App) -> bool {
+        self.snapshot.as_ref().is_some_and(|session| {
+            session.messages.is_empty()
+                && session.pending.is_empty()
+                && session.chat_context.is_none()
+                && !self.unsaved_context_sessions(cx).contains(&session.id)
+        })
+    }
+
     fn new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(engine) = self.engine.clone() else {
             return;
@@ -1134,12 +1145,7 @@ impl ChatView {
             return;
         }
         self.cancel_queued_edit(cx);
-        // An open conversation with nothing in it is already a new one.
-        if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|session| session.messages.is_empty() && session.pending.is_empty())
-        {
+        if self.open_conversation_is_new(cx) {
             self.back_to_conversation(window, cx);
 
             return;

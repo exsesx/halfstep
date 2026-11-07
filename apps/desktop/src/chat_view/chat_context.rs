@@ -502,4 +502,43 @@ mod tests {
             assert!(chat.unsaved_context_sessions(cx).is_empty());
         });
     }
+
+    #[gpui::test]
+    fn new_conversation_leaves_a_conversation_with_chat_context(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(UiMetrics::default());
+        });
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = fixture(window, cx);
+                    if let Some(session) = &mut view.snapshot {
+                        session.messages.clear();
+                        session.pending.clear();
+                    }
+
+                    view
+                })
+            })
+            .expect("open chat context fixture")
+        });
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+
+        window_cx.update(|_, cx| assert!(view.read(cx).open_conversation_is_new(cx)));
+
+        window_cx.update(|_, cx| {
+            view.update(cx, |chat, _| {
+                if let Some(session) = &mut chat.snapshot {
+                    session.chat_context = Some("Postgres migration notes".to_owned());
+                }
+            });
+        });
+        window_cx.update(|_, cx| {
+            assert!(
+                !view.read(cx).open_conversation_is_new(cx),
+                "saved chat context makes it written in"
+            );
+        });
+    }
 }
