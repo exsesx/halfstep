@@ -223,6 +223,56 @@ async fn the_first_reply_is_followed_by_one_title_from_the_title_model() {
 }
 
 #[tokio::test]
+async fn the_title_leaves_out_inputs_still_waiting_in_the_queue() {
+    let fixture = open(true).await;
+    let session = fixture
+        .engine
+        .create_session("New conversation".to_owned())
+        .await
+        .expect("create session");
+    fixture
+        .engine
+        .submit(
+            session.id,
+            "Plan a weekend in Lisbon".to_owned(),
+            InputMode::Queue,
+            model(),
+        )
+        .await
+        .expect("accept input");
+    let reply = next_attempt(&fixture.requests).await;
+    fixture
+        .engine
+        .submit(
+            session.id,
+            "QUEUED-QUESTION".to_owned(),
+            InputMode::Queue,
+            model(),
+        )
+        .await
+        .expect("queue input");
+
+    complete(&reply, "A synthetic answer.").await;
+    let attempts = [
+        next_attempt(&fixture.requests).await,
+        next_attempt(&fixture.requests).await,
+    ];
+    let titling = attempts
+        .iter()
+        .find(|attempt| attempt.request.purpose == RequestPurpose::Title)
+        .expect("the first reply asks for a title");
+    let transcript = &titling.request.messages[1].content;
+
+    assert!(
+        transcript.contains("Plan a weekend in Lisbon"),
+        "{transcript}"
+    );
+    assert!(!transcript.contains("QUEUED-QUESTION"), "{transcript}");
+
+    fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn regenerating_replaces_the_title_and_a_failure_keeps_it() {
     let fixture = open(true).await;
     let session = fixture

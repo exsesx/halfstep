@@ -59,18 +59,30 @@ pub(crate) fn conversation_title(content: &str) -> String {
 }
 
 /// The request for a title written by `selection`, or `None` before the user has
-/// written anything.
+/// sent anything.
 ///
 /// It sends the opening messages as one plain transcript: typed text, with attached
-/// text and images named but not sent. Instructions and chat context are left out.
+/// text and images named but not sent. Instructions and chat context are left out, as
+/// are queued inputs no run has taken yet, since they can still be edited, withdrawn,
+/// or bound to another connection.
 pub(crate) fn title_request(
     session: &SessionSnapshot,
     selection: ModelSelection,
 ) -> Option<ChatRequest> {
+    let unstarted = |message: &Message| {
+        session
+            .pending
+            .iter()
+            .any(|pending| pending.message_id == message.id)
+            && !session
+                .runs
+                .iter()
+                .any(|run| run.inputs().contains(&message.id))
+    };
     let opening = session
         .messages
         .iter()
-        .filter(|message| message.role != Role::System)
+        .filter(|message| message.role != Role::System && !unstarted(message))
         .take(OPENING_MESSAGES)
         .collect::<Vec<_>>();
 
