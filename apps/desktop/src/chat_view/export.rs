@@ -1,17 +1,13 @@
 //! Exporting a conversation: copied or saved, as Markdown to read or as JSON with
 //! its full context and history.
 
-use std::{
-    ffi::OsString,
-    fs,
-    io::{self, Write as _},
-    path::{Path, PathBuf},
-};
+use std::path::PathBuf;
 
 use gpui_kit::{AppContext as _, ClipboardItem, Context, SharedString, Window};
 use halfstep_core::{Role, SessionSnapshot};
 
 use super::{ChatView, in_transcript, timestamps};
+use crate::files::write_replacing;
 
 /// What an export holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,31 +184,6 @@ impl ChatView {
     }
 }
 
-/// Writes `text` to a sibling file first, so a failed write leaves an existing file
-/// at `path` untouched.
-fn write_replacing(path: &Path, text: &str) -> io::Result<()> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
-    let mut pending_name = OsString::from(".");
-    pending_name.push(name);
-    pending_name.push(".partial");
-    let pending = path.with_file_name(pending_name);
-    let written = fs::File::create(&pending).and_then(|mut file| {
-        file.write_all(text.as_bytes())?;
-        file.sync_all()
-    });
-
-    match written.and_then(|()| fs::rename(&pending, path)) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = fs::remove_file(&pending);
-
-            Err(error)
-        }
-    }
-}
-
 /// A brief confirmation at the bottom left, such as "Copied".
 #[derive(Clone)]
 pub(super) struct Toast {
@@ -264,38 +235,8 @@ const TOAST_FOR: std::time::Duration = std::time::Duration::from_millis(1600);
 
 #[cfg(test)]
 mod tests {
-    use super::{ExportFormat, file_name, markdown, write_replacing};
+    use super::{ExportFormat, file_name, markdown};
     use halfstep_core::SessionSnapshot;
-
-    #[test]
-    fn saving_over_an_export_replaces_it_and_leaves_no_partial_file() {
-        let directory = std::env::temp_dir().join(format!(
-            "halfstep-export-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time after epoch")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&directory).expect("create test directory");
-        let path = directory.join("chat.json");
-        std::fs::write(&path, "old").expect("write earlier export");
-
-        write_replacing(&path, "new").expect("replace export");
-
-        assert_eq!(std::fs::read_to_string(&path).expect("read export"), "new");
-        assert_eq!(
-            std::fs::read_dir(&directory)
-                .expect("list directory")
-                .count(),
-            1,
-            "only the export remains"
-        );
-
-        assert!(write_replacing(&directory.join("missing/chat.json"), "new").is_err());
-        assert_eq!(std::fs::read_to_string(&path).expect("read export"), "new");
-        std::fs::remove_dir_all(&directory).expect("test cleanup");
-    }
 
     #[test]
     fn markdown_lists_the_transcript_with_authors_and_rules() {

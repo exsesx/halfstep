@@ -25,6 +25,7 @@ use tokio::{runtime::Handle, task::AbortHandle};
 
 use crate::{
     appearance::UiMetrics,
+    files::write_replacing,
     model_names,
     model_picker::{ModelChoices, PROVIDERS, provider_name, same_model},
     tooltips::tooltip,
@@ -170,10 +171,8 @@ impl CatalogCache {
             io::Error::new(io::ErrorKind::InvalidInput, "cache path has no directory")
         })?;
         fs::create_dir_all(parent)?;
-        let pending = self.path.with_extension("json.tmp");
-        fs::write(&pending, bytes)?;
 
-        fs::rename(pending, &self.path)
+        write_replacing(&self.path, bytes)
     }
 }
 

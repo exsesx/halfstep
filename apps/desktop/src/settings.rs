@@ -6,6 +6,8 @@ use halfstep_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::files::write_replacing;
+
 pub(crate) const MIN_OPACITY: u8 = 50;
 pub(crate) const MAX_OPACITY: u8 = 100;
 
@@ -278,11 +280,8 @@ impl SettingsStore {
             )
         })?;
         fs::create_dir_all(parent)?;
-        let pending_path = self.path.with_extension("json.tmp");
-        fs::write(&pending_path, bytes)?;
-        fs::rename(pending_path, &self.path)?;
 
-        Ok(())
+        write_replacing(&self.path, bytes)
     }
 }
 

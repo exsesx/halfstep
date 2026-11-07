@@ -5,6 +5,7 @@ mod code_blocks;
 mod composer_keys;
 mod connections_view;
 mod diagnostics;
+mod files;
 mod image_preview;
 mod model_names;
 mod model_picker;
