@@ -616,7 +616,7 @@ impl Worker {
                 continue;
             }
 
-            session.paused = true;
+            session.paused |= !session.pending.is_empty();
             // An unfinished summary was never saved; Resume writes it again.
             session.compacting = false;
 
@@ -1146,6 +1146,15 @@ impl Worker {
         if session.steered_through == Some(target) {
             session.steered_through = None;
         }
+        // A summary only makes room for the inputs after it, so none left means none needed.
+        let summary_unneeded = session.pending.is_empty()
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.session.id == id && active.compacting());
+        if summary_unneeded {
+            session.compacting = false;
+        }
         let mut event = json!({"kind": "dequeued", "message_id": target});
         if titled_from(&session, &message) {
             session.title = session
@@ -1161,6 +1170,9 @@ impl Worker {
         session.updated_at_ms = now_ms();
         self.save_unsaved(id)?;
         self.store.withdraw(&session, &event, &message)?;
+        if summary_unneeded && let Some(active) = self.active.take() {
+            active.task.abort();
+        }
         self.committed(&session);
         self.release(id, target)?;
 

@@ -202,12 +202,16 @@ impl Store {
     /// a nonempty queue, a completed run removes its own input, and steering removes the
     /// head only after stopping the active run. So the pending count,
     /// which every snapshot write refreshes, is a complete filter. Unprojected output is
-    /// included as well, so its replay can never be skipped.
+    /// included as well, so its replay can never be skipped, and so is a summary flag
+    /// that earlier builds could leave set after withdrawing its last input. Inside a
+    /// string value the quotes would be escaped, so only the snapshot's own field
+    /// matches the text search.
     pub(crate) fn unfinished(&self) -> Result<Vec<SessionId>, ChatError> {
         let mut statement = self.connection.prepare(
             "SELECT id FROM sessions WHERE pending_count > 0 OR EXISTS (
                  SELECT 1 FROM events WHERE events.session_id = sessions.id
                  AND events.sequence > sessions.projected_sequence)
+                 OR instr(snapshot, '\"compacting\":true') > 0
              ORDER BY id ASC",
         )?;
         let ids = statement

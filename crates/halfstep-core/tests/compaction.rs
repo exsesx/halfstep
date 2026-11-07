@@ -539,6 +539,59 @@ async fn restart_during_a_summary_pauses_without_a_partial_summary() {
 }
 
 #[tokio::test]
+async fn withdrawing_the_last_input_during_a_summary_ends_it_and_survives_a_restart() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    fixture.fill().await;
+    let summarizing = fixture.attempt().await;
+    assert!(summarizing.summarizing());
+    let queued = fixture.wait_for(|state| state.compacting).await.pending[0].message_id;
+
+    let withdrawn = fixture
+        .engine
+        .remove_queued(fixture.session, queued)
+        .await
+        .expect("withdraw the input being summarized for");
+
+    assert!(withdrawn.pending.is_empty());
+    assert!(!withdrawn.compacting && !withdrawn.paused);
+    // Canceled output is dropped, whether or not the aborted stream still listens.
+    let _ = summarizing
+        .output
+        .send(Ok(StreamEvent::TextDelta("UNNEEDED SUMMARY".to_owned())))
+        .await;
+    let reloaded = fixture.engine.session(fixture.session).await.expect("load");
+    assert!(!reloaded.compacting && reloaded.compactions.is_empty());
+    fixture.engine.shutdown().await.expect("shutdown");
+    drop(fixture);
+
+    // Earlier builds saved this state: nothing queued and the summary still marked.
+    let stuck = SessionSnapshot {
+        compacting: true,
+        ..withdrawn
+    };
+    rusqlite::Connection::open(&database.0)
+        .expect("open fixture database")
+        .execute(
+            "UPDATE sessions SET snapshot = ?1 WHERE id = ?2",
+            rusqlite::params![
+                serde_json::to_string(&stuck).expect("serialize fixture"),
+                stuck.id.to_string()
+            ],
+        )
+        .expect("write the stuck state");
+    let reopened = Fixture::open(&database).await;
+    let recovered = reopened
+        .engine
+        .session(stuck.id)
+        .await
+        .expect("load recovered session");
+
+    assert!(!recovered.compacting && !recovered.paused);
+    reopened.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn the_model_window_sets_the_budget_when_the_engine_has_no_cap() {
     let database = TestDb::new();
     // 90% of 3,000 tokens at three bytes each is 8,100 bytes, just under the capped budget.
