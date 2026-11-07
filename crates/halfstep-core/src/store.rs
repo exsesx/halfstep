@@ -10,7 +10,7 @@ use crate::{
 };
 
 /// The schema this build writes. Older versions migrate forward; newer ones are rejected.
-pub(crate) const SCHEMA_VERSION: i64 = 5;
+pub(crate) const SCHEMA_VERSION: i64 = 6;
 
 /// Version 4 embeds each attachment as base64 with its name and PDF page count;
 /// version 3 added explicit encoded images; version 2 added incremental output deltas.
@@ -53,6 +53,13 @@ const SCHEMA_V4: &str = "CREATE TABLE images (
 /// How many messages each session holds, so the picker tells an untouched
 /// conversation from one renamed to the placeholder title without reading snapshots.
 const SCHEMA_V5: &str = "ALTER TABLE sessions ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0;";
+
+/// Whether each session has chat context, so the picker keeps a conversation that has
+/// context but no messages. A snapshot holds the field only when it is set, and a quote
+/// inside a string value would be escaped, so the text search matches only the field.
+const SCHEMA_V6: &str =
+    "ALTER TABLE sessions ADD COLUMN has_chat_context INTEGER NOT NULL DEFAULT 0;
+     UPDATE sessions SET has_chat_context = 1 WHERE instr(snapshot, '\"chat_context\":') > 0;";
 
 pub(crate) struct Store {
     connection: Connection,
@@ -189,8 +196,8 @@ impl Store {
 
     pub(crate) fn list(&self) -> Result<Vec<SessionSummary>, ChatError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, title, updated_at_ms, paused, pending_count, message_count FROM sessions
-             ORDER BY updated_at_ms DESC, id ASC",
+            "SELECT id, title, updated_at_ms, paused, pending_count, message_count,
+             has_chat_context FROM sessions ORDER BY updated_at_ms DESC, id ASC",
         )?;
         let summaries = statement
             .query_map([], summary)?
@@ -397,11 +404,13 @@ fn write_snapshot(
     let payload = serde_json::to_string(event)?;
     transaction.execute(
         "INSERT INTO sessions
-         (id, updated_at_ms, snapshot, title, paused, pending_count, message_count)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         (id, updated_at_ms, snapshot, title, paused, pending_count, message_count,
+          has_chat_context)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(id) DO UPDATE SET updated_at_ms = excluded.updated_at_ms,
          snapshot = excluded.snapshot, title = excluded.title, paused = excluded.paused,
-         pending_count = excluded.pending_count, message_count = excluded.message_count",
+         pending_count = excluded.pending_count, message_count = excluded.message_count,
+         has_chat_context = excluded.has_chat_context",
         params![
             session.id.to_string(),
             i64::try_from(session.updated_at_ms).unwrap_or(i64::MAX),
@@ -410,6 +419,7 @@ fn write_snapshot(
             session.paused,
             i64::try_from(session.pending.len()).unwrap_or(i64::MAX),
             i64::try_from(session.messages.len()).unwrap_or(i64::MAX),
+            session.chat_context.is_some(),
         ],
     )?;
     transaction.execute(
@@ -467,6 +477,11 @@ fn migrate(connection: &mut Connection) -> Result<(), ChatError> {
         transaction.execute_batch(SCHEMA_V5)?;
         backfill_message_counts(&transaction)?;
         version = 5;
+    }
+
+    if version == 5 {
+        transaction.execute_batch(SCHEMA_V6)?;
+        version = 6;
     }
 
     debug_assert_eq!(
@@ -535,6 +550,7 @@ fn summary(row: &Row<'_>) -> rusqlite::Result<SessionSummary> {
             .map_err(|error| conversion_failure(4, Type::Integer, error))?,
         message_count: usize::try_from(message_count)
             .map_err(|error| conversion_failure(5, Type::Integer, error))?,
+        has_chat_context: row.get(6)?,
     })
 }
 

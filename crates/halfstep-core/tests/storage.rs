@@ -29,7 +29,7 @@ const SCHEMA_V1: &str = "PRAGMA journal_mode = WAL;
      PRAGMA user_version = 1;";
 
 /// The schema this build writes; bump with each migration.
-const CURRENT_SCHEMA: i64 = 5;
+const CURRENT_SCHEMA: i64 = 6;
 
 #[tokio::test]
 async fn version_three_migration_retains_ids_snapshots_and_unprojected_text() {
@@ -583,6 +583,59 @@ async fn reopening_a_migrated_store_changes_nothing() {
         "already-paused recovered sessions are not journaled again"
     );
     assert_eq!(backend.0.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn chat_context_marks_a_conversation_written_in_before_and_after_migration() {
+    let database = TestDb::new();
+    let backend = Arc::new(CountingBackend::default());
+    let engine = open(&database, &backend).await;
+    let with_context = engine
+        .create_session("New conversation".to_owned())
+        .await
+        .expect("create");
+    let without = engine
+        .create_session("New conversation".to_owned())
+        .await
+        .expect("create");
+    engine
+        .set_chat_context(with_context.id, Some("Postgres migration notes".to_owned()))
+        .await
+        .expect("save chat context");
+    let listed = engine.list_sessions().await.expect("list");
+    engine.shutdown().await.expect("shutdown");
+
+    let marked = |summaries: &[SessionSummary], id| {
+        summaries
+            .iter()
+            .find(|summary| summary.id == id)
+            .expect("listed")
+            .has_chat_context
+    };
+    assert!(marked(&listed, with_context.id));
+    assert!(!marked(&listed, without.id));
+
+    // Back to a version 5 file, as the previous build left it.
+    database
+        .connect()
+        .execute_batch(
+            "ALTER TABLE sessions DROP COLUMN has_chat_context;
+             PRAGMA user_version = 5;",
+        )
+        .expect("downgrade to version 5");
+    let reopened = open(&database, &backend).await;
+    let migrated = reopened
+        .list_sessions()
+        .await
+        .expect("list after migration");
+    reopened.shutdown().await.expect("shutdown");
+
+    assert_eq!(user_version(&database.connect()), CURRENT_SCHEMA);
+    assert!(
+        marked(&migrated, with_context.id),
+        "backfilled from the snapshot"
+    );
+    assert!(!marked(&migrated, without.id));
 }
 
 #[tokio::test]

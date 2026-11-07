@@ -666,6 +666,7 @@ impl ChatView {
             paused: snapshot.paused,
             pending_count: snapshot.pending.len(),
             message_count: snapshot.messages.len(),
+            has_chat_context: snapshot.chat_context.is_some(),
         };
         match self
             .sessions

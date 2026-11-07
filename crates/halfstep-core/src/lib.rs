@@ -100,7 +100,7 @@
 //!
 //! # Storage and recovery
 //!
-//! SQLite (schema version 5, WAL, `synchronous=FULL`, foreign keys) stores session
+//! SQLite (schema version 6, WAL, `synchronous=FULL`, foreign keys) stores session
 //! snapshots, a journal that only withdrawal rewrites, and image blobs in their own table. Session rows
 //! keep picker columns, so listing never decodes transcripts. Migration from versions
 //! 0 to 4 runs in one transaction and is one-way; a newer schema is rejected before any

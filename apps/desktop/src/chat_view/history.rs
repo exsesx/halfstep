@@ -33,9 +33,10 @@ pub(super) struct DayGroup<'a> {
 }
 
 /// Groups `sessions`, already newest first, under day labels. Conversations never
-/// written in are left out, except those in `kept` (the open one, and any with a
-/// Context edit not yet saved, so it can be reached), so new chats do not pile up.
-/// A conversation with messages always shows, even one renamed to the placeholder.
+/// written in (no messages and no chat context) are left out, except those in `kept`
+/// (the open one, and any with a Context edit not yet saved, so it can be reached), so
+/// new chats do not pile up. A written-in conversation always shows, even one renamed
+/// to the placeholder.
 pub(super) fn day_groups<'a>(
     sessions: &'a [SessionSummary],
     kept: &[SessionId],
@@ -44,7 +45,7 @@ pub(super) fn day_groups<'a>(
     let mut groups: Vec<DayGroup<'a>> = Vec::new();
 
     for session in sessions {
-        let untouched = session.message_count == 0;
+        let untouched = session.message_count == 0 && !session.has_chat_context;
         if untouched && !kept.contains(&session.id) {
             continue;
         }
@@ -493,6 +494,7 @@ mod tests {
             paused: false,
             pending_count: 0,
             message_count,
+            has_chat_context: false,
         }
     }
 
@@ -507,6 +509,10 @@ mod tests {
             summary(4, "Postgres migration", now_ms - DAY - 1_000, 4),
             // Renamed to the placeholder after a reply.
             summary(5, UNTITLED, now_ms - DAY - 2_000, 2),
+            SessionSummary {
+                has_chat_context: true,
+                ..summary(6, UNTITLED, now_ms - DAY - 3_000, 0)
+            },
         ];
         let open = sessions[2].id;
         let with_unsaved_context = sessions[1].id;
@@ -538,8 +544,8 @@ mod tests {
         );
         assert_eq!(
             titles[1].1,
-            [sessions[3].id, sessions[4].id],
-            "a written-in conversation shows whatever its title"
+            [sessions[3].id, sessions[4].id, sessions[5].id],
+            "a written-in conversation shows whatever its title, and saved context counts"
         );
     }
 }

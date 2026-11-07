@@ -355,6 +355,9 @@ pub struct SessionSummary {
     /// conversation was never written in, whatever its title says.
     #[serde(default)]
     pub message_count: usize,
+    /// Whether the conversation has chat context, which also makes it written in.
+    #[serde(default)]
+    pub has_chat_context: bool,
 }
 
 /// Evidence that an input transaction committed before inference could start.
