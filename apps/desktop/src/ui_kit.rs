@@ -75,7 +75,7 @@ pub(crate) fn pressed_fill(cx: &App) -> Hsla {
 }
 
 /// White at `dark` or black at `light` opacity, stronger under Increase Contrast.
-fn veil(dark: f32, light: f32, cx: &App) -> Hsla {
+pub(crate) fn veil(dark: f32, light: f32, cx: &App) -> Hsla {
     let contrast = if UiMetrics::read(cx).increase_contrast {
         1.8
     } else {

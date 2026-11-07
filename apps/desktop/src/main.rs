@@ -952,7 +952,6 @@ impl Halfstep {
         self.sync_shortcut_recorders(cx);
     }
 
-    /// Shows each saved shortcut in its recorder.
     fn sync_shortcut_recorders(&self, cx: &mut Context<Self>) {
         for shortcut in GlobalShortcut::ALL {
             let saved = shortcut.saved(&self.settings).cloned();
@@ -1297,8 +1296,9 @@ impl Halfstep {
     /// the unsaved text; with it, Halfstep saves what it can and closes regardless.
     fn quit(&mut self, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
         let too_long = (!discard).then(|| self.edit_too_long_to_save(cx)).flatten();
-        // Quitting from the menu bar or with Command-Q does not blur the field. An
-        // edit too long to save is left out, so its row does not replace another error.
+        // Quitting from the menu bar or with Command-Q does not blur the field. While
+        // an edit is too long to save, Instructions wait, so the limit row does not
+        // replace another error; they are committed on the next blur or Quit.
         if too_long.is_none() {
             self.commit_instructions(cx);
         }
@@ -2775,11 +2775,8 @@ impl Render for Halfstep {
             .rounded(corner_radius)
             .bg(cx.theme().background.opacity(background_alpha))
             .when(hairline, |this| {
-                this.border(px(0.5)).border_color(if cx.theme().is_dark() {
-                    gpui_kit::hsla(0., 0., 1., 0.16)
-                } else {
-                    gpui_kit::hsla(0., 0., 0., 0.10)
-                })
+                this.border(px(0.5))
+                    .border_color(ui_kit::veil(0.16, 0.10, cx))
             })
             .text_color(cx.theme().foreground)
             .line_height(px(metrics.body_line_height))
