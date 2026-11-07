@@ -74,7 +74,7 @@ use attachments::{PendingImage, PendingText};
 use chat_context::ChatContextEditor;
 use dictation::Dictation;
 use pending_tray::QueuedEdit;
-use screen_permission::ScreenPermission;
+use screen_permission::{Retry, ScreenPermission};
 use suggestion::Suggestions;
 
 /// A message's actions fade in this quickly when the pointer reaches it.
@@ -1270,7 +1270,7 @@ impl ChatView {
                             .push(PendingImage::from_capture(capture));
                     }
                     Err(halfstep_macos::CaptureError::PermissionDenied) => {
-                        this.screen_permission.denied()
+                        this.screen_permission.denied(Retry::Draft)
                     }
                     Err(error) => {
                         this.screen_permission.failed(error.to_string());
