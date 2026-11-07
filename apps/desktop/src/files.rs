@@ -11,8 +11,9 @@ use std::{
     },
 };
 
-/// A file saved off the UI thread. Writes run one at a time, and each writes the
-/// newest queued bytes, so the file always ends with the last save.
+/// A file saved off the UI thread. Writes run one at a time and each writes the
+/// newest queued bytes, so an older save never lands after a newer one. Bytes that
+/// fail to write stay queued until a newer save replaces them.
 #[derive(Debug)]
 pub(crate) struct QueuedFile {
     path: PathBuf,
@@ -39,8 +40,9 @@ impl QueuedFile {
     }
 
     /// Writes the newest queued bytes once any write already running finishes.
-    /// Returns `None` when an earlier call already wrote them. Blocks, so the UI
-    /// calls it from a background task, or at quit to finish the last save.
+    /// Returns `None` when nothing is queued: an earlier call wrote the bytes, or
+    /// none were queued. On failure the bytes stay queued, so a later call retries
+    /// them. Blocks, so the UI calls it from a background task, or at quit.
     pub(crate) fn write_queued(&self) -> Option<io::Result<()>> {
         let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         let bytes = self
@@ -53,7 +55,16 @@ impl QueuedFile {
             None => Ok(()),
         };
 
-        Some(written.and_then(|()| write_replacing(&self.path, bytes)))
+        let written = written.and_then(|()| write_replacing(&self.path, &bytes));
+
+        if written.is_err() {
+            self.queued
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert(bytes);
+        }
+
+        Some(written)
     }
 }
 
@@ -177,6 +188,35 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(file.path()).expect("read file"),
             "second"
+        );
+        std::fs::remove_dir_all(&directory).expect("test cleanup");
+    }
+
+    #[test]
+    fn a_failed_queued_write_is_retried_without_a_new_save() {
+        let directory = std::env::temp_dir().join(format!(
+            "halfstep-queued-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).expect("create test directory");
+        let blocker = directory.join("blocked");
+        std::fs::write(&blocker, "a file where the folder belongs").expect("block folder");
+        let file = QueuedFile::new(blocker.join("settings.json"));
+
+        file.queue(b"instructions".to_vec());
+        let failed = file.write_queued();
+        std::fs::remove_file(&blocker).expect("unblock folder");
+        let retried = file.write_queued();
+
+        assert!(matches!(failed, Some(Err(_))), "{failed:?}");
+        assert!(matches!(retried, Some(Ok(()))), "{retried:?}");
+        assert_eq!(
+            std::fs::read_to_string(file.path()).expect("read file"),
+            "instructions"
         );
         std::fs::remove_dir_all(&directory).expect("test cleanup");
     }

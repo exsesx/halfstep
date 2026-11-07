@@ -1299,10 +1299,28 @@ impl Halfstep {
         self.quit_error = None;
         self.connections_view
             .update(cx, |view, cx| view.cancel_pending(cx));
+        let settings = self.settings_store.clone();
         let stop = self.chat.read(cx).stop_engine(discard, cx);
         let connections = self.connections.clone();
         let runtime = self.runtime.clone();
         self.quit_task = Some(cx.spawn_in(window, async move |view, cx| {
+            // Settings first, while a failure can still keep Halfstep open; the
+            // quit hook retries them when quitting without saving.
+            let settings_saved = match settings {
+                Some(store) => cx.background_spawn(async move { store.write_queued() }).await,
+                None => None,
+            };
+            if !discard && let Some(Err(error)) = settings_saved {
+                let _ = view.update_in(cx, |this, window, cx| {
+                    this.quitting = false;
+                    this.quit_error = Some(format!(
+                        "Could not save settings: {error}. Free up space and quit again, or quit without saving."
+                    ));
+                    this.reveal(window, cx);
+                });
+
+                return;
+            }
             let result = stop.await;
             let _ = runtime
                 .spawn(async move { settle_credentials(&connections).await })
