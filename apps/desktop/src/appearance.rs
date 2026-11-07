@@ -63,7 +63,6 @@ impl UiMetrics {
     }
 
     pub fn update_accessibility(&mut self, preferences: halfstep_macos::AccessibilityPreferences) {
-        // Reject unusable native metrics and bound layout growth to readable sizes.
         let size = preferences.preferred_body_font_size;
         self.body_font_size = if size.is_finite() {
             size.clamp(14., 32.) as f32

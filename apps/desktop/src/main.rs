@@ -57,17 +57,16 @@ use shortcut_recorder::{ShortcutRecorder, ShortcutRecorderEvent};
 use tokio::runtime::Handle;
 use ui_kit::{caption, icon_button, segmented, setting_row, settings_section};
 
-// The titlebar is drawn by the app; AppKit retains the resizable window style.
 const PANEL_WIDTH: f32 = 520.;
 const PANEL_HEIGHT: f32 = 640.;
-// The expanded native material's corner radius (`halfstep_macos` material).
+/// The expanded native material's corner radius (`halfstep_macos` material).
 const PANEL_CORNER_RADIUS: f32 = 18.;
-// When to check again that the opened panel is still key, after AppKit settles.
+/// When to check again that the opened panel is still key, after AppKit settles.
 const KEY_RECHECK_DELAYS: [std::time::Duration; 2] = [
     std::time::Duration::from_millis(60),
     std::time::Duration::from_millis(250),
 ];
-// Match GPUI's two-point drag threshold while also accounting for window movement.
+/// Matches GPUI's two-point drag threshold while also accounting for window movement.
 const PILL_DRAG_THRESHOLD: f64 = 2.;
 /// How long quitting waits for credential writes and token renewal, so a stuck
 /// Keychain call cannot keep Halfstep from closing.
@@ -2869,6 +2868,8 @@ fn main() {
                     cx,
                 )),
                 window_min_size: Some(size(px(440.), px(460.))),
+                // The titlebar is drawn by the app; AppKit retains the resizable
+                // window style.
                 titlebar: Some(TitlebarOptions {
                     title: Some("Halfstep".into()),
                     appears_transparent: true,

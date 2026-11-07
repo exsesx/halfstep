@@ -9,7 +9,6 @@ use halfstep_core::{Role, SessionSnapshot};
 use super::{ChatView, in_transcript, timestamps};
 use crate::files::write_replacing;
 
-/// What an export holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ExportFormat {
     /// The transcript, readable anywhere.

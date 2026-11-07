@@ -58,7 +58,6 @@ const CARD_FADE: Duration = Duration::from_millis(140);
 /// keeps only the fade.
 const CARD_TRAVEL: Pixels = px(4.);
 
-/// Thickness of a tick.
 const TICK_THICKNESS: Pixels = px(2.);
 
 /// One message sent and the start of its reply, as the rail shows them.

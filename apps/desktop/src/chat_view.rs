@@ -2495,7 +2495,6 @@ impl Render for ChatView {
                     ui_kit::screen_enter("screen-delete", self.render_delete(target, cx), cx)
                 }
             })
-            // Bottom left, over whatever is there, and only as wide as its text.
             .relative()
             .children(toast.map(|toast| {
                 div()
@@ -2549,7 +2548,6 @@ fn hint_tooltip(items: &[HintItem], cx: &App) -> String {
         .join(" · ")
 }
 
-/// Whether Markdown text is a single fenced code block and nothing else.
 fn is_only_fenced_code(text: &str) -> bool {
     let lines: Vec<&str> = text.trim().lines().map(str::trim_start).collect();
     let is_fence = |line: &str| line.starts_with("```") || line.starts_with("~~~");
@@ -3168,11 +3166,11 @@ mod alignment_tests {
                     "the model button hugs its name: {button:?}"
                 );
 
-                // The transcript is the second column, after the outline's; layout
-                // snaps it to the pixel grid.
+                // The transcript starts at the panel margin; layout snaps it to the
+                // pixel grid.
                 assert!(
                     (reply.left() - outline::transcript_leading(metrics)).abs() <= px(0.5),
-                    "the reply starts after the outline column in {density:?} at {body_font_size}pt: {reply:?}"
+                    "the reply starts at the panel margin in {density:?} at {body_font_size}pt: {reply:?}"
                 );
 
                 let button = window_cx
