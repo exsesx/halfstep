@@ -32,6 +32,9 @@ commit_preprocessors = [
 ]
 commit_parsers = [
     { message = "^Merge (pull request|branch|remote-tracking branch)", skip = true },
+    # These two commits once added and removed vendored agent skills; history was
+    # later rewritten without those files, so they no longer describe any change.
+    { message = "^chore(\\(skills\\))?: (add project-local rust agent skills|stop tracking the vendored agent skills)", skip = true },
     { message = "^feat", group = "Features" },
     { message = "^fix", group = "Fixes" },
     { message = "^perf", group = "Performance" },
