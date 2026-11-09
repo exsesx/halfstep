@@ -110,13 +110,13 @@
 //!
 //! # Storage and recovery
 //!
-//! SQLite (schema version 8, WAL, `synchronous=FULL`, foreign keys) stores session
+//! SQLite (schema version 9, WAL, `synchronous=FULL`, foreign keys) stores session
 //! snapshots, a journal that only withdrawal and replaced text rewrite, and image blobs in their own table. Session rows
 //! keep picker columns apart from snapshots, so listing never reads transcripts. Migration from versions
-//! 0 to 7 runs in one transaction and is one-way; a newer schema is rejected before any
+//! 0 to 8 runs in one transaction and is one-way; a newer schema is rejected before any
 //! change. Streaming text is checkpointed every 500 ms as `output_delta` journal rows; a
-//! full snapshot advances a watermark that absorbs earlier deltas, so loading replays
-//! each delta once. A crash can lose text received since the last checkpoint, never an
+//! full snapshot advances a watermark that absorbs and deletes earlier deltas, so
+//! loading replays each delta once. A crash can lose text received since the last checkpoint, never an
 //! acknowledged input. A failed write instead stops the run, reports
 //! [`EngineEvent::StorageFailed`], and keeps the conversation's interrupted, paused
 //! state in memory; the next change to that conversation, its export, or shutdown writes

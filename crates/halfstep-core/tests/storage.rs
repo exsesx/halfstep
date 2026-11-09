@@ -29,7 +29,7 @@ const SCHEMA_V1: &str = "PRAGMA journal_mode = WAL;
      PRAGMA user_version = 1;";
 
 /// The schema this build writes; bump with each migration.
-const CURRENT_SCHEMA: i64 = 8;
+const CURRENT_SCHEMA: i64 = 9;
 
 #[tokio::test]
 async fn version_three_migration_retains_ids_snapshots_and_unprojected_text() {
@@ -63,6 +63,19 @@ async fn version_three_migration_retains_ids_snapshots_and_unprojected_text() {
         .execute(
             "INSERT INTO events (session_id, payload) VALUES (?1, ?2)",
             params![CRASHED, delta],
+        )
+        .unwrap();
+    let absorbed = json!({"kind": "output_delta", "run_id": "20000000-0000-4000-8000-000000000001", "text": "Answer"}).to_string();
+    connection
+        .execute(
+            "INSERT INTO events (session_id, payload) VALUES (?1, ?2)",
+            params![DONE, absorbed],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE sessions SET projected_sequence = last_insert_rowid() WHERE id = ?1",
+            [DONE],
         )
         .unwrap();
     let completed_before: Value = connection
@@ -102,14 +115,17 @@ async fn version_three_migration_retains_ids_snapshots_and_unprojected_text() {
         completed_after["messages"], completed_before["messages"],
         "completed text history is not rewritten"
     );
-    let retained_delta: String = connection
+    let deltas: i64 = connection
         .query_row(
-            "SELECT payload FROM events WHERE payload = ?1",
-            [&delta],
+            "SELECT COUNT(*) FROM events WHERE json_extract(payload, '$.kind') = 'output_delta'",
+            [],
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(retained_delta, delta);
+    assert_eq!(
+        deltas, 0,
+        "migration deletes the absorbed delta and recovery absorbs the replayed one"
+    );
     let image_count: i64 = connection
         .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))
         .unwrap();

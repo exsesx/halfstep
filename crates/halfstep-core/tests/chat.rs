@@ -640,7 +640,7 @@ async fn export_and_delete_cover_history_working_state_and_journal() {
     let exported: serde_json::Value =
         serde_json::from_str(&engine.export_session(session.id).await.expect("export"))
             .expect("valid JSON");
-    assert_eq!(exported["schema_version"], 4);
+    assert_eq!(exported["schema_version"], 5);
     assert_eq!(
         exported["session"]["messages"][1]["content"],
         "Retained answer"
@@ -1285,10 +1285,13 @@ async fn first_accepted_input_titles_default_sessions_with_a_unicode_character_b
     engine.shutdown().await.expect("shutdown");
 }
 
-/// The durable row and journal length at one instant, used to emulate a process crash.
+/// The durable row, journal length, and unprojected journal rows at one instant, used
+/// to emulate a process crash. A clean shutdown's commit deletes the deltas it
+/// absorbs, so restoring puts them back.
 struct CrashPoint {
     columns: (String, i64, String, bool, i64, i64),
     last_sequence: i64,
+    unprojected: Vec<(i64, String)>,
 }
 
 impl CrashPoint {
@@ -1315,10 +1318,20 @@ impl CrashPoint {
         let last_sequence = connection
             .query_row("SELECT MAX(sequence) FROM events", [], |row| row.get(0))
             .expect("capture journal length");
+        let unprojected = connection
+            .prepare("SELECT sequence, payload FROM events WHERE session_id = ?1 AND sequence > ?2")
+            .expect("prepare journal query")
+            .query_map(rusqlite::params![id.to_string(), columns.5], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .expect("query journal")
+            .collect::<Result<_, _>>()
+            .expect("capture unprojected rows");
 
         Self {
             columns,
             last_sequence,
+            unprojected,
         }
     }
 
@@ -1353,6 +1366,16 @@ impl CrashPoint {
                 [self.last_sequence],
             )
             .expect("drop journal rows written after the crash point");
+
+        for (sequence, payload) in self.unprojected {
+            connection
+                .execute(
+                    "INSERT OR IGNORE INTO events (sequence, session_id, payload)
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![sequence, id.to_string(), payload],
+                )
+                .expect("restore unprojected rows");
+        }
     }
 }
 
@@ -1516,6 +1539,15 @@ async fn full_snapshot_while_streaming_absorbs_deltas_without_duplicate_replay()
         unprojected_journal(&database, session.id).is_empty(),
         "the acceptance snapshot absorbs the earlier delta"
     );
+    let deltas: i64 = rusqlite::Connection::open(&database.0)
+        .expect("inspect storage")
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE json_extract(payload, '$.kind') = 'output_delta'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count deltas");
+    assert_eq!(deltas, 0, "the absorbed delta is deleted");
 
     stream_text(&attempt, &events, "B", "AB").await;
     engine.export_session(session.id).await.expect("checkpoint");

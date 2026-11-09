@@ -11,11 +11,13 @@ use crate::{
 };
 
 /// The schema this build writes. Older versions migrate forward; newer ones are rejected.
-pub(crate) const SCHEMA_VERSION: i64 = 8;
+pub(crate) const SCHEMA_VERSION: i64 = 9;
 
-/// Version 4 embeds each attachment as base64 with its name and PDF page count;
-/// version 3 added explicit encoded images; version 2 added incremental output deltas.
-const EXPORT_VERSION: u32 = 4;
+/// Version 5 counts each request's history messages instead of listing them and keeps
+/// output deltas only until a snapshot absorbs them; version 4 embeds each attachment
+/// as base64 with its name and PDF page count; version 3 added explicit encoded images;
+/// version 2 added incremental output deltas.
+const EXPORT_VERSION: u32 = 5;
 
 /// The original session and journal tables. Never dropped or recreated; version 8
 /// moved the snapshot column out of `sessions`.
@@ -84,6 +86,11 @@ const SCHEMA_V8: &str = "ALTER TABLE sessions ADD COLUMN compacting INTEGER NOT 
      );
      INSERT INTO snapshots (session_id, snapshot) SELECT id, snapshot FROM sessions;
      ALTER TABLE sessions DROP COLUMN snapshot;";
+
+/// Output deltas a snapshot already absorbed duplicate the reply that the snapshot and
+/// its `run_finished` record hold, so they are deleted; commits now delete them too.
+const SCHEMA_V9: &str = "DELETE FROM events WHERE json_extract(payload, '$.kind') = 'output_delta'
+     AND sequence <= (SELECT projected_sequence FROM sessions WHERE id = events.session_id);";
 
 pub(crate) struct Store {
     connection: Connection,
@@ -406,6 +413,9 @@ impl Store {
 
 /// Upserts the picker columns, journals `event`, moves the watermark past it, since
 /// the snapshot already contains every earlier delta, and writes the snapshot once.
+///
+/// The deltas it absorbs are deleted. Every committed record moves the watermark to
+/// itself, so the rows after the old watermark are exactly those deltas.
 fn write_snapshot(
     transaction: &Transaction<'_>,
     session: &SessionSnapshot,
@@ -433,6 +443,12 @@ fn write_snapshot(
             session.chat_context.is_some(),
             session.compacting,
         ],
+    )?;
+    transaction.execute(
+        "DELETE FROM events WHERE session_id = ?1 AND sequence >
+         (SELECT projected_sequence FROM sessions WHERE id = ?1)
+         AND json_extract(payload, '$.kind') = 'output_delta'",
+        [&id],
     )?;
     transaction.execute(
         "INSERT INTO events (session_id, payload) VALUES (?1, ?2)",
@@ -566,6 +582,11 @@ fn migrate(connection: &mut Connection) -> Result<(), ChatError> {
     if version == 7 {
         transaction.execute_batch(SCHEMA_V8)?;
         version = 8;
+    }
+
+    if version == 8 {
+        transaction.execute_batch(SCHEMA_V9)?;
+        version = 9;
     }
 
     debug_assert_eq!(

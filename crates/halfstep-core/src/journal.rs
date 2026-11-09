@@ -1,7 +1,7 @@
 //! The journal: one record per committed change, plus streamed output checkpoints.
 //!
 //! Records are written once and never read back except output deltas, which replay
-//! onto their snapshot. They exist for exports, so a record that copies a user's text
+//! onto their snapshot and are deleted once a snapshot absorbs them. They exist for exports, so a record that copies a user's text
 //! names where it keeps it, and withdrawing or replacing that text blanks every copy.
 
 use serde::{Deserialize, Serialize};
