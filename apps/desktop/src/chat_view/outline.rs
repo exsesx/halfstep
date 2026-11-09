@@ -41,6 +41,11 @@ const MAX_RAIL_HEIGHT: Pixels = px(360.);
 /// Closest the ticks pack, so each keeps a hover target.
 const MIN_PITCH: Pixels = px(4.);
 
+/// Most ticks drawn, as many as `MAX_RAIL_HEIGHT` holds at `MIN_PITCH`. Each tick
+/// has its own hover card, transitions, and listeners every frame, so a longer
+/// conversation shares its turns out evenly between ticks.
+const MAX_TICKS: usize = 90;
+
 /// Opening and closing take the same time, so moving along the rail swaps one
 /// card for the next instead of leaving a gap or showing two.
 const HOVER_DELAY: Duration = Duration::from_millis(100);
@@ -321,6 +326,24 @@ fn turns_in_view(turns: &[Turn], drawn: &BTreeSet<usize>) -> Vec<bool> {
         .collect()
 }
 
+/// The turns that get a tick, with whether each is lit: every turn, or for more
+/// than [`MAX_TICKS`], the first of each even share, lit when any turn it stands
+/// for is in view.
+fn thin(turns: Vec<Turn>, in_view: Vec<bool>) -> (Vec<Turn>, Vec<bool>) {
+    let share = turns.len().div_ceil(MAX_TICKS).max(1);
+
+    if share == 1 {
+        return (turns, in_view);
+    }
+
+    let lit = in_view
+        .chunks(share)
+        .map(|shared| shared.contains(&true))
+        .collect();
+
+    (turns.into_iter().step_by(share).collect(), lit)
+}
+
 /// Distance between ticks: a comfortable step, closer when that would make the
 /// rail taller than `MAX_RAIL_HEIGHT`. Each tick's hit target fills its step.
 fn pitch(metrics: UiMetrics, count: usize) -> Pixels {
@@ -363,6 +386,7 @@ impl ChatView {
 
             turns_in_view(&turns, &rows.drawn)
         };
+        let (turns, in_view) = thin(turns, in_view);
 
         let metrics = UiMetrics::read(cx);
         let pitch = pitch(metrics, turns.len());
@@ -579,6 +603,30 @@ mod tests {
 
     fn turns(session: &SessionSnapshot) -> Vec<Turn> {
         super::turns(session, |_, message, limit| preview(message, limit))
+    }
+
+    #[test]
+    fn a_long_conversation_shares_its_turns_between_at_most_the_tick_limit() {
+        let all = (0..200)
+            .map(|index| Turn {
+                index: index * 2,
+                prompt: SharedString::default(),
+                reply: None,
+            })
+            .collect::<Vec<_>>();
+        let mut in_view = vec![false; all.len()];
+        in_view[5] = true;
+
+        let (kept, lit) = thin(all.clone(), in_view);
+
+        assert!(kept.len() <= MAX_TICKS);
+        assert_eq!(kept.len(), lit.len());
+        assert_eq!(kept[0].index, 0);
+        assert_eq!(kept[1].index, 6, "each tick stands for three turns");
+        assert_eq!(lit.iter().position(|lit| *lit), Some(1));
+
+        let few = all[..10].to_vec();
+        assert_eq!(thin(few.clone(), vec![false; 10]).0, few);
     }
 
     /// A saved conversation of `(role, content, status)` messages, none queued.

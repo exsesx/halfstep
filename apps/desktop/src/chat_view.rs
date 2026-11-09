@@ -945,8 +945,10 @@ impl ChatView {
         let at = halfstep_macos::local_time(message.created_at_ms);
         let previous = session.messages[..index]
             .iter()
+            .zip(&self.message_views)
             .rev()
-            .find(|earlier| in_transcript(session, earlier));
+            .find(|(_, view)| view.visible)
+            .map(|(earlier, _)| earlier);
         if previous.is_some_and(|earlier| {
             timestamps::same_day(halfstep_macos::local_time(earlier.created_at_ms), at)
         }) {
@@ -1681,7 +1683,7 @@ impl ChatView {
             return div().into_any_element();
         };
         let message = &session.messages[index];
-        if !in_transcript(session, message) {
+        if !self.message_views[index].visible {
             return div().into_any_element();
         }
         let user = message.role == Role::User;
