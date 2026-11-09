@@ -71,6 +71,7 @@ const PILL_DRAG_THRESHOLD: f64 = 2.;
 /// How long quitting waits for credential writes and token renewal, so a stuck
 /// Keychain call cannot keep Halfstep from closing.
 const SETTLE_CREDENTIALS_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+const STOP_ENGINE_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Waits for started credential work, up to [`SETTLE_CREDENTIALS_FOR`]. Must run
 /// on the Tokio runtime.
@@ -78,7 +79,19 @@ async fn settle_credentials(connections: &Connections) {
     let settled = tokio::time::timeout(SETTLE_CREDENTIALS_FOR, connections.settle_credentials());
 
     if settled.await.is_err() {
-        eprintln!("Quitting before credential work finished, after waiting 10 seconds.");
+        tracing::warn!(target: "halfstep::diagnostics", "credential settling timed out during quit");
+    }
+}
+
+async fn stop_for_committed_quit(stop: impl Future<Output = Result<(), ChatError>>) {
+    match tokio::time::timeout(STOP_ENGINE_FOR, stop).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            tracing::warn!(target: "halfstep::diagnostics", "conversation saving failed during committed quit");
+        }
+        Err(_) => {
+            tracing::warn!(target: "halfstep::diagnostics", "engine stop timed out during committed quit");
+        }
     }
 }
 
@@ -473,9 +486,9 @@ impl Halfstep {
         .detach();
         cx.on_app_quit(|this, cx| {
             this.commit_instructions(cx);
-            if let Some(Err(error)) = this.settings_store.as_ref().and_then(SettingsStore::write_queued)
+            if let Some(Err(_)) = this.settings_store.as_ref().and_then(SettingsStore::write_queued)
             {
-                eprintln!("Could not save settings while quitting: {error}");
+                tracing::warn!(target: "halfstep::diagnostics", "settings saving failed during quit");
             }
             this.connections_view.read(cx).write_queued_catalogs();
             if !this.shutdown_finished {
@@ -485,15 +498,10 @@ impl Halfstep {
                 let connections = this.connections.clone();
                 // GPUI invokes this body before its 200 ms async-hook deadline. The
                 // committed OS quit must wait for independent Tokio/Keychain work.
-                let result = this.runtime.block_on(async move {
-                    let result = stop.await;
+                this.runtime.block_on(async move {
+                    stop_for_committed_quit(stop).await;
                     settle_credentials(&connections).await;
-
-                    result
                 });
-                if let Err(error) = result {
-                    eprintln!("Could not confirm conversation saving during committed termination: {error}");
-                }
                 this.shutdown_finished = true;
             }
 
@@ -1363,8 +1371,8 @@ impl Halfstep {
                         .update(cx, |view, cx| view.cancel_pending(cx));
                     cx.quit();
                 }
-                Err(error) if discard => {
-                    eprintln!("Quit without saving the conversation: {error}");
+                Err(_) if discard => {
+                    tracing::warn!(target: "halfstep::diagnostics", "conversation saving failed before discard and quit");
                     this.shutdown_finished = true;
                     this.connections_view
                         .update(cx, |view, cx| view.cancel_pending(cx));
@@ -3099,6 +3107,8 @@ fn main() {
             }
         }
     });
+    // A timed-out engine or Keychain task must not block Runtime's Drop forever.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
 }
 
 #[cfg(test)]
@@ -3117,6 +3127,27 @@ mod tests {
     };
     use crate::composer_keys::{Chord, ChordRole, chord_role};
     use crate::settings::SendMode;
+
+    #[tokio::test]
+    async fn committed_quit_does_not_wait_forever_for_a_stalled_engine() {
+        let stop = super::stop_for_committed_quit(std::future::pending());
+
+        tokio::time::timeout(std::time::Duration::from_secs(6), stop)
+            .await
+            .expect("committed quit must stop waiting after five seconds");
+    }
+
+    #[tokio::test]
+    async fn committed_quit_accepts_a_finished_or_failed_engine_without_waiting() {
+        let stop = async {
+            super::stop_for_committed_quit(async { Ok(()) }).await;
+            super::stop_for_committed_quit(async { Err(halfstep_core::ChatError::Closed) }).await;
+        };
+
+        tokio::time::timeout(std::time::Duration::from_millis(100), stop)
+            .await
+            .expect("a finished engine must not consume the shutdown deadline");
+    }
 
     fn pill_mouse_click() -> ClickEvent {
         let position = point(px(20.), px(15.));
