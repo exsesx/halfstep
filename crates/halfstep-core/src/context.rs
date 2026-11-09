@@ -307,7 +307,7 @@ impl<'session> Plan<'session> {
             });
         }
 
-        let message_ids = self.sources().map(|message| message.id).collect();
+        let message_count = self.sources().count();
         let utf8_bytes = self.text_bytes();
         let load = self.load();
 
@@ -337,7 +337,7 @@ impl<'session> Plan<'session> {
         Ok((
             messages,
             ContextManifest {
-                message_ids,
+                message_count,
                 working_state_sources: self.working_state_sources,
                 utf8_bytes,
                 budget_bytes: budget,

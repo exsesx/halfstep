@@ -284,7 +284,7 @@ mod tests {
                 sources: Vec::new(),
                 web_activity: None,
                 context: ContextManifest {
-                    message_ids: Vec::new(),
+                    message_count: 0,
                     working_state_sources: Vec::new(),
                     utf8_bytes: 0,
                     budget_bytes: 0,

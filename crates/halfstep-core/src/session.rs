@@ -127,7 +127,10 @@ pub enum RunStatus {
 /// The exact sources and budget used to build a request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextManifest {
-    pub message_ids: Vec<MessageId>,
+    /// History messages sent, the batch's own inputs included. Builds before schema
+    /// version 7 listed their IDs instead; migration keeps only the count.
+    #[serde(default)]
+    pub message_count: usize,
     pub working_state_sources: Vec<MessageId>,
     pub utf8_bytes: usize,
     pub budget_bytes: usize,

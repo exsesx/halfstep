@@ -11,7 +11,7 @@ use crate::{
 };
 
 /// The schema this build writes. Older versions migrate forward; newer ones are rejected.
-pub(crate) const SCHEMA_VERSION: i64 = 6;
+pub(crate) const SCHEMA_VERSION: i64 = 7;
 
 /// Version 4 embeds each attachment as base64 with its name and PDF page count;
 /// version 3 added explicit encoded images; version 2 added incremental output deltas.
@@ -61,6 +61,16 @@ const SCHEMA_V5: &str = "ALTER TABLE sessions ADD COLUMN message_count INTEGER N
 const SCHEMA_V6: &str =
     "ALTER TABLE sessions ADD COLUMN has_chat_context INTEGER NOT NULL DEFAULT 0;
      UPDATE sessions SET has_chat_context = 1 WHERE instr(snapshot, '\"chat_context\":') > 0;";
+
+/// Requests count the history messages they sent instead of listing their IDs, which
+/// grew every snapshot and run journal record with the square of the conversation's
+/// length. Snapshots are rewritten in Rust; see [`count_request_messages`].
+const SCHEMA_V7: &str = "UPDATE events SET payload = json_set(
+         json_remove(payload, '$.run.context.message_ids'),
+         '$.run.context.message_count',
+         json_array_length(payload, '$.run.context.message_ids'))
+     WHERE json_extract(payload, '$.kind') = 'run_started'
+     AND json_type(payload, '$.run.context.message_ids') = 'array';";
 
 pub(crate) struct Store {
     connection: Connection,
@@ -487,7 +497,7 @@ fn schema_version(connection: &Connection) -> Result<i64, ChatError> {
 ///
 /// Version 0 also covers a file whose earlier, non-transactional setup created the base
 /// tables before recording a version. In the steps that decode snapshots (2 and 5), one
-/// that cannot be decoded aborts the whole migration, leaving the database at its
+/// that cannot be decoded (or, in step 7, parsed as JSON) aborts the whole migration, leaving the database at its
 /// original version rather than hiding a session.
 fn migrate(connection: &mut Connection) -> Result<(), ChatError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -528,6 +538,12 @@ fn migrate(connection: &mut Connection) -> Result<(), ChatError> {
     if version == 5 {
         transaction.execute_batch(SCHEMA_V6)?;
         version = 6;
+    }
+
+    if version == 6 {
+        transaction.execute_batch(SCHEMA_V7)?;
+        count_request_messages(&transaction)?;
+        version = 7;
     }
 
     debug_assert_eq!(
@@ -576,6 +592,47 @@ fn backfill_message_counts(transaction: &Transaction<'_>) -> Result<(), ChatErro
             id,
             i64::try_from(session.messages.len()).unwrap_or(i64::MAX),
         ])?;
+    }
+
+    Ok(())
+}
+
+/// Replaces each run's list of request message IDs with their count. The rest of the
+/// snapshot is kept as stored, so fields this build does not know survive.
+fn count_request_messages(transaction: &Transaction<'_>) -> Result<(), ChatError> {
+    let mut select = transaction.prepare(
+        "SELECT id, snapshot FROM sessions WHERE instr(snapshot, '\"message_ids\":') > 0",
+    )?;
+    let mut update = transaction.prepare("UPDATE sessions SET snapshot = ?2 WHERE id = ?1")?;
+    let rows = select.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+
+    for row in rows {
+        let (id, snapshot) = row?;
+        let mut session: serde_json::Value = serde_json::from_str(&snapshot)?;
+        let runs = session
+            .get_mut("runs")
+            .and_then(serde_json::Value::as_array_mut);
+        let mut changed = false;
+
+        for run in runs.into_iter().flatten() {
+            let Some(context) = run
+                .get_mut("context")
+                .and_then(serde_json::Value::as_object_mut)
+            else {
+                continue;
+            };
+
+            if let Some(serde_json::Value::Array(ids)) = context.remove("message_ids") {
+                context.insert("message_count".to_owned(), ids.len().into());
+                changed = true;
+            }
+        }
+
+        if changed {
+            update.execute(params![id, session.to_string()])?;
+        }
     }
 
     Ok(())

@@ -29,7 +29,7 @@ const SCHEMA_V1: &str = "PRAGMA journal_mode = WAL;
      PRAGMA user_version = 1;";
 
 /// The schema this build writes; bump with each migration.
-const CURRENT_SCHEMA: i64 = 6;
+const CURRENT_SCHEMA: i64 = 7;
 
 #[tokio::test]
 async fn version_three_migration_retains_ids_snapshots_and_unprojected_text() {
@@ -65,13 +65,7 @@ async fn version_three_migration_retains_ids_snapshots_and_unprojected_text() {
             params![CRASHED, delta],
         )
         .unwrap();
-    let completed_before: String = connection
-        .query_row(
-            "SELECT snapshot FROM sessions WHERE id = ?1",
-            [DONE],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let completed_before = stored_snapshot(&connection, DONE);
     let backend = Arc::new(CountingBackend::default());
 
     let engine = open(&database, &backend).await;
@@ -96,15 +90,9 @@ async fn version_three_migration_retains_ids_snapshots_and_unprojected_text() {
             .all(|message| message.images.is_empty())
     );
     assert_eq!(recovered.runs[0].context.image_count, 0);
-    let completed_after: String = connection
-        .query_row(
-            "SELECT snapshot FROM sessions WHERE id = ?1",
-            [DONE],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let completed_after = stored_snapshot(&connection, DONE);
     assert_eq!(
-        completed_after, completed_before,
+        completed_after["messages"], completed_before["messages"],
         "completed text history is not rewritten"
     );
     let retained_delta: String = connection
@@ -402,6 +390,17 @@ fn populate_v1(database: &TestDb) {
     }
 }
 
+/// A session's stored snapshot, decoded without the application's types.
+fn stored_snapshot(connection: &Connection, id: &str) -> Value {
+    let text: String = connection
+        .query_row("SELECT snapshot FROM sessions WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .expect("read stored snapshot");
+
+    serde_json::from_str(&text).expect("stored snapshot is JSON")
+}
+
 fn user_version(connection: &Connection) -> i64 {
     connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -554,6 +553,59 @@ async fn populated_v1_migrates_once_and_preserves_identities_queue_and_partial_o
         0,
         "no provider work at open"
     );
+}
+
+#[tokio::test]
+async fn version_seven_counts_request_messages_instead_of_listing_them() {
+    let database = TestDb::new();
+    populate_v1(&database);
+    let connection = database.connect();
+    let mut done = legacy_sessions().swap_remove(0);
+    let ids = json!([
+        "10000000-0000-4000-8000-000000000001",
+        "10000000-0000-4000-8000-000000000002"
+    ]);
+    done["runs"][0]["context"]["message_ids"] = ids.clone();
+    connection
+        .execute(
+            "UPDATE sessions SET snapshot = ?2 WHERE id = ?1",
+            params![DONE, done.to_string()],
+        )
+        .expect("list two request messages");
+    let started = json!({"kind": "run_started", "run": done["runs"][0]});
+    connection
+        .execute(
+            "INSERT INTO events (session_id, payload) VALUES (?1, ?2)",
+            params![DONE, started.to_string()],
+        )
+        .expect("journal the run");
+    let backend = Arc::new(CountingBackend::default());
+
+    let engine = open(&database, &backend).await;
+    let summaries = engine.list_sessions().await.expect("list");
+    let loaded = engine
+        .session(summary(&summaries, DONE).id)
+        .await
+        .expect("load");
+    engine.shutdown().await.expect("shutdown");
+
+    assert_eq!(loaded.runs[0].context.message_count, 2);
+    let stored = stored_snapshot(&connection, DONE);
+    assert_eq!(stored["runs"][0]["context"]["message_count"], 2);
+    assert!(stored["runs"][0]["context"].get("message_ids").is_none());
+    assert_eq!(stored["messages"], done["messages"], "messages are kept");
+    let journaled: String = connection
+        .query_row(
+            "SELECT payload FROM events WHERE json_extract(payload, '$.kind') = 'run_started'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read the run record");
+    let journaled: Value = serde_json::from_str(&journaled).expect("JSON");
+    assert_eq!(journaled["run"]["context"]["message_count"], 2);
+    assert!(journaled["run"]["context"].get("message_ids").is_none());
+    assert_eq!(journaled["run"]["id"], done["runs"][0]["id"]);
+    assert_eq!(backend.0.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

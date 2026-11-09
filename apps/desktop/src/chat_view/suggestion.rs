@@ -384,7 +384,7 @@ mod tests {
                 "status": "Complete",
                 "error": null,
                 "context": {
-                    "message_ids": [],
+                    "message_count": 0,
                     "working_state_sources": [],
                     "utf8_bytes": 0,
                     "budget_bytes": 0,
