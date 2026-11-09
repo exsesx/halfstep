@@ -17,9 +17,10 @@ use gpui_kit::{App, Context, Entity, Subscription, Window, assets};
 use super::ChatView;
 use crate::ui_kit::{IconButton, icon_button};
 
-const PERMISSION_NOTICE: &str = "Dictation needs Microphone and Speech Recognition access. \
-     Turn both on in System Settings > Privacy & Security.";
+pub(super) const PERMISSION_NOTICE: &str = "Dictation needs Microphone and Speech Recognition \
+     access. Turn both on in System Settings > Privacy & Security.";
 const NO_MICROPHONE_NOTICE: &str = "Dictation needs a microphone, and none is available.";
+const UNSUPPORTED_NOTICE: &str = "Dictation on this Mac does not support its current language.";
 
 /// The composer's speech session and where its transcript goes.
 pub(super) struct Dictation {
@@ -31,6 +32,9 @@ pub(super) struct Dictation {
     /// The recognizer's last availability answer and when it was asked. Asking
     /// queries `SFSpeechRecognizer`, too slow to repeat on every frame.
     availability: Cell<Option<(Instant, bool)>>,
+    /// Whether the bundle declares speech recognition use; without it dictation
+    /// can never start, so the button stays hidden.
+    declared: bool,
     _subscriptions: [Subscription; 3],
 }
 
@@ -75,6 +79,7 @@ impl Dictation {
             target: None,
             status: SpeechStatus::Idle,
             availability: Cell::new(None),
+            declared: halfstep_macos::declares_speech_recognition_use(),
             _subscriptions: [speech, edits, status],
         }
     }
@@ -103,13 +108,15 @@ impl ChatView {
     }
 
     /// The composer's microphone button, or nothing when this build cannot
-    /// recognize speech (no usage description or no recognizer for the locale).
+    /// recognize speech at all (no usage description or recognizer).
+    ///
+    /// Denied access also makes the recognizer unavailable, so the button stays
+    /// then: pressing it reports the denial with a way to System Settings.
     pub(super) fn dictation_button(&self, cx: &mut Context<Self>) -> Option<IconButton> {
         let speech = self.dictation.state.read(cx);
         let status = speech.status();
-        // `has_recognizer` is true on macOS even when the system recognizer cannot
-        // work, so availability decides; a running session stays stoppable.
-        if !status.is_active() && !self.dictation.is_available(speech, cx) {
+        let possible = self.dictation.declared && speech.has_recognizer();
+        if !status.is_active() && !possible && !self.dictation.is_available(speech, cx) {
             return None;
         }
 
@@ -222,6 +229,7 @@ fn error_notice(error: &SpeechError) -> String {
     match error {
         SpeechError::PermissionDenied => PERMISSION_NOTICE.to_owned(),
         SpeechError::NoInputDevice => NO_MICROPHONE_NOTICE.to_owned(),
+        SpeechError::Unsupported => UNSUPPORTED_NOTICE.to_owned(),
         other => format!("Dictation stopped: {other}."),
     }
 }

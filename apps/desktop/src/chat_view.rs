@@ -2700,6 +2700,8 @@ impl Render for ChatView {
             })
             .children(self.render_screen_permission(cx))
             .when_some(self.notice.clone(), |this, notice| {
+                let needs_speech_access = notice == dictation::PERMISSION_NOTICE;
+
                 this.child(
                     h_flex()
                         .id("chat-notice")
@@ -2716,6 +2718,22 @@ impl Render for ChatView {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(notice),
                         )
+                        .when(needs_speech_access, |row| {
+                            row.child(
+                                Button::new("open-speech-settings")
+                                    .ghost()
+                                    .small()
+                                    .label("Open System Settings")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Err(error) =
+                                            halfstep_macos::open_speech_recognition_settings()
+                                        {
+                                            this.error = Some(error.to_string());
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        })
                         .child(
                             icon_button("dismiss-chat-notice", assets::IconName::Close, "Dismiss")
                                 .on_click(cx.listener(|this, _, _, cx| this.dismiss_notice(cx))),

@@ -127,8 +127,8 @@ pub use pdf::{PdfError, PdfPageImage, pdf_page_count, pdf_page_image};
 
 #[cfg(target_os = "macos")]
 pub use permission_guide::{
-    GuideEvent, PermissionGuide, PermissionGuideError, open_screen_recording_settings,
-    reset_screen_recording_grant,
+    GuideEvent, PermissionGuide, PermissionGuideError, declares_speech_recognition_use,
+    open_screen_recording_settings, open_speech_recognition_settings, reset_screen_recording_grant,
 };
 
 #[cfg(target_os = "macos")]

@@ -37,6 +37,8 @@ use objc2_foundation::{
 /// Opens Privacy & Security > Screen & System Audio Recording (macOS 13 and later).
 const SCREEN_RECORDING_PANE: &str =
     "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture";
+/// Opens Privacy & Security > Speech Recognition.
+const SPEECH_RECOGNITION_PANE: &str = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_SpeechRecognition";
 /// The bundle identifier of System Settings, used to find and follow its window.
 const SETTINGS_BUNDLE_ID: &str = "com.apple.systempreferences";
 /// Repositioning and grant checks run this often while the guide is open.
@@ -121,8 +123,30 @@ pub(crate) fn screen_recording_allowed() -> bool {
 ///
 /// Returns an error off the main thread or when macOS cannot open the pane.
 pub fn open_screen_recording_settings() -> Result<(), PermissionGuideError> {
+    open_settings_pane(SCREEN_RECORDING_PANE)
+}
+
+/// Opens System Settings at the Speech Recognition list.
+///
+/// # Errors
+///
+/// Returns an error off the main thread or when macOS cannot open the pane.
+pub fn open_speech_recognition_settings() -> Result<(), PermissionGuideError> {
+    open_settings_pane(SPEECH_RECOGNITION_PANE)
+}
+
+/// Whether this app's bundle declares why it uses speech recognition. Without
+/// it, macOS ends the process when access is requested, so dictation cannot work
+/// at all, as in an unbundled development build.
+pub fn declares_speech_recognition_use() -> bool {
+    NSBundle::mainBundle()
+        .objectForInfoDictionaryKey(&NSString::from_str("NSSpeechRecognitionUsageDescription"))
+        .is_some()
+}
+
+fn open_settings_pane(pane: &str) -> Result<(), PermissionGuideError> {
     MainThreadMarker::new().ok_or(PermissionGuideError::NotMainThread)?;
-    let url = NSURL::URLWithString(&NSString::from_str(SCREEN_RECORDING_PANE))
+    let url = NSURL::URLWithString(&NSString::from_str(pane))
         .ok_or(PermissionGuideError::SettingsUnavailable)?;
 
     if NSWorkspace::sharedWorkspace().openURL(&url) {
