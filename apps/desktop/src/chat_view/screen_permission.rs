@@ -199,22 +199,39 @@ impl ChatView {
             ));
         }
 
+        // A restart is what a granted but stale permission needs; resetting the
+        // entry only helps once that, or adding it, has not worked.
+        if matches!(self.screen_permission.stage, Stage::NeedsRestart) {
+            actions = actions.child(
+                Button::new("quit-for-screen-recording")
+                    .outline()
+                    .small()
+                    .label("Quit Halfstep")
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::Quit), cx)),
+            );
+        }
+
+        if matches!(
+            self.screen_permission.stage,
+            Stage::NeedsRestart | Stage::Failed(_)
+        ) {
+            actions = actions.child(
+                Button::new("reset-screen-recording")
+                    .outline()
+                    .small()
+                    .label("Reset and add again")
+                    .on_click(cx.listener(|this, _, _, cx| this.reset_screen_permission(cx))),
+            );
+        }
+
         if !self.screen_permission.is_verifying() {
-            actions = actions
-                .child(
-                    Button::new("reset-screen-recording")
-                        .outline()
-                        .small()
-                        .label("Reset and add again")
-                        .on_click(cx.listener(|this, _, _, cx| this.reset_screen_permission(cx))),
-                )
-                .child(
-                    Button::new("dismiss-screen-recording")
-                        .ghost()
-                        .small()
-                        .label("Not now")
-                        .on_click(cx.listener(|this, _, _, cx| this.dismiss_screen_permission(cx))),
-                );
+            actions = actions.child(
+                Button::new("dismiss-screen-recording")
+                    .ghost()
+                    .small()
+                    .label("Not now")
+                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_screen_permission(cx))),
+            );
         }
 
         Some(
