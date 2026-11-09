@@ -19,14 +19,21 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Top-level names that only resolve on a local network or nowhere at all, so
-/// sending them to the service would only leak them.
-const PRIVATE_SUFFIXES: [&str; 7] = [
+/// sending them to the service would only leak them. Covers the names home and
+/// office networks commonly use; `home.arpa` falls under `arpa`.
+const PRIVATE_SUFFIXES: [&str; 13] = [
     "arpa",
+    "corp",
+    "home",
     "internal",
+    "intranet",
     "invalid",
+    "lan",
     "local",
+    "localdomain",
     "localhost",
     "onion",
+    "private",
     "test",
 ];
 
@@ -177,6 +184,13 @@ mod tests {
             "localhost",
             "router.local",
             "printer.internal",
+            "nas.lan",
+            "router.home",
+            "wiki.corp",
+            "portal.intranet",
+            "box.private",
+            "host.localdomain",
+            "printer.home.arpa",
             "1.1.1.1",
             "192.168.1.1",
             "[::1]",
