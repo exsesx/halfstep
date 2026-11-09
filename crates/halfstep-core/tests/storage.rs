@@ -29,7 +29,7 @@ const SCHEMA_V1: &str = "PRAGMA journal_mode = WAL;
      PRAGMA user_version = 1;";
 
 /// The schema this build writes; bump with each migration.
-const CURRENT_SCHEMA: i64 = 7;
+const CURRENT_SCHEMA: i64 = 8;
 
 #[tokio::test]
 async fn version_three_migration_retains_ids_snapshots_and_unprojected_text() {
@@ -65,7 +65,14 @@ async fn version_three_migration_retains_ids_snapshots_and_unprojected_text() {
             params![CRASHED, delta],
         )
         .unwrap();
-    let completed_before = stored_snapshot(&connection, DONE);
+    let completed_before: Value = connection
+        .query_row(
+            "SELECT snapshot FROM sessions WHERE id = ?1",
+            [DONE],
+            |row| row.get::<_, String>(0),
+        )
+        .map(|text| serde_json::from_str(&text).expect("JSON"))
+        .unwrap();
     let backend = Arc::new(CountingBackend::default());
 
     let engine = open(&database, &backend).await;
@@ -390,12 +397,15 @@ fn populate_v1(database: &TestDb) {
     }
 }
 
-/// A session's stored snapshot, decoded without the application's types.
+/// A session's stored snapshot at the current version, decoded without the
+/// application's types.
 fn stored_snapshot(connection: &Connection, id: &str) -> Value {
     let text: String = connection
-        .query_row("SELECT snapshot FROM sessions WHERE id = ?1", [id], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT snapshot FROM snapshots WHERE session_id = ?1",
+            [id],
+            |row| row.get(0),
+        )
         .expect("read stored snapshot");
 
     serde_json::from_str(&text).expect("stored snapshot is JSON")
@@ -609,6 +619,56 @@ async fn version_seven_counts_request_messages_instead_of_listing_them() {
 }
 
 #[tokio::test]
+async fn version_eight_keeps_snapshots_apart_and_recovers_an_unfinished_summary() {
+    let database = TestDb::new();
+    populate_v1(&database);
+    let connection = database.connect();
+    let mut done = legacy_sessions().swap_remove(0);
+    done["compacting"] = json!(true);
+    connection
+        .execute(
+            "UPDATE sessions SET snapshot = ?2 WHERE id = ?1",
+            params![DONE, done.to_string()],
+        )
+        .expect("leave a summary marked under way");
+    let backend = Arc::new(CountingBackend::default());
+
+    let engine = open(&database, &backend).await;
+    let summaries = engine.list_sessions().await.expect("list");
+    let recovered = engine
+        .session(summary(&summaries, DONE).id)
+        .await
+        .expect("load");
+    engine.shutdown().await.expect("shutdown");
+
+    assert!(!recovered.compacting, "recovery clears the summary flag");
+    assert_eq!(recovered.messages.len(), 2);
+    assert!(!columns(&connection).contains(&"snapshot".to_owned()));
+    let compacting: i64 = connection
+        .query_row(
+            "SELECT compacting FROM sessions WHERE id = ?1",
+            [DONE],
+            |row| row.get(0),
+        )
+        .expect("read the column");
+    assert_eq!(compacting, 0);
+    assert_eq!(
+        stored_snapshot(&connection, DONE)["messages"],
+        done["messages"]
+    );
+    assert_eq!(
+        journal_lengths(&connection),
+        [
+            (DONE.to_owned(), 3),
+            (WAITING.to_owned(), 2),
+            (CRASHED.to_owned(), 3),
+        ],
+        "the summary flag alone makes the conversation unfinished"
+    );
+    assert_eq!(backend.0.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn reopening_a_migrated_store_changes_nothing() {
     let database = TestDb::new();
     populate_v1(&database);
@@ -676,7 +736,12 @@ async fn chat_context_marks_a_conversation_written_in_before_and_after_migration
     database
         .connect()
         .execute_batch(
-            "ALTER TABLE sessions DROP COLUMN has_chat_context;
+            "ALTER TABLE sessions ADD COLUMN snapshot TEXT NOT NULL DEFAULT '';
+             UPDATE sessions SET snapshot =
+                 (SELECT snapshot FROM snapshots WHERE session_id = sessions.id);
+             DROP TABLE snapshots;
+             ALTER TABLE sessions DROP COLUMN compacting;
+             ALTER TABLE sessions DROP COLUMN has_chat_context;
              PRAGMA user_version = 5;",
         )
         .expect("downgrade to version 5");
@@ -708,7 +773,7 @@ async fn listing_reads_summary_columns_without_decoding_transcripts() {
     database
         .connect()
         .execute(
-            "UPDATE sessions SET snapshot = 'not a transcript' WHERE id = ?1",
+            "UPDATE snapshots SET snapshot = 'not a transcript' WHERE session_id = ?1",
             [DONE],
         )
         .expect("make one transcript undecodable");
@@ -742,7 +807,7 @@ async fn an_unreadable_unfinished_conversation_does_not_keep_the_rest_from_openi
     database
         .connect()
         .execute(
-            "UPDATE sessions SET snapshot = 'not a transcript' WHERE id = ?1",
+            "UPDATE snapshots SET snapshot = 'not a transcript' WHERE session_id = ?1",
             [WAITING],
         )
         .expect("make the waiting transcript undecodable");
@@ -845,7 +910,7 @@ async fn storage_errors_report_position_without_quoting_stored_text() {
     database
         .connect()
         .execute(
-            "UPDATE sessions SET snapshot = ?2 WHERE id = ?1",
+            "UPDATE snapshots SET snapshot = ?2 WHERE session_id = ?1",
             params![DONE, leaked.to_string()],
         )
         .expect("store a mistyped field holding sensitive text");

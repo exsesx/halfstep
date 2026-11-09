@@ -186,7 +186,8 @@ async fn images_are_durable_isolated_and_replayed_without_entering_snapshot_payl
     let (crash_snapshot, crash_sequence): (String, i64) = database
         .connect()
         .query_row(
-            "SELECT snapshot, projected_sequence FROM sessions WHERE id = ?1",
+            "SELECT snapshot, projected_sequence FROM snapshots JOIN sessions
+             ON sessions.id = snapshots.session_id WHERE id = ?1",
             [session.id.to_string()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -207,15 +208,21 @@ async fn images_are_durable_isolated_and_replayed_without_entering_snapshot_payl
     let connection = database.connect();
     let crashed: SessionSnapshot = serde_json::from_str(&crash_snapshot).unwrap();
     connection.execute(
-        "UPDATE sessions SET snapshot = ?2, projected_sequence = ?3, paused = ?4, updated_at_ms = ?5 WHERE id = ?1",
-        rusqlite::params![session.id.to_string(), crash_snapshot, crash_sequence, crashed.paused, i64::try_from(crashed.updated_at_ms).unwrap()],
+        "UPDATE sessions SET projected_sequence = ?2, paused = ?3, updated_at_ms = ?4 WHERE id = ?1",
+        rusqlite::params![session.id.to_string(), crash_sequence, crashed.paused, i64::try_from(crashed.updated_at_ms).unwrap()],
     ).unwrap();
+    connection
+        .execute(
+            "UPDATE snapshots SET snapshot = ?2 WHERE session_id = ?1",
+            rusqlite::params![session.id.to_string(), crash_snapshot],
+        )
+        .unwrap();
     connection
         .execute("DELETE FROM events WHERE sequence > ?1", [crash_sequence])
         .unwrap();
     let snapshot: String = connection
         .query_row(
-            "SELECT snapshot FROM sessions WHERE id = ?1",
+            "SELECT snapshot FROM snapshots WHERE session_id = ?1",
             [session.id.to_string()],
             |row| row.get(0),
         )

@@ -11,13 +11,14 @@ use crate::{
 };
 
 /// The schema this build writes. Older versions migrate forward; newer ones are rejected.
-pub(crate) const SCHEMA_VERSION: i64 = 7;
+pub(crate) const SCHEMA_VERSION: i64 = 8;
 
 /// Version 4 embeds each attachment as base64 with its name and PDF page count;
 /// version 3 added explicit encoded images; version 2 added incremental output deltas.
 const EXPORT_VERSION: u32 = 4;
 
-/// The original snapshot and journal tables. Never dropped or recreated, only extended.
+/// The original session and journal tables. Never dropped or recreated; version 8
+/// moved the snapshot column out of `sessions`.
 const SCHEMA_V1: &str = "CREATE TABLE IF NOT EXISTS sessions (
          id TEXT PRIMARY KEY,
          updated_at_ms INTEGER NOT NULL,
@@ -71,6 +72,18 @@ const SCHEMA_V7: &str = "UPDATE events SET payload = json_set(
          json_array_length(payload, '$.run.context.message_ids'))
      WHERE json_extract(payload, '$.kind') = 'run_started'
      AND json_type(payload, '$.run.context.message_ids') = 'array';";
+
+/// Snapshots move to their own table, so listing and launch read only the small
+/// picker rows instead of walking every transcript's overflow pages, and whether a
+/// summary is being written gets a column of its own for recovery.
+const SCHEMA_V8: &str = "ALTER TABLE sessions ADD COLUMN compacting INTEGER NOT NULL DEFAULT 0;
+     UPDATE sessions SET compacting = 1 WHERE instr(snapshot, '\"compacting\":true') > 0;
+     CREATE TABLE snapshots (
+         session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+         snapshot TEXT NOT NULL
+     );
+     INSERT INTO snapshots (session_id, snapshot) SELECT id, snapshot FROM sessions;
+     ALTER TABLE sessions DROP COLUMN snapshot;";
 
 pub(crate) struct Store {
     connection: Connection,
@@ -158,7 +171,7 @@ impl Store {
         let json: Option<String> = self
             .connection
             .query_row(
-                "SELECT snapshot FROM sessions WHERE id = ?1",
+                "SELECT snapshot FROM snapshots WHERE session_id = ?1",
                 [id.to_string()],
                 |row| row.get(0),
             )
@@ -215,15 +228,13 @@ impl Store {
     /// head only after stopping the active run. So the pending count,
     /// which every snapshot write refreshes, is a complete filter. Unprojected output is
     /// included as well, so its replay can never be skipped, and so is a summary flag
-    /// that earlier builds could leave set after withdrawing its last input. Inside a
-    /// string value the quotes would be escaped, so only the snapshot's own field
-    /// matches the text search.
+    /// that earlier builds could leave set after withdrawing its last input.
     pub(crate) fn unfinished(&self) -> Result<Vec<SessionId>, ChatError> {
         let mut statement = self.connection.prepare(
             "SELECT id FROM sessions WHERE pending_count > 0 OR EXISTS (
                  SELECT 1 FROM events WHERE events.session_id = sessions.id
                  AND events.sequence > sessions.projected_sequence)
-                 OR instr(snapshot, '\"compacting\":true') > 0
+                 OR compacting = 1
              ORDER BY id ASC",
         )?;
         let ids = statement
@@ -393,8 +404,8 @@ impl Store {
     }
 }
 
-/// Upserts the snapshot and its picker columns, journals `event`, and moves the
-/// watermark past it, since the snapshot already contains every earlier delta.
+/// Upserts the picker columns, journals `event`, moves the watermark past it, since
+/// the snapshot already contains every earlier delta, and writes the snapshot once.
 fn write_snapshot(
     transaction: &Transaction<'_>,
     session: &SessionSnapshot,
@@ -402,33 +413,39 @@ fn write_snapshot(
 ) -> Result<(), ChatError> {
     let snapshot = serde_json::to_string(session)?;
     let payload = serde_json::to_string(event)?;
+    let id = session.id.to_string();
     transaction.execute(
         "INSERT INTO sessions
-         (id, updated_at_ms, snapshot, title, paused, pending_count, message_count,
-          has_chat_context)
+         (id, updated_at_ms, title, paused, pending_count, message_count, has_chat_context,
+          compacting)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(id) DO UPDATE SET updated_at_ms = excluded.updated_at_ms,
-         snapshot = excluded.snapshot, title = excluded.title, paused = excluded.paused,
+         title = excluded.title, paused = excluded.paused,
          pending_count = excluded.pending_count, message_count = excluded.message_count,
-         has_chat_context = excluded.has_chat_context",
+         has_chat_context = excluded.has_chat_context, compacting = excluded.compacting",
         params![
-            session.id.to_string(),
+            id,
             i64::try_from(session.updated_at_ms).unwrap_or(i64::MAX),
-            snapshot,
             session.title,
             session.paused,
             i64::try_from(session.pending.len()).unwrap_or(i64::MAX),
             i64::try_from(session.messages.len()).unwrap_or(i64::MAX),
             session.chat_context.is_some(),
+            session.compacting,
         ],
     )?;
     transaction.execute(
         "INSERT INTO events (session_id, payload) VALUES (?1, ?2)",
-        params![session.id.to_string(), payload],
+        params![id, payload],
     )?;
     transaction.execute(
         "UPDATE sessions SET projected_sequence = ?2 WHERE id = ?1",
-        params![session.id.to_string(), transaction.last_insert_rowid()],
+        params![id, transaction.last_insert_rowid()],
+    )?;
+    transaction.execute(
+        "INSERT INTO snapshots (session_id, snapshot) VALUES (?1, ?2)
+         ON CONFLICT(session_id) DO UPDATE SET snapshot = excluded.snapshot",
+        params![id, snapshot],
     )?;
 
     Ok(())
@@ -544,6 +561,11 @@ fn migrate(connection: &mut Connection) -> Result<(), ChatError> {
         transaction.execute_batch(SCHEMA_V7)?;
         count_request_messages(&transaction)?;
         version = 7;
+    }
+
+    if version == 7 {
+        transaction.execute_batch(SCHEMA_V8)?;
+        version = 8;
     }
 
     debug_assert_eq!(

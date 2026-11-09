@@ -143,7 +143,7 @@ async fn accepted_inputs_and_partial_survive_restart_without_automatic_work() {
     let connection = rusqlite::Connection::open(&database.0).expect("inspect committed storage");
     let persisted: String = connection
         .query_row(
-            "SELECT snapshot FROM sessions WHERE id = ?1",
+            "SELECT snapshot FROM snapshots WHERE session_id = ?1",
             [session.id.to_string()],
             |row| row.get(0),
         )
@@ -187,7 +187,7 @@ async fn accepted_inputs_and_partial_survive_restart_without_automatic_work() {
     engine.shutdown().await.expect("release first worker");
     connection
         .execute(
-            "UPDATE sessions SET snapshot = ?1 WHERE id = ?2",
+            "UPDATE snapshots SET snapshot = ?1 WHERE session_id = ?2",
             rusqlite::params![
                 serde_json::to_string(&running).expect("serialize fixture"),
                 session.id.to_string()
@@ -1297,7 +1297,8 @@ impl CrashPoint {
         let columns = connection
             .query_row(
                 "SELECT snapshot, updated_at_ms, title, paused, pending_count, projected_sequence
-                 FROM sessions WHERE id = ?1",
+                 FROM sessions JOIN snapshots ON snapshots.session_id = sessions.id
+                 WHERE id = ?1",
                 [id.to_string()],
                 |row| {
                     Ok((
@@ -1328,11 +1329,10 @@ impl CrashPoint {
             self.columns;
         connection
             .execute(
-                "UPDATE sessions SET snapshot = ?2, updated_at_ms = ?3, title = ?4, paused = ?5,
-                 pending_count = ?6, projected_sequence = ?7 WHERE id = ?1",
+                "UPDATE sessions SET updated_at_ms = ?2, title = ?3, paused = ?4,
+                 pending_count = ?5, projected_sequence = ?6 WHERE id = ?1",
                 rusqlite::params![
                     id.to_string(),
-                    snapshot,
                     updated_at_ms,
                     title,
                     paused,
@@ -1341,6 +1341,12 @@ impl CrashPoint {
                 ],
             )
             .expect("restore session row");
+        connection
+            .execute(
+                "UPDATE snapshots SET snapshot = ?2 WHERE session_id = ?1",
+                rusqlite::params![id.to_string(), snapshot],
+            )
+            .expect("restore snapshot");
         connection
             .execute(
                 "DELETE FROM events WHERE sequence > ?1",
@@ -1355,7 +1361,7 @@ fn snapshot_reply(database: &TestDb, id: SessionId) -> String {
     let connection = rusqlite::Connection::open(&database.0).expect("inspect storage");
     let snapshot: String = connection
         .query_row(
-            "SELECT snapshot FROM sessions WHERE id = ?1",
+            "SELECT snapshot FROM snapshots WHERE session_id = ?1",
             [id.to_string()],
             |row| row.get(0),
         )
@@ -1717,7 +1723,7 @@ async fn pin_updates_and_unpin_removes_legacy_duplicates_while_retired_correctio
         legacy.working_state.extend([duplicate.clone(), duplicate]);
         connection
             .execute(
-                "UPDATE sessions SET snapshot = ?2 WHERE id = ?1",
+                "UPDATE snapshots SET snapshot = ?2 WHERE session_id = ?1",
                 rusqlite::params![
                     session.id.to_string(),
                     serde_json::to_string(&legacy).expect("fixture JSON")
@@ -2399,7 +2405,7 @@ async fn single_input_runs_from_before_batching_build_the_same_context() {
     rusqlite::Connection::open(&database.0)
         .expect("open fixture only")
         .execute(
-            "UPDATE sessions SET snapshot = ?2 WHERE id = ?1",
+            "UPDATE snapshots SET snapshot = ?2 WHERE session_id = ?1",
             rusqlite::params![session.id.to_string(), stored],
         )
         .expect("seed single-input runs");

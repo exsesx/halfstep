@@ -48,7 +48,7 @@ impl TestDb {
         let snapshot: String = self
             .connect()
             .query_row(
-                "SELECT snapshot FROM sessions WHERE id = ?1",
+                "SELECT snapshot FROM snapshots WHERE session_id = ?1",
                 [id.to_string()],
                 |row| row.get(0),
             )

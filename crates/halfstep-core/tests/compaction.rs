@@ -514,13 +514,20 @@ async fn restart_during_a_summary_pauses_without_a_partial_summary() {
     rusqlite::Connection::open(&database.0)
         .expect("open fixture database")
         .execute(
-            "UPDATE sessions SET snapshot = ?1 WHERE id = ?2",
+            "UPDATE snapshots SET snapshot = ?1 WHERE session_id = ?2",
             rusqlite::params![
                 serde_json::to_string(&in_flight).expect("serialize fixture"),
                 in_flight.id.to_string()
             ],
         )
         .expect("restore the durable state from mid-summary");
+    rusqlite::Connection::open(&database.0)
+        .expect("open fixture database")
+        .execute(
+            "UPDATE sessions SET compacting = 1 WHERE id = ?1",
+            [in_flight.id.to_string()],
+        )
+        .expect("mark the summary under way");
     let reopened = Fixture::open(&database).await;
     let recovered = reopened
         .engine
@@ -573,13 +580,20 @@ async fn withdrawing_the_last_input_during_a_summary_ends_it_and_survives_a_rest
     rusqlite::Connection::open(&database.0)
         .expect("open fixture database")
         .execute(
-            "UPDATE sessions SET snapshot = ?1 WHERE id = ?2",
+            "UPDATE snapshots SET snapshot = ?1 WHERE session_id = ?2",
             rusqlite::params![
                 serde_json::to_string(&stuck).expect("serialize fixture"),
                 stuck.id.to_string()
             ],
         )
         .expect("write the stuck state");
+    rusqlite::Connection::open(&database.0)
+        .expect("open fixture database")
+        .execute(
+            "UPDATE sessions SET compacting = 1 WHERE id = ?1",
+            [stuck.id.to_string()],
+        )
+        .expect("mark the summary under way");
     let reopened = Fixture::open(&database).await;
     let recovered = reopened
         .engine
