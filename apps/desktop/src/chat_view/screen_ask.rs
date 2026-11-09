@@ -29,7 +29,7 @@ impl ChatView {
         }
 
         let Some(selection) = self.selection.clone() else {
-            self.error = Some("Choose a connected account and model before sending.".to_owned());
+            self.error = Some("Connect a provider and choose a model before sending.".to_owned());
             cx.emit(ChatEvent::OpenConnections);
             cx.notify();
 

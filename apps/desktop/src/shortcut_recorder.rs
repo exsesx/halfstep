@@ -327,9 +327,15 @@ impl Render for ShortcutRecorder {
 
         let caption = match (&self.notice, recording) {
             (Some(notice), _) => div().text_color(cx.theme().danger).child(notice.clone()),
-            (None, true) => div()
+            (None, true) => h_flex()
+                .flex_wrap()
+                .gap(metrics.spacing(4.))
                 .text_color(cx.theme().muted_foreground)
-                .child("Press the keys together. Esc cancels, Delete removes the shortcut."),
+                .child("Press the keys together.")
+                .child(ui_kit::key_hint("escape", cx))
+                .child("cancels,")
+                .child(ui_kit::key_hint("backspace", cx))
+                .child("removes the shortcut."),
             (None, false) => div()
                 .text_color(cx.theme().muted_foreground)
                 .child(self.caption.clone()),

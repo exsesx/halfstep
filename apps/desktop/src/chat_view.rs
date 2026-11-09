@@ -1002,7 +1002,7 @@ impl ChatView {
             return;
         }
         let Some(selection) = self.selection.clone() else {
-            self.error = Some("Choose a connected account and model before sending.".to_owned());
+            self.error = Some("Connect a provider and choose a model before sending.".to_owned());
             cx.emit(ChatEvent::OpenConnections);
             cx.notify();
 
@@ -1146,7 +1146,7 @@ impl ChatView {
 
     fn resume(&mut self, cx: &mut Context<Self>) {
         let Some(selection) = self.selection.clone() else {
-            self.error = Some("Choose an account and model before resuming.".to_owned());
+            self.error = Some("Connect a provider and choose a model before resuming.".to_owned());
             cx.emit(ChatEvent::OpenConnections);
             cx.notify();
 
@@ -2017,10 +2017,10 @@ impl ChatView {
                                 .gap(metrics.spacing(8.))
                                 .when(self.selection.is_none(), |this| {
                                     this.child(
-                                        Button::new("connect-account")
+                                        Button::new("connect-provider")
                                             .outline()
                                             .with_size(metrics.control_size())
-                                            .label("Connect an account")
+                                            .label("Connect a provider")
                                             .on_click(cx.listener(|_, _, _, cx| {
                                                 cx.emit(ChatEvent::OpenConnections)
                                             })),
@@ -2110,7 +2110,7 @@ impl ChatView {
         let send_label = match (reply_state, self.composer_mode) {
             (ReplyState::Idle, _) => "Send message",
             (ReplyState::Working, ComposerMode::Queue) => "Queue message",
-            (ReplyState::Working, ComposerMode::Steer) => "Steer response",
+            (ReplyState::Working, ComposerMode::Steer) => "Steer reply",
         };
         // Beside Send: the menu groups models by provider, so the button names only
         // the model and truncates when the row is short.
@@ -2379,7 +2379,7 @@ impl ChatView {
 
         v_flex().flex_1().justify_center().px(metrics.spacing(24.)).gap(metrics.spacing(12.))
             .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Delete “{}”?", short_title(&target.title))))
-            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Deletes the saved conversation, messages, and working context. This cannot be undone."))
+            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Deletes the saved conversation, messages, and chat context. This cannot be undone."))
             .child(h_flex().gap(metrics.spacing(8.))
                 .child(Button::new("cancel-delete").outline().with_size(metrics.control_size()).label("Cancel").disabled(self.busy)
                     .on_click(cx.listener(|this, _, _, cx| { this.screen = Screen::History; cx.notify(); })))

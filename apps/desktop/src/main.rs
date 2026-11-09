@@ -2686,7 +2686,7 @@ mod pill_layout_tests {
 
 fn compaction_setting(threshold: AnyElement, cx: &App) -> AnyElement {
     setting_row(
-        "Context compaction",
+        "Summarize long conversations",
         "When a conversation fills this much of the model's context window, earlier messages are summarized automatically. The originals stay in your history.",
         Some(
             h_flex()
@@ -2942,7 +2942,7 @@ impl Render for Halfstep {
                                     .min_w_0()
                                     .text_xs()
                                     .text_color(cx.theme().danger)
-                                    .child(error.clone()),
+                                    .child(ui_kit::sentence(error)),
                             )
                             .child(
                                 icon_button(

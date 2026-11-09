@@ -41,7 +41,7 @@ const MAX_LINES: usize = 3;
 /// The key hint item shown while a suggestion can be accepted.
 pub(super) const ACCEPT_HINT: HintItem = HintItem {
     keystroke: "tab",
-    label: "Accept",
+    label: "accept",
 };
 
 /// Where suggestions come from: the user's connections, on Halfstep's Tokio runtime.
