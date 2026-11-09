@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::base::motion::{Transition, transition};
@@ -79,6 +79,11 @@ use suggestion::Suggestions;
 
 /// A message's actions fade in this quickly when the pointer reaches it.
 const ACTIONS_FADE: Duration = Duration::from_millis(150);
+/// The longest a screen capture may take before it is given up.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
+/// A capture running this long may be replaced by a new one; most finish in a
+/// fraction of a second.
+const CAPTURE_STUCK_AFTER: Duration = Duration::from_secs(5);
 
 /// What the conversation puts in the panel header; see [`ChatView::header`].
 pub(crate) struct ChatHeader {
@@ -260,6 +265,8 @@ pub(crate) struct ChatView {
     /// Clears an informational notice once it has been read; see [`Self::show_notice`].
     notice_task: Option<Task<()>>,
     capturing: bool,
+    /// When the capture under way started; see [`Self::capture_in_flight`].
+    capture_started: Option<Instant>,
     capture_task: Option<Task<()>>,
     screen_permission: ScreenPermission,
     pending_images: Vec<PendingImage>,
@@ -349,6 +356,7 @@ impl ChatView {
             replying: None,
             notice_task: None,
             capturing: false,
+            capture_started: None,
             capture_task: None,
             screen_permission: ScreenPermission::default(),
             pending_images: Vec::new(),
@@ -1348,17 +1356,63 @@ impl ChatView {
     }
 
     /// Captures the main display into the draft; false when it cannot start now.
-    fn capture_screen(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.capturing || self.busy || self.pending_images.len() >= MAX_IMAGES_PER_MESSAGE {
+    /// Whether a capture is under way and still within the time a capture takes.
+    /// One running longer is treated as stuck, so a new capture can replace it.
+    fn capture_in_flight(&self) -> bool {
+        self.capturing
+            && self
+                .capture_started
+                .is_some_and(|started| started.elapsed() < CAPTURE_STUCK_AFTER)
+    }
+
+    /// Captures `display_id`, giving up after [`CAPTURE_TIMEOUT`]: macOS may never
+    /// answer, and a capture under way holds back sending. Replacing
+    /// `capture_task` drops a stuck capture's result.
+    fn begin_capture(
+        &mut self,
+        display_id: u32,
+        cx: &mut Context<Self>,
+    ) -> impl Future<Output = Result<halfstep_macos::CapturedImage, halfstep_macos::CaptureError>> + use<>
+    {
+        self.capturing = true;
+        self.capture_started = Some(Instant::now());
+
+        let (sender, receiver) = async_channel::bounded(1);
+        let captured = sender.clone();
+        cx.spawn(async move |_, _| {
+            let _ = captured.try_send(halfstep_macos::capture_display(display_id).await);
+        })
+        .detach();
+        let timer = cx.background_executor().timer(CAPTURE_TIMEOUT);
+        cx.background_spawn(async move {
+            timer.await;
+            let _ = sender.try_send(Err(halfstep_macos::CaptureError::TimedOut));
+        })
+        .detach();
+
+        async move {
+            receiver
+                .recv()
+                .await
+                .unwrap_or(Err(halfstep_macos::CaptureError::CompletionDropped))
+        }
+    }
+
+    /// Captures `display_id`, the display the panel is on, into the draft.
+    fn capture_screen(&mut self, display_id: u32, cx: &mut Context<Self>) -> bool {
+        if self.capture_in_flight()
+            || self.busy
+            || self.pending_images.len() >= MAX_IMAGES_PER_MESSAGE
+        {
             return false;
         }
-        self.capturing = true;
         self.error = None;
         if !self.screen_permission.is_verifying() {
-            self.notice = Some("Capturing the main display once…".to_owned());
+            self.notice = Some("Capturing this display once…".to_owned());
         }
+        let capture = self.begin_capture(display_id, cx);
         self.capture_task = Some(cx.spawn(async move |view, cx| {
-            let result = halfstep_macos::capture_main_display().await;
+            let result = capture.await;
             let _ = view.update(cx, |this, cx| {
                 this.capturing = false;
                 this.notice = None;
@@ -1369,7 +1423,7 @@ impl ChatView {
                             .push(PendingImage::from_capture(capture));
                     }
                     Err(halfstep_macos::CaptureError::PermissionDenied) => {
-                        this.screen_permission.denied(Retry::Draft)
+                        this.screen_permission.denied(Retry::Draft { display_id })
                     }
                     Err(error) => {
                         this.screen_permission.failed(error.to_string());
@@ -2256,12 +2310,14 @@ impl ChatView {
                                         icon_button(
                                             "capture-screen",
                                             assets::IconName::Scan,
-                                            "Attach a screenshot of the main display",
+                                            "Attach a screenshot of this display",
                                         )
                                         .disabled(!self.can_attach())
                                         .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.capture_screen(cx);
+                                            cx.listener(|this, _, window, cx| {
+                                                let display =
+                                                    halfstep_macos::display_of_window(window);
+                                                this.capture_screen(display, cx);
                                             }),
                                         ),
                                     )
@@ -3026,6 +3082,7 @@ mod alignment_tests {
             replying: None,
             notice_task: None,
             capturing: false,
+            capture_started: None,
             capture_task: None,
             screen_permission: ScreenPermission::default(),
             pending_images: Vec::new(),

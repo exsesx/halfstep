@@ -15,6 +15,8 @@ use objc2_screen_capture_kit::{
     SCStreamErrorCode, SCStreamErrorDomain,
 };
 
+use raw_window_handle::HasWindowHandle;
+
 use crate::{CaptureError, CaptureMetadata, CapturedImage};
 
 // Bound screenshot memory and provider payloads while keeping ordinary UI text readable.
@@ -53,6 +55,26 @@ pub(crate) fn display_under_pointer() -> u32 {
     NSScreen::screens(main_thread)
         .iter()
         .find(|screen| contains(screen.frame(), pointer))
+        .and_then(|screen| {
+            screen
+                .deviceDescription()
+                .objectForKey(ns_string!("NSScreenNumber"))
+        })
+        .and_then(|number| number.downcast::<NSNumber>().ok())
+        .map_or_else(
+            || graphics::CGMainDisplayID(),
+            |number| number.unsignedIntValue(),
+        )
+}
+
+/// The Core Graphics identifier of the display showing most of `handle`'s window,
+/// or the main display when that cannot be read, such as off the main thread.
+/// It needs no permission and captures nothing.
+#[must_use]
+pub fn display_of_window(handle: &impl HasWindowHandle) -> u32 {
+    crate::shell::native_window(handle)
+        .ok()
+        .and_then(|window| window.screen())
         .and_then(|screen| {
             screen
                 .deviceDescription()

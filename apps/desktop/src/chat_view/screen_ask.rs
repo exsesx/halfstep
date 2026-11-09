@@ -17,8 +17,8 @@ impl ChatView {
     /// so a reply that is already running finishes first instead of being stopped.
     /// Returns false when the capture could not start.
     pub(crate) fn ask_about_screen(&mut self, display_id: u32, cx: &mut Context<Self>) -> bool {
-        if self.capturing || self.busy {
-            let toast = if self.capturing {
+        if self.capture_in_flight() || self.busy {
+            let toast = if self.capture_in_flight() {
                 CAPTURING_TOAST
             } else {
                 BUSY_TOAST
@@ -42,15 +42,15 @@ impl ChatView {
         let paused = self.reply_paused_by(session_id);
 
         self.screen = Screen::Conversation;
-        self.capturing = true;
         self.error = None;
         if !self.screen_permission.is_verifying() {
             self.notice = Some("Looking at your screen…".to_owned());
         }
+        let capture = self.begin_capture(display_id, cx);
         cx.notify();
 
         self.capture_task = Some(cx.spawn(async move |view, cx| {
-            let capture = halfstep_macos::capture_display(display_id).await;
+            let capture = capture.await;
             let image = view.update(cx, |this, cx| {
                 this.capturing = false;
                 this.notice = None;

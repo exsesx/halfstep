@@ -333,7 +333,9 @@ impl PendingText {
 impl ChatView {
     /// Whether a new draft image would be accepted now; capture uses this gate.
     pub(super) fn can_attach(&self) -> bool {
-        !self.busy && !self.capturing && self.pending_images.len() < MAX_IMAGES_PER_MESSAGE
+        !self.busy
+            && !self.capture_in_flight()
+            && self.pending_images.len() < MAX_IMAGES_PER_MESSAGE
     }
 
     /// Handles a paste into the composer. Images and copied files are always

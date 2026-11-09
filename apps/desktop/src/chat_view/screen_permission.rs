@@ -30,11 +30,10 @@ pub(super) enum Stage {
 }
 
 /// The capture that was denied, repeated once access is granted.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Retry {
-    /// Capture the main display into the draft.
-    #[default]
-    Draft,
+    /// Capture this display, the one the panel was on, into the draft.
+    Draft { display_id: u32 },
     /// Capture this display and send it with the screen prompt.
     AskAboutScreen { display_id: u32 },
 }
@@ -43,7 +42,7 @@ pub(super) enum Retry {
 #[derive(Default)]
 pub(super) struct ScreenPermission {
     stage: Stage,
-    retry: Retry,
+    retry: Option<Retry>,
     guide: Option<PermissionGuide>,
     events: Option<Task<()>>,
 }
@@ -53,7 +52,7 @@ impl ScreenPermission {
     pub(super) fn denied(&mut self, retry: Retry) {
         let retried = self.stage == Stage::Verifying;
         self.close_guide();
-        self.retry = retry;
+        self.retry = Some(retry);
         self.stage = if retried {
             Stage::NeedsRestart
         } else {
@@ -133,8 +132,9 @@ impl ChatView {
         self.screen_permission.close_guide();
         self.screen_permission.stage = Stage::Verifying;
         let started = match self.screen_permission.retry {
-            Retry::Draft => self.capture_screen(cx),
-            Retry::AskAboutScreen { display_id } => self.ask_about_screen(display_id, cx),
+            Some(Retry::Draft { display_id }) => self.capture_screen(display_id, cx),
+            Some(Retry::AskAboutScreen { display_id }) => self.ask_about_screen(display_id, cx),
+            None => false,
         };
         if !started {
             // The draft is full or another request is running; the user retries later.
@@ -264,11 +264,11 @@ mod tests {
     fn a_second_denial_after_granting_asks_for_a_restart() {
         let mut permission = ScreenPermission::default();
 
-        permission.denied(Retry::Draft);
+        permission.denied(Retry::Draft { display_id: 1 });
         assert_eq!(permission.stage, Stage::Needed);
 
         permission.stage = Stage::Verifying;
-        permission.denied(Retry::Draft);
+        permission.denied(Retry::Draft { display_id: 1 });
         assert_eq!(permission.stage, Stage::NeedsRestart);
 
         permission.captured();
@@ -281,9 +281,9 @@ mod tests {
         let ask = Retry::AskAboutScreen { display_id: 7 };
 
         permission.denied(ask);
-        assert_eq!(permission.retry, ask);
+        assert_eq!(permission.retry, Some(ask));
 
-        permission.denied(Retry::Draft);
-        assert_eq!(permission.retry, Retry::Draft);
+        permission.denied(Retry::Draft { display_id: 1 });
+        assert_eq!(permission.retry, Some(Retry::Draft { display_id: 1 }));
     }
 }

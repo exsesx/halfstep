@@ -103,6 +103,9 @@ pub use capture::{
 };
 
 #[cfg(target_os = "macos")]
+pub use screen_capture::display_of_window;
+
+#[cfg(target_os = "macos")]
 pub use clock::{LocalTime, local_time, uses_24_hour_clock};
 
 #[cfg(target_os = "macos")]

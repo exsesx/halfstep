@@ -54,6 +54,8 @@ pub enum CaptureError {
     MissingContent,
     /// The native completion handler was released without delivering a result.
     CompletionDropped,
+    /// The capture did not finish in the time the caller allowed.
+    TimedOut,
     /// The native image could not be resized or encoded as a nonempty JPEG.
     ImageEncodingFailed,
     /// The encoded image exceeded the attachment's 5 MiB limit.
@@ -85,6 +87,7 @@ impl fmt::Display for CaptureError {
             ),
             Self::MissingContent => formatter.write_str("screen capture returned no content"),
             Self::CompletionDropped => formatter.write_str("screen capture ended without a result"),
+            Self::TimedOut => formatter.write_str("screen capture took too long; try again"),
             Self::ImageEncodingFailed => formatter.write_str("could not encode the screenshot as JPEG"),
             Self::ImageTooLarge { bytes } => write!(
                 formatter,
