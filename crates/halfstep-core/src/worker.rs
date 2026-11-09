@@ -680,8 +680,7 @@ impl Worker {
                 Command::Create(title, reply) => {
                     let session = SessionSnapshot::new(title, now_ms());
                     let result = self
-                        .stop_active()
-                        .and_then(|()| self.commit(&session, JournalEvent::Created))
+                        .commit(&session, JournalEvent::Created)
                         .map(|()| session);
                     respond(reply, result);
                 }
@@ -956,7 +955,9 @@ impl Worker {
         }
 
         let descriptors = crate::images::validate(&images)?;
+        let mut session = self.load(id)?;
 
+        // One reply runs at a time, and this conversation is about to start one.
         if self
             .active
             .as_ref()
@@ -965,7 +966,6 @@ impl Worker {
             self.stop_active()?;
         }
 
-        let mut session = self.load(id)?;
         let message = Message {
             id: MessageId::new(),
             role: Role::User,
@@ -1084,15 +1084,17 @@ impl Worker {
             return Err(ChatError::EmptyModel);
         }
 
+        let mut session = self.load(id)?;
+
         if self
             .active
             .as_ref()
             .is_some_and(|active| active.session.id != id || selection.is_some())
         {
             self.stop_active()?;
+            session = self.load(id)?;
         }
 
-        let mut session = self.load(id)?;
         let event = JournalEvent::Resumed {
             selection_override: selection.clone(),
         };
@@ -1115,18 +1117,18 @@ impl Worker {
     }
 
     fn steer_now(&mut self, id: SessionId, target: MessageId) -> Result<(), ChatError> {
+        let session = self.load(id)?;
+
+        if !session.is_pending(target) {
+            return Err(ChatError::NotQueued);
+        }
+
         if self
             .active
             .as_ref()
             .is_some_and(|active| active.session.id != id)
         {
             self.stop_active()?;
-        }
-
-        let session = self.load(id)?;
-
-        if !session.is_pending(target) {
-            return Err(ChatError::NotQueued);
         }
 
         let mut answering = None;

@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use halfstep_core::{
-    Backend, BackendError, BackendFuture, ChatEngine, ChatRequest, ChatStream, EngineConfig,
-    EngineEvent, FailureKind, InputMode, MessageId, ModelSelection, Provider, Role, RunStatus,
-    SessionId, SessionSnapshot, StreamEvent,
+    Backend, BackendError, BackendFuture, ChatEngine, ChatError, ChatRequest, ChatStream,
+    EngineConfig, EngineEvent, FailureKind, InputMode, MessageId, ModelSelection, Provider, Role,
+    RunStatus, SessionId, SessionSnapshot, StreamEvent,
 };
 use rusqlite::Connection;
 use tokio::runtime::Handle;
@@ -172,6 +172,12 @@ impl Fixture {
             .expect("test backend stays open")
     }
 
+    async fn assert_no_attempt(&self, why: &str) {
+        let attempt = tokio::time::timeout(Duration::from_millis(200), self.requests.recv()).await;
+
+        assert!(attempt.is_err(), "{why}");
+    }
+
     async fn wait_for(
         &self,
         session: SessionId,
@@ -208,6 +214,18 @@ fn model() -> ModelSelection {
         account_id: None,
         display_name: None,
     }
+}
+
+/// An identity no conversation or message has.
+fn unknown<T: serde::de::DeserializeOwned>() -> T {
+    serde_json::from_value(serde_json::json!(uuid::Uuid::new_v4())).expect("decode identity")
+}
+
+fn running(session: &SessionSnapshot) -> bool {
+    session
+        .runs
+        .last()
+        .is_some_and(|run| run.status == RunStatus::Running)
 }
 
 #[tokio::test]
@@ -353,5 +371,55 @@ async fn stop_racing_a_completion_leaves_the_finished_reply_alone() {
             .count(),
         0
     );
+    fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn creating_a_conversation_keeps_a_running_reply() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    let first = fixture.create().await;
+    fixture.send(first, "Question", InputMode::Queue).await;
+    let attempt = fixture.attempt().await;
+
+    let second = fixture.create().await;
+    fixture.load(second).await;
+
+    let still = fixture.load(first).await;
+    assert!(running(&still) && !still.paused);
+    attempt.complete("Answer").await;
+    let finished = fixture
+        .wait_for(first, |state| state.pending.is_empty())
+        .await;
+    assert_eq!(finished.runs[0].status, RunStatus::Complete);
+    assert_eq!(finished.messages[1].content, "Answer");
+    fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn rejected_commands_elsewhere_keep_a_running_reply() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    let first = fixture.create().await;
+    let other = fixture.create().await;
+    fixture.send(first, "Question", InputMode::Queue).await;
+    let _attempt = fixture.attempt().await;
+    let missing: SessionId = unknown();
+
+    let submitted = fixture
+        .engine
+        .submit(missing, "Lost".to_owned(), InputMode::Queue, model())
+        .await;
+    let resumed = fixture.engine.resume(missing).await;
+    let rebound = fixture.engine.resume_with_selection(missing, model()).await;
+    let steered = fixture.engine.steer_now(other, unknown()).await;
+
+    assert!(matches!(submitted, Err(ChatError::NotFound(_))));
+    assert!(matches!(resumed, Err(ChatError::NotFound(_))));
+    assert!(matches!(rebound, Err(ChatError::NotFound(_))));
+    assert!(matches!(steered, Err(ChatError::NotQueued)));
+    let still = fixture.load(first).await;
+    assert!(running(&still) && !still.paused);
+    fixture.assert_no_attempt("nothing new started").await;
     fixture.engine.shutdown().await.expect("shutdown");
 }

@@ -20,8 +20,9 @@
 //! active run. A blocking worker owns the SQLite connection, so the UI thread does no
 //! database I/O, and there is one active inference run across the engine.
 //!
-//! Submitting or resuming another conversation pauses the previous active run; merely
-//! loading one does not. [`ChatEngine::subscribe`] returns a queue in which a newer
+//! Submitting to, resuming, or steering in another conversation stops and pauses the
+//! active run, once the command is valid; creating or loading a conversation does not,
+//! so a reply keeps streaming while the user looks elsewhere. [`ChatEngine::subscribe`] returns a queue in which a newer
 //! snapshot of a conversation replaces an unread older one: treat them as refresh
 //! hints and query again when exact state matters. Failures carry a sanitized [`FailureKind`] and an allowlisted
 //! [`Diagnostic`], never provider bodies, URLs, headers, credentials, or conversation
@@ -97,7 +98,8 @@
 //! send the latest summary followed by every exchange after its boundary. Original
 //! messages, images, and runs stay in the snapshot, journal, and exports.
 //!
-//! Stop, switching conversations, or a credential change cancels a summary and pauses;
+//! Stop, starting work in another conversation, or a credential change cancels a summary
+//! and pauses;
 //! nothing partial is saved and Resume writes it again. Steering during a summary waits
 //! for it. When even summarizing everything eligible would not fit, the input stays
 //! queued and the conversation pauses with an error that suggests a new conversation.
