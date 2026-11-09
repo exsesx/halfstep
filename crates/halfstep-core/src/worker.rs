@@ -5,21 +5,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_channel::{Receiver, Sender};
 use futures_util::StreamExt;
-use serde_json::json;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
 use crate::compaction::{self, Prepared};
 use crate::context::{self, next_batch};
+use crate::journal::JournalEvent;
 use crate::store::Store;
-use crate::title::{self, UNTITLED, conversation_title};
+use crate::title::{self, conversation_title};
 use crate::{
     AcceptedInput, Backend, BackendError, ChatError, ChatRequest, Compaction,
-    DEFAULT_CONTEXT_TOKENS, EngineConfig, EngineEvent, Failure, FailureKind, ImageAttachment,
-    ImageId, ImageInput, InputMode, MAX_INSTRUCTIONS_BYTES, Message, MessageId, MessageStatus,
-    ModelSelection, Operation, PendingInput, ProviderError, RequestPurpose, Role, Run, RunId,
-    RunStatus, SessionId, SessionSnapshot, SessionSummary, Speed, StreamEvent, WebAccess,
-    WebActivity, WebSource, WorkingState, WorkingStateKind, context_budget_bytes,
+    DEFAULT_CONTEXT_TOKENS, DEFAULT_TITLE, EngineConfig, EngineEvent, Failure, FailureKind,
+    ImageAttachment, ImageId, ImageInput, InputMode, MAX_INSTRUCTIONS_BYTES, Message, MessageId,
+    MessageStatus, ModelSelection, Operation, PendingInput, ProviderError, RequestPurpose, Role,
+    Run, RunId, RunStatus, SessionId, SessionSnapshot, SessionSummary, Speed, StreamEvent,
+    WebAccess, WebActivity, WebSource, WorkingState, WorkingStateKind, context_budget_bytes,
 };
 
 /// Bounds commands and provider deltas without blocking the UI thread.
@@ -612,7 +612,7 @@ struct Worker {
 /// A snapshot that failed to commit, with the journal event that describes it.
 struct Unsaved {
     session: SessionSnapshot,
-    event: serde_json::Value,
+    event: JournalEvent,
 }
 
 impl Worker {
@@ -662,7 +662,9 @@ impl Worker {
 
             self.store.commit(
                 &session,
-                &json!({"kind": "recovered", "requires_resume": true}),
+                &JournalEvent::Recovered {
+                    requires_resume: true,
+                },
             )?;
         }
 
@@ -679,7 +681,7 @@ impl Worker {
                     let session = SessionSnapshot::new(title, now_ms());
                     let result = self
                         .stop_active()
-                        .and_then(|()| self.commit(&session, json!({"kind": "created"})))
+                        .and_then(|()| self.commit(&session, JournalEvent::Created))
                         .map(|()| session);
                     respond(reply, result);
                 }
@@ -856,18 +858,14 @@ impl Worker {
         self.store.load(id)
     }
 
-    fn commit(
-        &mut self,
-        session: &SessionSnapshot,
-        event: serde_json::Value,
-    ) -> Result<(), ChatError> {
+    fn commit(&mut self, session: &SessionSnapshot, event: JournalEvent) -> Result<(), ChatError> {
         self.commit_with_images(session, event, &[], &[])
     }
 
     fn commit_with_images(
         &mut self,
         session: &SessionSnapshot,
-        event: serde_json::Value,
+        event: JournalEvent,
         descriptors: &[ImageAttachment],
         images: &[ImageInput],
     ) -> Result<(), ChatError> {
@@ -906,7 +904,7 @@ impl Worker {
     fn commit_or_keep(
         &mut self,
         mut session: SessionSnapshot,
-        event: serde_json::Value,
+        event: JournalEvent,
     ) -> Result<(), ChatError> {
         let Err(error) = self.commit(&session, event.clone()) else {
             return Ok(());
@@ -977,12 +975,11 @@ impl Worker {
             run_id: None,
             images: descriptors.clone(),
         };
-        let mut event =
-            json!({"kind": "accepted", "message": &message, "mode": mode, "selection": &selection});
         let pending = PendingInput {
             message_id: message.id,
-            selection,
+            selection: selection.clone(),
         };
+        let mut title = None;
 
         // How many queued inputs the steer is answered with, when a summary decides it.
         let mut answering = None;
@@ -1020,10 +1017,10 @@ impl Worker {
 
         if session.messages.is_empty()
             && !session.title_edited
-            && (session.title.trim().is_empty() || session.title == UNTITLED)
+            && (session.title.trim().is_empty() || session.title == DEFAULT_TITLE)
         {
             session.title = conversation_title(&message.content);
-            event["title"] = json!(session.title);
+            title = Some(session.title.clone());
         }
 
         session.updated_at_ms = message.created_at_ms;
@@ -1034,6 +1031,12 @@ impl Worker {
             steer_first(&mut session, message.id, answering);
             steer_through(&mut session, message.id);
         }
+        let event = JournalEvent::Accepted {
+            message: message.clone(),
+            mode,
+            selection,
+            title,
+        };
         self.commit_with_images(&session, event, &descriptors, &images)?;
 
         Ok(accepted)
@@ -1050,7 +1053,7 @@ impl Worker {
 
         let mut session = self.load(id)?;
         session.paused = true;
-        self.commit(&session, json!({"kind": "paused"}))
+        self.commit(&session, JournalEvent::Paused)
     }
 
     fn stop_active(&mut self) -> Result<(), ChatError> {
@@ -1082,7 +1085,9 @@ impl Worker {
         }
 
         let mut session = self.load(id)?;
-        let event = json!({"kind": "resumed", "selection_override": &selection});
+        let event = JournalEvent::Resumed {
+            selection_override: selection.clone(),
+        };
 
         if let Some(selection) = selection {
             let batch = next_batch(&session);
@@ -1112,11 +1117,7 @@ impl Worker {
 
         let session = self.load(id)?;
 
-        if !session
-            .pending
-            .iter()
-            .any(|pending| pending.message_id == target)
-        {
+        if !session.is_pending(target) {
             return Err(ChatError::NotQueued);
         }
 
@@ -1148,7 +1149,7 @@ impl Worker {
         session.last_error = None;
         session.last_failure = None;
         session.updated_at_ms = now_ms();
-        self.commit(&session, json!({"kind": "steered", "message_id": target}))?;
+        self.commit(&session, JournalEvent::Steered { message_id: target })?;
         self.start(id, Batch::Through(target))
     }
 
@@ -1158,15 +1159,11 @@ impl Worker {
         target: MessageId,
     ) -> Result<SessionSnapshot, ChatError> {
         let mut session = self.load(id)?;
-        let started = session
-            .runs
-            .iter()
-            .any(|run| run.inputs().contains(&target));
         let Some(index) = session
             .pending
             .iter()
             .position(|pending| pending.message_id == target)
-            .filter(|_| !started)
+            .filter(|_| !session.is_started(target))
         else {
             return Err(ChatError::NotQueued);
         };
@@ -1195,14 +1192,14 @@ impl Worker {
         }
         // No title in the event: it can come from another queued input, and the
         // journal would keep it after that input is withdrawn too.
-        let event = json!({"kind": "dequeued", "message_id": target});
+        let event = JournalEvent::Dequeued { message_id: target };
         if titled_from(&session, &message) {
             session.title = session
                 .messages
                 .iter()
                 .find(|message| message.role == Role::User)
                 .map_or_else(
-                    || UNTITLED.to_owned(),
+                    || DEFAULT_TITLE.to_owned(),
                     |next| conversation_title(&next.content),
                 );
         }
@@ -1228,19 +1225,11 @@ impl Worker {
         };
         let session = self.load(id)?;
 
-        if session
-            .runs
-            .iter()
-            .any(|run| run.inputs().contains(&target))
-        {
+        if session.is_started(target) {
             return Err(ChatError::AlreadySent);
         }
 
-        if !session
-            .pending
-            .iter()
-            .any(|pending| pending.message_id == target)
-        {
+        if !session.is_pending(target) {
             return Err(ChatError::NotQueued);
         }
 
@@ -1267,11 +1256,7 @@ impl Worker {
     ) -> Result<SessionSnapshot, ChatError> {
         let mut session = self.load(id)?;
 
-        if session
-            .runs
-            .iter()
-            .any(|run| run.inputs().contains(&target))
-        {
+        if session.is_started(target) {
             if self.held.get(&id) == Some(&target) {
                 self.held.remove(&id);
             }
@@ -1279,11 +1264,7 @@ impl Worker {
             return Err(ChatError::AlreadySent);
         }
 
-        if !session
-            .pending
-            .iter()
-            .any(|pending| pending.message_id == target)
-        {
+        if !session.is_pending(target) {
             return Err(ChatError::NotQueued);
         }
 
@@ -1302,7 +1283,10 @@ impl Worker {
             session.updated_at_ms = now_ms();
             self.commit(
                 &session,
-                json!({"kind": "edited", "message_id": target, "content": text}),
+                JournalEvent::Edited {
+                    message_id: target,
+                    content: text,
+                },
             )?;
         }
 
@@ -1361,7 +1345,7 @@ impl Worker {
         }
 
         if changed {
-            self.commit(&session, json!({"kind": "pinned", "record": record}))?;
+            self.commit(&session, JournalEvent::Pinned { record })?;
         }
 
         Ok(session)
@@ -1377,7 +1361,9 @@ impl Worker {
         if session.working_state.len() != previous_count {
             self.commit(
                 &session,
-                json!({"kind": "unpinned", "source_message_id": source}),
+                JournalEvent::Unpinned {
+                    source_message_id: source,
+                },
             )?;
         }
 
@@ -1403,7 +1389,9 @@ impl Worker {
             session.chat_context = text;
             self.commit(
                 &session,
-                json!({"kind": "chat_context_set", "chat_context": session.chat_context}),
+                JournalEvent::ChatContextSet {
+                    chat_context: session.chat_context.clone(),
+                },
             )?;
         }
 
@@ -1492,7 +1480,10 @@ impl Worker {
                 session.last_failure = Some(failure);
                 self.commit(
                     &session,
-                    json!({"kind": "context_blocked", "error": error.to_string(), "failure": failure}),
+                    JournalEvent::ContextBlocked {
+                        error: error.to_string(),
+                        failure,
+                    },
                 )?;
 
                 return Ok(());
@@ -1544,7 +1535,7 @@ impl Worker {
             images: Vec::new(),
         });
         session.runs.push(run.clone());
-        self.commit(&session, json!({"kind": "run_started", "run": run}))?;
+        self.commit(&session, JournalEvent::RunStarted { run })?;
         let backend = self.backend.clone();
         let commands = self.commands.clone();
         let task = self.runtime.spawn(stream(backend, request, commands));
@@ -1582,7 +1573,10 @@ impl Worker {
         session.compacting = true;
         self.commit(
             &session,
-            json!({"kind": "compaction_started", "through_run": plan.through_run, "source_bytes": plan.source_bytes}),
+            JournalEvent::CompactionStarted {
+                through_run: plan.through_run,
+                source_bytes: plan.source_bytes,
+            },
         )?;
         let task = self
             .runtime
@@ -1647,7 +1641,10 @@ impl Worker {
 
             return self.commit_or_keep(
                 session,
-                json!({"kind": "compaction_failed", "error": message, "failure": failure}),
+                JournalEvent::CompactionFailed {
+                    error: message,
+                    failure,
+                },
             );
         }
 
@@ -1659,8 +1656,8 @@ impl Worker {
             created_at_ms: session.updated_at_ms,
             source_bytes: plan.source_bytes,
         };
-        let event = json!({"kind": "compacted", "compaction": &record});
-        session.compactions.push(record);
+        session.compactions.push(record.clone());
+        let event = JournalEvent::Compacted { compaction: record };
         let id = session.id;
         self.commit_or_keep(session, event)?;
 
@@ -1678,7 +1675,7 @@ impl Worker {
         session.paused = true;
         session.updated_at_ms = now_ms();
 
-        self.commit_or_keep(session, json!({"kind": "compaction_stopped"}))
+        self.commit_or_keep(session, JournalEvent::CompactionStopped)
     }
 
     fn update(&mut self, run_id: RunId, update: ProviderUpdate) -> Result<(), ChatError> {
@@ -1844,7 +1841,13 @@ impl Worker {
         active.session.updated_at_ms = now_ms();
         self.commit_or_keep(
             active.session,
-            json!({"kind": "run_finished", "run_id": active.run_id, "status": status, "error": error, "failure": failure, "message": message}),
+            JournalEvent::RunFinished {
+                run_id: active.run_id,
+                status,
+                error,
+                failure,
+                message,
+            },
         )
     }
 
@@ -1973,7 +1976,10 @@ impl Worker {
             session.title_edited = edited;
             self.commit(
                 &session,
-                json!({"kind": "title_set", "title": session.title, "edited": edited}),
+                JournalEvent::TitleSet {
+                    title: session.title.clone(),
+                    edited,
+                },
             )?;
         }
 
@@ -2073,10 +2079,9 @@ async fn stream(backend: Arc<dyn Backend>, request: ChatRequest, commands: Sende
 /// above the reply about to start, so a message that waited in the queue reads
 /// after the replies it waited for instead of where it was typed.
 fn place_new_inputs(session: &mut SessionSnapshot, inputs: &[MessageId]) {
-    let started = |id: &MessageId| session.runs.iter().any(|run| run.inputs().contains(id));
     let waited = inputs
         .iter()
-        .filter(|id| !started(id))
+        .filter(|id| !session.is_started(**id))
         .copied()
         .collect::<Vec<_>>();
     let (moved, kept) = std::mem::take(&mut session.messages)
@@ -2320,7 +2325,7 @@ mod tests {
         };
         let session = SessionSnapshot::new("private-session-marker".into(), now_ms());
         worker
-            .commit(&session, json!({"kind": "created"}))
+            .commit(&session, JournalEvent::Created)
             .expect("create session");
         worker
             .accept(

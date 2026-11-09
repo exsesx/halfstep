@@ -24,7 +24,7 @@ use super::{ChatView, Screen, now_ms, timestamps};
 use crate::{appearance::UiMetrics, ui_kit};
 
 /// The title a conversation has until its first message names it.
-pub(super) const UNTITLED: &str = "New conversation";
+pub(super) const UNTITLED: &str = halfstep_core::DEFAULT_TITLE;
 
 /// One day's conversations, most recent first.
 pub(super) struct DayGroup<'a> {

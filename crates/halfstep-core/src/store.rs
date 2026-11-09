@@ -2,10 +2,11 @@ use std::path::Path;
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
+use crate::journal::{JournalEvent, OutputDelta, Redaction, WITHDRAWN};
 use crate::{
-    ChatError, ImageAttachment, ImageId, ImageInput, Message, Role, RunId, SessionId,
+    ChatError, ImageAttachment, ImageId, ImageInput, Message, MessageId, Role, RunId, SessionId,
     SessionSnapshot, SessionSummary,
 };
 
@@ -63,15 +64,6 @@ const SCHEMA_V6: &str =
 
 pub(crate) struct Store {
     connection: Connection,
-}
-
-/// Streamed assistant text journaled at a checkpoint, without rewriting the snapshot.
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", rename = "output_delta")]
-struct OutputDelta<'text> {
-    run_id: RunId,
-    #[serde(borrow)]
-    text: std::borrow::Cow<'text, str>,
 }
 
 #[derive(Serialize)]
@@ -234,7 +226,7 @@ impl Store {
     pub(crate) fn commit(
         &mut self,
         session: &SessionSnapshot,
-        event: &impl Serialize,
+        event: &JournalEvent,
     ) -> Result<(), ChatError> {
         self.commit_with_images(session, event, &[], &[])
     }
@@ -243,7 +235,7 @@ impl Store {
     pub(crate) fn commit_with_images(
         &mut self,
         session: &SessionSnapshot,
-        event: &impl Serialize,
+        event: &JournalEvent,
         descriptors: &[ImageAttachment],
         images: &[ImageInput],
     ) -> Result<(), ChatError> {
@@ -274,20 +266,26 @@ impl Store {
     }
 
     /// Commits a snapshot without the withdrawn `message`, deleting its images and
-    /// blanking its text, and the first-line title taken from it, in the journal so no
-    /// export can contain it.
+    /// blanking every journal copy of its text and of the first-line title taken from
+    /// it, as [`WITHDRAWN`] lists them, so no export can contain it.
     ///
     /// Only output deltas are ever replayed, so the redacted events keep their shape
     /// purely as a record that the input was accepted and withdrawn.
     pub(crate) fn withdraw(
         &mut self,
         session: &SessionSnapshot,
-        event: &impl Serialize,
+        event: &JournalEvent,
         message: &Message,
     ) -> Result<(), ChatError> {
         let session_id = session.id.to_string();
-        let message_id = message.id.to_string();
         let transaction = self.connection.transaction()?;
+        redact(
+            &transaction,
+            session.id,
+            WITHDRAWN,
+            Some(message.id),
+            "withdrawn",
+        )?;
         write_snapshot(&transaction, session, event)?;
 
         for image in &message.images {
@@ -297,19 +295,6 @@ impl Store {
             )?;
         }
 
-        transaction.execute(
-            "UPDATE events SET payload = json_set(json_remove(payload, '$.message.images', '$.title'),
-                 '$.message.content', '', '$.withdrawn', json('true'))
-             WHERE session_id = ?1 AND json_extract(payload, '$.kind') = 'accepted'
-             AND json_extract(payload, '$.message.id') = ?2",
-            params![session_id, message_id],
-        )?;
-        transaction.execute(
-            "UPDATE events SET payload = json_set(payload, '$.content', '', '$.withdrawn', json('true'))
-             WHERE session_id = ?1 AND json_extract(payload, '$.kind') = 'edited'
-             AND json_extract(payload, '$.message_id') = ?2",
-            params![session_id, message_id],
-        )?;
         transaction.commit()?;
 
         Ok(())
@@ -398,7 +383,7 @@ impl Store {
 fn write_snapshot(
     transaction: &Transaction<'_>,
     session: &SessionSnapshot,
-    event: &impl Serialize,
+    event: &JournalEvent,
 ) -> Result<(), ChatError> {
     let snapshot = serde_json::to_string(session)?;
     let payload = serde_json::to_string(event)?;
@@ -430,6 +415,61 @@ fn write_snapshot(
         "UPDATE sessions SET projected_sequence = ?2 WHERE id = ?1",
         params![session.id.to_string(), transaction.last_insert_rowid()],
     )?;
+
+    Ok(())
+}
+
+/// Clears the `redactions` fields of this session's journal records, only those about
+/// `message` when one is given, and flags each changed record with `marker`.
+///
+/// Paths and kinds are compile-time constants, never stored or user text.
+fn redact(
+    transaction: &Transaction<'_>,
+    session: SessionId,
+    redactions: &[Redaction],
+    message: Option<MessageId>,
+    marker: &str,
+) -> Result<(), ChatError> {
+    for redaction in redactions {
+        let mut payload = String::from("payload");
+
+        if !redaction.remove.is_empty() {
+            let paths = redaction
+                .remove
+                .iter()
+                .map(|path| format!("'{path}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            payload = format!("json_remove(payload, {paths})");
+        }
+
+        let assignments = redaction
+            .blank
+            .iter()
+            .map(|path| format!("'{path}', ''"))
+            .chain(std::iter::once(format!("'$.{marker}', json('true')")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let update = format!(
+            "UPDATE events SET payload = json_set({payload}, {assignments})
+             WHERE session_id = ?1 AND json_extract(payload, '$.kind') = ?2"
+        );
+
+        match (redaction.message_id, message) {
+            (Some(path), Some(message)) => transaction.execute(
+                &format!("{update} AND json_extract(payload, '{path}') = ?3"),
+                params![session.to_string(), redaction.kind, message.to_string()],
+            )?,
+            (None, None) => {
+                transaction.execute(&update, params![session.to_string(), redaction.kind])?
+            }
+            _ => {
+                return Err(ChatError::Inconsistent(
+                    "a journal redaction does not match its subject",
+                ));
+            }
+        };
+    }
 
     Ok(())
 }

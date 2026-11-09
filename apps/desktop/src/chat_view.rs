@@ -929,13 +929,9 @@ impl ChatView {
     }
 
     fn is_streaming(&self) -> bool {
-        self.snapshot.as_ref().is_some_and(|session| {
-            session.compacting
-                || session
-                    .runs
-                    .iter()
-                    .any(|run| run.status == RunStatus::Running)
-        })
+        self.snapshot
+            .as_ref()
+            .is_some_and(SessionSnapshot::is_running)
     }
 
     fn is_compacting(&self) -> bool {
@@ -2579,16 +2575,7 @@ fn short_title(title: &str) -> String {
 /// Waiting for its turn: pending, and no run has started answering it yet. Started
 /// but unfinished inputs belong to Stop and Resume instead.
 fn is_queued(session: &SessionSnapshot, message: MessageId) -> bool {
-    let started = session
-        .runs
-        .iter()
-        .any(|run| run.inputs().contains(&message));
-
-    !started
-        && session
-            .pending
-            .iter()
-            .any(|pending| pending.message_id == message)
+    session.is_queued(message)
 }
 
 /// Whether the transcript shows this message. Queued input waits in the pending

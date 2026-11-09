@@ -125,6 +125,7 @@ mod compaction;
 mod context;
 mod failure;
 mod images;
+mod journal;
 mod session;
 mod store;
 mod suggestion;
@@ -158,7 +159,7 @@ pub use suggestion::{
 pub use text_attachments::{
     AttachedText, MAX_TEXT_ATTACHMENT_BYTES, MessageParts, compose_message, split_message,
 };
-pub use title::MAX_TITLE_CHARS;
+pub use title::{DEFAULT_TITLE, MAX_TITLE_CHARS};
 pub use worker::ChatEngine;
 
 const _: () = {

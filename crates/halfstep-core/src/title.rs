@@ -23,7 +23,7 @@ pub(crate) const TITLE_CHARACTER_LIMIT: usize = 60;
 pub const MAX_TITLE_CHARS: usize = 200;
 
 /// The title of a conversation nothing has been sent to, which the first input replaces.
-pub(crate) const UNTITLED: &str = "New conversation";
+pub const DEFAULT_TITLE: &str = "New conversation";
 
 /// Instructions for the title request, sent as its only system message.
 const INSTRUCTIONS: &str = "You name conversations between a user and an AI assistant. Read the start of the conversation and write a short title for it: two to six words naming its subject, in the language the user writes in, in sentence case. Write only the title, with no quotes, labels, markdown, or closing period.";
@@ -72,20 +72,10 @@ pub(crate) fn title_request(
     session: &SessionSnapshot,
     selection: ModelSelection,
 ) -> Option<ChatRequest> {
-    let unstarted = |message: &Message| {
-        session
-            .pending
-            .iter()
-            .any(|pending| pending.message_id == message.id)
-            && !session
-                .runs
-                .iter()
-                .any(|run| run.inputs().contains(&message.id))
-    };
     let opening = session
         .messages
         .iter()
-        .filter(|message| message.role != Role::System && !unstarted(message))
+        .filter(|message| message.role != Role::System && !session.is_queued(message.id))
         .take(OPENING_MESSAGES)
         .collect::<Vec<_>>();
 

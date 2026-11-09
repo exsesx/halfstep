@@ -266,6 +266,34 @@ impl SessionSnapshot {
             steered_through: None,
         }
     }
+
+    /// Whether a run has started answering `message`. A started input that is still
+    /// pending belongs to Stop and Resume rather than to the queue.
+    #[must_use]
+    pub fn is_started(&self, message: MessageId) -> bool {
+        self.runs.iter().any(|run| run.inputs().contains(&message))
+    }
+
+    /// Whether `message` still waits for a successful answer, started or not.
+    #[must_use]
+    pub fn is_pending(&self, message: MessageId) -> bool {
+        self.pending
+            .iter()
+            .any(|pending| pending.message_id == message)
+    }
+
+    /// Whether `message` waits for its turn: pending, and no run has started
+    /// answering it. Only queued inputs can be edited, held, or withdrawn.
+    #[must_use]
+    pub fn is_queued(&self, message: MessageId) -> bool {
+        self.is_pending(message) && !self.is_started(message)
+    }
+
+    /// Whether a reply or a summary of earlier exchanges is being written.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.compacting || self.runs.iter().any(|run| run.status == RunStatus::Running)
+    }
 }
 
 /// A model-written summary that stands in for earlier exchanges in future requests.

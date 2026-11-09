@@ -1,0 +1,351 @@
+//! The journal: one record per committed change, plus streamed output checkpoints.
+//!
+//! Records are written once and never read back except output deltas, which replay
+//! onto their snapshot. They exist for exports, so a record that copies a user's text
+//! names where it keeps it, and withdrawing or replacing that text blanks every copy.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Compaction, Failure, InputMode, Message, MessageId, ModelSelection, Run, RunId, RunStatus,
+    WorkingState,
+};
+
+/// A committed change, journaled with the snapshot it produced.
+///
+/// The JSON shape is part of every export, so variants and fields keep their names.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum JournalEvent {
+    Created,
+    Recovered {
+        requires_resume: bool,
+    },
+    /// The text and images live in `message`; `title` is the first-line title taken
+    /// from it. See [`WITHDRAWN`].
+    Accepted {
+        message: Message,
+        mode: InputMode,
+        selection: ModelSelection,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    Paused,
+    Resumed {
+        selection_override: Option<ModelSelection>,
+    },
+    Steered {
+        message_id: MessageId,
+    },
+    Dequeued {
+        message_id: MessageId,
+    },
+    /// A queued input's replacement text.
+    Edited {
+        message_id: MessageId,
+        content: String,
+    },
+    Pinned {
+        record: WorkingState,
+    },
+    Unpinned {
+        source_message_id: MessageId,
+    },
+    ChatContextSet {
+        chat_context: Option<String>,
+    },
+    ContextBlocked {
+        error: String,
+        failure: Failure,
+    },
+    RunStarted {
+        run: Run,
+    },
+    RunFinished {
+        run_id: RunId,
+        status: RunStatus,
+        error: Option<String>,
+        failure: Option<Failure>,
+        message: Message,
+    },
+    CompactionStarted {
+        through_run: RunId,
+        source_bytes: usize,
+    },
+    Compacted {
+        compaction: Compaction,
+    },
+    CompactionFailed {
+        error: String,
+        failure: Failure,
+    },
+    CompactionStopped,
+    TitleSet {
+        title: String,
+        edited: bool,
+    },
+}
+
+/// Fields of earlier journal records to clear, and which records hold them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Redaction {
+    /// The record's `kind`.
+    pub kind: &'static str,
+    /// Where the record names the message it copies, when it is about one.
+    pub message_id: Option<&'static str>,
+    /// Text fields set to the empty string, keeping the record's shape.
+    pub blank: &'static [&'static str],
+    /// Fields removed outright, such as image metadata and titles taken from text.
+    pub remove: &'static [&'static str],
+}
+
+/// Every record that keeps a copy of a queued input's text, images, or a title taken
+/// from it, so withdrawing the input leaves only that it was accepted and withdrawn.
+pub(crate) const WITHDRAWN: &[Redaction] = &[
+    Redaction {
+        kind: "accepted",
+        message_id: Some("$.message.id"),
+        blank: &["$.message.content"],
+        remove: &["$.message.images", "$.title"],
+    },
+    Redaction {
+        kind: "edited",
+        message_id: Some("$.message_id"),
+        blank: &["$.content"],
+        remove: &[],
+    },
+];
+
+/// Streamed assistant text journaled at a checkpoint, without rewriting the snapshot.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename = "output_delta")]
+pub(crate) struct OutputDelta<'text> {
+    pub run_id: RunId,
+    #[serde(borrow)]
+    pub text: std::borrow::Cow<'text, str>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use serde_json::Value;
+
+    use super::*;
+    use crate::store::Store;
+    use crate::{
+        FailureKind, ImageAttachment, ImageId, ImageInput, MessageStatus, Provider, Role,
+        SessionSnapshot, WorkingStateKind,
+    };
+
+    const SECRET: &str = "withdrawn-secret-text";
+
+    fn selection() -> ModelSelection {
+        ModelSelection {
+            provider: Provider::OpenAi,
+            model: "fixture".to_owned(),
+            account_id: None,
+            display_name: None,
+        }
+    }
+
+    fn input() -> Message {
+        Message {
+            id: MessageId::new(),
+            role: Role::User,
+            content: SECRET.to_owned(),
+            status: MessageStatus::Complete,
+            created_at_ms: 0,
+            run_id: None,
+            images: vec![ImageAttachment {
+                id: ImageId::new(),
+                mime_type: "image/png".to_owned(),
+                width: 1,
+                height: 1,
+                byte_len: 1,
+                name: Some(SECRET.to_owned()),
+                pages: None,
+            }],
+        }
+    }
+
+    /// One record of every kind, each about `message` where it can be. Matching
+    /// without a wildcard makes a new kind decide whether it copies input text.
+    fn every_kind(message: &Message) -> Vec<(JournalEvent, bool)> {
+        let failure = Failure::local(FailureKind::Other);
+        let run_id = RunId::new();
+        let samples = vec![
+            JournalEvent::Created,
+            JournalEvent::Recovered {
+                requires_resume: true,
+            },
+            JournalEvent::Accepted {
+                message: message.clone(),
+                mode: InputMode::Queue,
+                selection: selection(),
+                title: Some(SECRET.to_owned()),
+            },
+            JournalEvent::Paused,
+            JournalEvent::Resumed {
+                selection_override: None,
+            },
+            JournalEvent::Steered {
+                message_id: message.id,
+            },
+            JournalEvent::Dequeued {
+                message_id: message.id,
+            },
+            JournalEvent::Edited {
+                message_id: message.id,
+                content: SECRET.to_owned(),
+            },
+            JournalEvent::Pinned {
+                record: WorkingState {
+                    kind: WorkingStateKind::Pin,
+                    source_message_id: message.id,
+                    content: "Pinned excerpt".to_owned(),
+                },
+            },
+            JournalEvent::Unpinned {
+                source_message_id: message.id,
+            },
+            JournalEvent::ChatContextSet { chat_context: None },
+            JournalEvent::ContextBlocked {
+                error: String::new(),
+                failure,
+            },
+            JournalEvent::CompactionStarted {
+                through_run: run_id,
+                source_bytes: 0,
+            },
+            JournalEvent::CompactionFailed {
+                error: String::new(),
+                failure,
+            },
+            JournalEvent::CompactionStopped,
+            JournalEvent::TitleSet {
+                title: "Unrelated".to_owned(),
+                edited: true,
+            },
+        ];
+
+        samples
+            .into_iter()
+            .map(|event| {
+                let copies_input = match &event {
+                    JournalEvent::Accepted { .. } | JournalEvent::Edited { .. } => true,
+                    // Runs, finished replies, and summaries are only written once an
+                    // input started, and a started input cannot be withdrawn.
+                    JournalEvent::Created
+                    | JournalEvent::Recovered { .. }
+                    | JournalEvent::Paused
+                    | JournalEvent::Resumed { .. }
+                    | JournalEvent::Steered { .. }
+                    | JournalEvent::Dequeued { .. }
+                    | JournalEvent::Pinned { .. }
+                    | JournalEvent::Unpinned { .. }
+                    | JournalEvent::ChatContextSet { .. }
+                    | JournalEvent::ContextBlocked { .. }
+                    | JournalEvent::RunStarted { .. }
+                    | JournalEvent::RunFinished { .. }
+                    | JournalEvent::CompactionStarted { .. }
+                    | JournalEvent::Compacted { .. }
+                    | JournalEvent::CompactionFailed { .. }
+                    | JournalEvent::CompactionStopped
+                    | JournalEvent::TitleSet { .. } => false,
+                };
+
+                (event, copies_input)
+            })
+            .collect()
+    }
+
+    fn kind(event: &JournalEvent) -> String {
+        serde_json::to_value(event).expect("encode")["kind"]
+            .as_str()
+            .expect("tagged")
+            .to_owned()
+    }
+
+    /// `$.a.b` as the JSON pointer `/a/b`.
+    fn pointer(path: &str) -> String {
+        path.trim_start_matches('$').replace('.', "/")
+    }
+
+    #[test]
+    fn redaction_paths_name_fields_their_records_have() {
+        let message = input();
+
+        for (event, _) in every_kind(&message) {
+            let value = serde_json::to_value(&event).expect("encode");
+            let kind = kind(&event);
+
+            for redaction in WITHDRAWN.iter().filter(|redaction| redaction.kind == kind) {
+                if let Some(path) = redaction.message_id {
+                    assert_eq!(
+                        value.pointer(&pointer(path)),
+                        Some(&Value::String(message.id.to_string())),
+                        "{kind} names its message at {path}"
+                    );
+                }
+
+                for path in redaction.blank.iter().chain(redaction.remove) {
+                    assert!(value.pointer(&pointer(path)).is_some(), "{kind} has {path}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn withdrawing_an_input_blanks_every_record_that_copies_it() {
+        let mut store = Store::open(Path::new(":memory:")).expect("in-memory store");
+        let message = input();
+        let mut session = SessionSnapshot::new("Journal".to_owned(), 0);
+        store
+            .commit(&session, &JournalEvent::Created)
+            .expect("create");
+        session.messages.push(message.clone());
+        store
+            .commit_with_images(
+                &session,
+                &JournalEvent::Paused,
+                &message.images,
+                &[ImageInput {
+                    mime_type: "image/png".to_owned(),
+                    data: vec![0],
+                    name: None,
+                    pages: None,
+                }],
+            )
+            .expect("store image");
+        let samples = every_kind(&message);
+
+        for (event, copies_input) in &samples {
+            if *copies_input {
+                assert!(
+                    WITHDRAWN
+                        .iter()
+                        .any(|redaction| redaction.kind == kind(event)),
+                    "{} copies input text but withdrawal does not redact it",
+                    kind(event)
+                );
+            }
+
+            store.commit(&session, event).expect("journal sample");
+        }
+
+        session.messages.clear();
+        store
+            .withdraw(
+                &session,
+                &JournalEvent::Dequeued {
+                    message_id: message.id,
+                },
+                &message,
+            )
+            .expect("withdraw");
+
+        let export = store.export(session.id).expect("export");
+        assert!(!export.contains(SECRET), "{export}");
+    }
+}
