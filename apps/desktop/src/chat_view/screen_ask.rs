@@ -2,12 +2,14 @@ use gpui_kit::Context;
 use halfstep_core::{ImageInput, InputMode};
 use halfstep_macos::CaptureError;
 
-use super::{ChatEvent, ChatView, Retry, Screen, export::ToastKind};
+use super::{ChatView, Retry, Screen, export::ToastKind};
 
 /// Sent with the screenshot when the ask-about-screen shortcut is pressed.
 pub(super) const SCREEN_PROMPT: &str = "Here's my screen. Help me with what I'm looking at.";
 
 const BUSY_TOAST: &str = "Finishing the last request. Try again in a moment.";
+const NO_MODEL_ERROR: &str =
+    "Connect a provider and choose a model in Settings before asking about the screen.";
 const CAPTURING_TOAST: &str = "Still capturing the screen. Try again in a moment.";
 
 impl ChatView {
@@ -28,9 +30,10 @@ impl ChatView {
             return false;
         }
 
+        // The shortcut is pressed from another app, so the panel says what is
+        // missing without opening Settings, which would take the keyboard.
         let Some(selection) = self.selection.clone() else {
-            self.error = Some("Connect a provider and choose a model before sending.".to_owned());
-            cx.emit(ChatEvent::OpenConnections);
+            self.error = Some(NO_MODEL_ERROR.to_owned());
             cx.notify();
 
             return false;
@@ -122,6 +125,45 @@ mod tests {
 
     use super::*;
     use crate::{appearance::UiMetrics, chat_view::alignment_tests::fixture};
+
+    #[gpui::test]
+    fn asking_without_a_model_explains_in_place(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(UiMetrics::default());
+        });
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut view = fixture(window, cx);
+                    view.selection = None;
+
+                    view
+                })
+            })
+            .expect("open screen ask fixture")
+        });
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+        let opened = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = opened.clone();
+        window_cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event, _| {
+                if matches!(event, super::super::ChatEvent::OpenConnections) {
+                    seen.set(true);
+                }
+            })
+            .detach();
+        });
+
+        let started =
+            window_cx.update(|_, cx| view.update(cx, |chat, cx| chat.ask_about_screen(1, cx)));
+
+        assert!(!started);
+        assert!(!opened.get(), "Settings would take the keyboard");
+        view.read_with(&window_cx, |chat, _| {
+            assert_eq!(chat.error.as_deref(), Some(NO_MODEL_ERROR));
+        });
+    }
 
     #[gpui::test]
     fn asking_while_a_request_runs_says_to_try_again(cx: &mut TestAppContext) {
