@@ -17,7 +17,9 @@ Local storage does not make cloud inference local or end-to-end encrypted.
 - Appearance, behavior, selected account/model identifiers, and your standing
   instructions are stored in `settings.json` beside the conversation database.
   If settings cannot be parsed or validated, the original bytes are copied to
-  `settings.json.unreadable`; the next successful settings save removes that copy.
+  `settings.json.unreadable`. Halfstep keeps that copy, because after settings are
+  saved again it is the only record of your original values; delete it yourself
+  once you no longer need it.
 - Loaded model lists, each with the account it came from but no credentials, are
   kept in `model-catalogs.json` there, so the model menu fills before a refresh.
 - An empty `instance.lock` file in the same directory keeps two Halfstep processes
@@ -48,9 +50,10 @@ Use the context view to inspect the stored request manifest. Switching providers
 is explicit; failures never silently fall back to a paid API.
 
 Signing in to ChatGPT again while an account is still saved can include that
-account's ID token as `id_token_hint` and its email as `login_hint` in the browser's
-authorization URL. The sign-in service receives them, and the browser may retain
-the URL in its history. Signing out removes that saved identity and its tokens.
+account's email as `login_hint` in the browser's authorization URL. The sign-in
+service receives it, and the browser may retain the URL in its history. Signing out
+removes that saved identity and its tokens. A random installation ID, which names
+this Mac to the sign-in service and identifies no person, stays in Keychain.
 
 Two features start requests without a Send: next-message suggestions and
 conversation titles, both described below.
@@ -65,8 +68,9 @@ conversation never sends one, and nothing is requested while the panel is
 collapsed.
 
 **Conversation titles.** When a conversation's first reply finishes, Halfstep asks
-the fast model on the same connection and account (Claude Haiku 5.5, GPT-6 Luna, or
-their OpenRouter equivalents, else the chat model itself) for a short title. The
+a fast model from the same connection and account's model list (a Claude Haiku or
+GPT-6 Luna model when the account offers one, else the chat model itself) for a
+short title. The
 request carries the typed text of the first four messages at most; attached files
 and images are named but not sent. Regenerate title sends the same request again. A
 conversation you renamed is never retitled automatically.

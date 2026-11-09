@@ -22,6 +22,8 @@ plan, not a promise. Items move between releases, and some will be dropped.
 - Keep focus in your active app while sending a quick prompt.
 - Inline charts and boxes in replies.
 - Faster long conversations.
+- New models, such as Claude Fable 5.2, work as soon as your provider lists them,
+  with their real context and output limits.
 - Conversation actions (rename, regenerate title, delete) reachable without a
   right-click.
 - Reliability fixes and cleanup from the 0.1 review.
