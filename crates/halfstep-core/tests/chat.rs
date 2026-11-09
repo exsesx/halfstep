@@ -1064,6 +1064,14 @@ async fn withdrawing_every_queued_input_leaves_none_of_their_text_in_the_export(
         )
         .await
         .expect("queue behind the blocked input");
+    engine
+        .pin(
+            session.id,
+            waiting.message_id,
+            "pinned-secret-draft".to_owned(),
+        )
+        .await
+        .expect("pin the waiting input");
     let titled = engine
         .remove_queued(session.id, blocked.message_id)
         .await
@@ -1076,6 +1084,10 @@ async fn withdrawing_every_queued_input_leaves_none_of_their_text_in_the_export(
     assert_eq!(titled.title, "second-secret-draft");
     assert_eq!(emptied.title, "New conversation");
     assert!(emptied.messages.is_empty());
+    assert!(
+        emptied.working_state.is_empty(),
+        "a pin goes with its withdrawn source"
+    );
     assert!(requests.try_recv().is_err(), "nothing was sent");
     let exported = engine.export_session(session.id).await.expect("export");
     assert!(!exported.contains("secret-draft"), "{exported}");

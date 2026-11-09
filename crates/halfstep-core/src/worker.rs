@@ -1203,6 +1203,9 @@ impl Worker {
 
         session.pending.remove(index);
         let message = session.messages.remove(position);
+        session
+            .working_state
+            .retain(|record| record.source_message_id != target);
         if session.steered_through == Some(target) {
             session.steered_through = None;
         }

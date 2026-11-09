@@ -45,6 +45,7 @@ pub(crate) enum JournalEvent {
         message_id: MessageId,
         content: String,
     },
+    /// The pin's text is chosen from its source message, so it goes with it.
     Pinned {
         record: WorkingState,
     },
@@ -117,6 +118,12 @@ pub(crate) const WITHDRAWN: &[Redaction] = &[
         kind: "edited",
         message_id: Some("$.message_id"),
         blank: &["$.content"],
+        remove: &[],
+    },
+    Redaction {
+        kind: "pinned",
+        message_id: Some("$.record.source_message_id"),
+        blank: &["$.record.content"],
         remove: &[],
     },
 ];
@@ -208,7 +215,7 @@ mod tests {
                 record: WorkingState {
                     kind: WorkingStateKind::Pin,
                     source_message_id: message.id,
-                    content: "Pinned excerpt".to_owned(),
+                    content: SECRET.to_owned(),
                 },
             },
             JournalEvent::Unpinned {
@@ -242,7 +249,9 @@ mod tests {
             .into_iter()
             .map(|event| {
                 let copies_input = match &event {
-                    JournalEvent::Accepted { .. } | JournalEvent::Edited { .. } => true,
+                    JournalEvent::Accepted { .. }
+                    | JournalEvent::Edited { .. }
+                    | JournalEvent::Pinned { .. } => true,
                     // Runs, finished replies, and summaries are only written once an
                     // input started, and a started input cannot be withdrawn.
                     JournalEvent::Created
@@ -251,7 +260,6 @@ mod tests {
                     | JournalEvent::Resumed { .. }
                     | JournalEvent::Steered { .. }
                     | JournalEvent::Dequeued { .. }
-                    | JournalEvent::Pinned { .. }
                     | JournalEvent::Unpinned { .. }
                     | JournalEvent::ChatContextSet { .. }
                     | JournalEvent::ContextBlocked { .. }
