@@ -72,6 +72,17 @@ pub(super) struct Turn {
 /// The transcript's turns in order. Queued messages are not sent yet, so they
 /// have none; a reply is the first one with something to show. `preview_of`
 /// previews a message, given its row and the characters to keep; see [`preview`].
+/// Whether `session` has the turns a rail needs. Without them the transcript
+/// shows Kit's scrollbar instead, so one long reply can still be dragged through.
+pub(super) fn has_rail_turns(session: &SessionSnapshot) -> bool {
+    session
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::User && in_transcript(session, message))
+        .nth(MIN_TURNS - 1)
+        .is_some()
+}
+
 fn turns(
     session: &SessionSnapshot,
     preview_of: impl Fn(usize, &Message, usize) -> Option<SharedString>,

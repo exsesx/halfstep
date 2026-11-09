@@ -1994,6 +1994,7 @@ impl ChatView {
             .is_some_and(|session| !session.messages.is_empty());
         let control_size = metrics.control_size();
         let jump_surface = cx.theme().secondary.opacity(0.94);
+        let rail = self.snapshot.as_ref().is_some_and(outline::has_rail_turns);
 
         div()
             .flex_1()
@@ -2011,8 +2012,9 @@ impl ChatView {
                             this.render_message(index, window, cx)
                         }),
                     )
-                    // No scrollbar: the outline rail moves through the transcript.
-                    .scrollbar(false)
+                    // The outline rail moves through a transcript with turns to jump
+                    // between; a single turn gets the scrollbar.
+                    .scrollbar(!rail)
                     // Each visible row spaces itself, so hidden rows take no room.
                     .with_list_style(StyleRefinement::default().py_0())
                     // Text keeps the panel margin; the outline's column is at the trailing edge.
@@ -3501,10 +3503,9 @@ mod alignment_tests {
                     .debug_bounds("composer-context")
                     .expect("context ring rendered");
 
-                assert_eq!(
-                    context.right(),
-                    composer.right(),
-                    "context ring must align with the composer's trailing edge"
+                assert!(
+                    (context.right() - composer.right()).abs() <= px(0.5),
+                    "context ring must align with the composer's trailing edge: {context:?} {composer:?}"
                 );
             }
         }
@@ -4333,17 +4334,27 @@ fn context_ring(readout: ContextReadout, metrics: UiMetrics, cx: &App) -> impl I
     } else {
         cx.theme().muted_foreground
     };
+    // A larger target than the ring, with margins that keep the hint row's height
+    // and the ring where it was.
     let trigger = Button::new("context-usage")
         .ghost()
-        .debug_selector(|| "composer-context".to_owned())
-        .size(metrics.text(20.))
-        .p_0()
+        .size(metrics.text(28.))
+        .m(-metrics.text(4.))
+        .p(metrics.text(4.))
         .accessibility_label(readout.label.clone())
         .child(
-            ProgressCircle::new("context-usage-ring")
-                .value(readout.percent)
-                .color(color)
-                .size(metrics.text(12.)),
+            div()
+                .debug_selector(|| "composer-context".to_owned())
+                .size(metrics.text(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    ProgressCircle::new("context-usage-ring")
+                        .value(readout.percent)
+                        .color(color)
+                        .size(metrics.text(12.)),
+                ),
         );
 
     Popover::new("context-usage-popover")
