@@ -9,6 +9,19 @@ contracts are tested offline. ChatGPT sign-in, text inference, and a synthetic
 image with a follow-up have passed live checks; API-key providers still need live
 verification with explicitly supplied credentials.
 
+## Why Halfstep
+
+Halfstep started after using floating AI overlays that answered one question at
+a time. They were handy for a quick
+question, but it was not a harness around the model: every request was fire and
+forget, with no thread memory and no awareness of what came before. The forgetting
+was the worst part.
+
+Halfstep is built the other way around. Every conversation is a thread that
+remembers. History stays on your Mac, long chats are summarized instead of
+dropped, your standing instructions and each conversation's context go with every
+reply, and you can pick any conversation back up later.
+
 ## Run
 
 Development currently targets Apple Silicon with macOS 15 or later. Install Xcode
@@ -107,7 +120,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for all tasks and the release workflow.
 - A Rust session actor and SQLite own accepted input, queue, and history.
 - Explicit screenshots attach to the next message with preview and removal before Send.
 - Dictation is the only audio input. System audio, ambient sensing, recall of
-  summarized messages, and distribution updates are not implemented.
+  summarized messages, and distribution updates are not implemented. See the
+  [roadmap](ROADMAP.md) for what is planned.
 
 Other screen-capture apps can ignore macOS window-sharing exclusion, so Halfstep cannot guarantee its windows stay out of third-party recordings.
 
