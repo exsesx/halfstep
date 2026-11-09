@@ -187,12 +187,18 @@ impl MessageView {
         let displayed = displayed(self.role, content, more);
         let previous = std::mem::take(&mut self.displayed);
 
+        let extends = displayed.starts_with(previous.as_str());
+
         if let Some(text) = self.text.get() {
             text.update(cx, |state, cx| match displayed.strip_prefix(&previous) {
                 Some("") => {}
                 Some(suffix) => state.push_str(suffix, cx),
                 None => state.set_text(&displayed, cx),
             });
+        }
+
+        if !extends {
+            self.code_blocks.retain_in(&displayed);
         }
 
         self.displayed = displayed.into_owned();

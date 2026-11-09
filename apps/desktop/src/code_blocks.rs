@@ -41,6 +41,24 @@ impl CodeBlocks {
             on_resize: Arc::new(on_resize),
         }
     }
+
+    /// Forgets the views of blocks that no longer start where they did, once `text`
+    /// replaced the message's text instead of extending it. Views are kept by where
+    /// their block starts, so a block that moved gets a new one.
+    pub fn retain_in(&self, text: &str) {
+        self.views
+            .lock()
+            .expect("code block view map lock poisoned")
+            .retain(|start, _| starts_code(text, *start));
+    }
+}
+
+/// Whether a code block can start at byte `start` of `text`: a fence, or the
+/// indentation of an indented block.
+fn starts_code(text: &str, start: usize) -> bool {
+    text.get(start..).is_some_and(|rest| {
+        rest.starts_with("```") || rest.starts_with("~~~") || rest.starts_with([' ', '\t'])
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -519,6 +537,16 @@ mod tests {
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn only_views_whose_block_still_starts_in_place_are_kept() {
+        let text = "Intro\n\n```rust\nfn main() {}\n```\n\n    indented\n";
+
+        assert!(starts_code(text, 7), "a fence");
+        assert!(starts_code(text, 33), "an indented block");
+        assert!(!starts_code(text, 0), "prose");
+        assert!(!starts_code(text, text.len() + 1), "past the end");
+    }
 
     struct CodeBlockHarness {
         block: Entity<CodeBlockView>,
