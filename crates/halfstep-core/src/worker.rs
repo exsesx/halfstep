@@ -2238,7 +2238,7 @@ fn steer_through(session: &mut SessionSnapshot, target: MessageId) {
 
 /// The saved failure text, which mentions the partial reply only when one exists.
 fn presentable(error: &BackendError, partial: &str) -> String {
-    if partial.is_empty() {
+    if partial.trim().is_empty() {
         return error.message().to_owned();
     }
 

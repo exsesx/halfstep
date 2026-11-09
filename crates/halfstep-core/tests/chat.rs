@@ -3025,3 +3025,61 @@ async fn instructions_and_chat_context_lead_every_reply_and_chat_context_is_save
     assert_eq!(cleared.chat_context, None);
     engine.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn a_whitespace_only_partial_is_retried_rather_than_continued() {
+    let database = TestDb::new();
+    let (backend, requests) = backend();
+    let engine = ChatEngine::open(&database.0, backend, &Handle::current())
+        .await
+        .expect("open");
+    let events = engine.subscribe().await.expect("subscribe");
+    let session = engine
+        .create_session("Blank partial".to_owned())
+        .await
+        .expect("create");
+    engine
+        .submit(session.id, "Question".to_owned(), InputMode::Queue, model())
+        .await
+        .expect("send");
+    let first = next_attempt(&requests).await;
+    first
+        .output
+        .send(Ok(StreamEvent::TextDelta(" \n\n ".to_owned())))
+        .await
+        .expect("blank partial");
+    wait_for(&events, |session| {
+        session
+            .messages
+            .iter()
+            .any(|message| message.content == " \n\n ")
+    })
+    .await;
+    engine.stop(session.id).await.expect("stop");
+
+    engine.resume(session.id).await.expect("resume");
+
+    let retry = next_attempt(&requests).await;
+    assert_eq!(transcript(&retry), vec![user("Question")]);
+    assert!(
+        retry
+            .request
+            .messages
+            .iter()
+            .all(|message| !message.content.contains("prior attempt")),
+        "nothing was written, so there is nothing to continue"
+    );
+    complete(&retry, "Answer").await;
+    wait_for(&events, |session| session.pending.is_empty()).await;
+    engine
+        .submit(session.id, "Next".to_owned(), InputMode::Queue, model())
+        .await
+        .expect("send next");
+    let next = next_attempt(&requests).await;
+    assert_eq!(
+        transcript(&next),
+        vec![user("Question"), reply("Answer"), user("Next")],
+        "the blank stopped reply is not replayed"
+    );
+    engine.shutdown().await.expect("shutdown");
+}

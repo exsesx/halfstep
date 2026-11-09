@@ -149,7 +149,7 @@ pub(crate) fn plan<'session>(
             .messages
             .iter()
             .find(|message| message.id == id)
-            .filter(|message| !message.content.is_empty() || !message.images.is_empty())
+            .filter(|message| !message.content.trim().is_empty() || !message.images.is_empty())
     };
     // Only an attempt that left text is continued; an empty one is simply retried.
     let resumed_partial = session.runs.iter().any(|run| {
