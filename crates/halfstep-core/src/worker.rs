@@ -50,7 +50,8 @@ enum Command {
     SetChatContext(SessionId, Option<String>, Reply<SessionSnapshot>),
     RemoveQueued(SessionId, MessageId, Reply<SessionSnapshot>),
     EditPending(SessionId, MessageId, String, Reply<SessionSnapshot>),
-    Hold(SessionId, Option<MessageId>, Reply<()>),
+    Hold(SessionId, MessageId, Reply<()>),
+    Release(SessionId, MessageId, Reply<()>),
     SteerNow(SessionId, MessageId, Reply<SessionSnapshot>),
     Delete(SessionId, Reply<()>),
     Export(SessionId, Reply<String>),
@@ -375,20 +376,32 @@ impl ChatEngine {
             .await
     }
 
-    /// Holds a queued input while the user edits it, or releases the hold with `None`.
+    /// Holds a queued input while the user edits it, replacing any other hold in
+    /// this conversation.
     ///
     /// No run starts that would include the held input or anything queued after it;
-    /// earlier inputs still run. Releasing resumes dispatch, as does saving the edit
-    /// with [`ChatEngine::edit_pending`] or removing the input. Holds are not saved.
+    /// earlier inputs still run, including one a replaced hold kept waiting.
+    /// [`ChatEngine::release_pending`] resumes dispatch, as does saving the edit with
+    /// [`ChatEngine::edit_pending`] or removing the input. Holds are not saved.
     ///
     /// # Errors
     /// Returns already-sent, not-queued, not found, storage, or closed-worker errors.
-    pub async fn hold_pending(
+    pub async fn hold_pending(&self, id: SessionId, message: MessageId) -> Result<(), ChatError> {
+        self.request(|reply| Command::Hold(id, message, reply))
+            .await
+    }
+
+    /// Ends the hold on `message` and resumes dispatch. A hold that has since moved
+    /// to another input stays, so a late release cannot free the row being edited.
+    ///
+    /// # Errors
+    /// Returns storage or closed-worker errors.
+    pub async fn release_pending(
         &self,
         id: SessionId,
-        message: Option<MessageId>,
+        message: MessageId,
     ) -> Result<(), ChatError> {
-        self.request(|reply| Command::Hold(id, message, reply))
+        self.request(|reply| Command::Release(id, message, reply))
             .await
     }
 
@@ -729,6 +742,7 @@ impl Worker {
                     respond(reply, self.edit_pending(id, message, text));
                 }
                 Command::Hold(id, message, reply) => respond(reply, self.hold(id, message)),
+                Command::Release(id, message, reply) => respond(reply, self.release(id, message)),
                 Command::SteerNow(id, message, reply) => {
                     let result = self.steer_now(id, message).and_then(|()| self.load(id));
                     respond(reply, result);
@@ -1232,14 +1246,7 @@ impl Worker {
         self.load(id)
     }
 
-    fn hold(&mut self, id: SessionId, message: Option<MessageId>) -> Result<(), ChatError> {
-        let Some(target) = message else {
-            if self.held.remove(&id).is_some() {
-                self.start(id, Batch::Next)?;
-            }
-
-            return Ok(());
-        };
+    fn hold(&mut self, id: SessionId, target: MessageId) -> Result<(), ChatError> {
         let session = self.load(id)?;
 
         if session.is_started(target) {
@@ -1250,7 +1257,12 @@ impl Worker {
             return Err(ChatError::NotQueued);
         }
 
-        self.held.insert(id, target);
+        let replaced = self.held.insert(id, target);
+
+        // The input the old hold kept waiting may be free to run now.
+        if replaced.is_some_and(|replaced| replaced != target) {
+            self.start(id, Batch::Next)?;
+        }
 
         Ok(())
     }

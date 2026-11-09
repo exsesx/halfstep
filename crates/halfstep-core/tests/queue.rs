@@ -423,3 +423,54 @@ async fn rejected_commands_elsewhere_keep_a_running_reply() {
     fixture.assert_no_attempt("nothing new started").await;
     fixture.engine.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn moving_a_hold_frees_the_earlier_row_and_a_stale_release_keeps_the_new_one() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    let session = fixture.create().await;
+    fixture.send(session, "Running", InputMode::Queue).await;
+    let running_attempt = fixture.attempt().await;
+    let first = fixture.send(session, "First", InputMode::Queue).await;
+    let second = fixture.send(session, "Second", InputMode::Queue).await;
+    fixture
+        .engine
+        .hold_pending(session, first)
+        .await
+        .expect("hold first");
+    running_attempt.complete("Running answer").await;
+    fixture
+        .wait_for(session, |state| state.pending.len() == 2)
+        .await;
+    fixture
+        .assert_no_attempt("the held row blocks dispatch")
+        .await;
+
+    fixture
+        .engine
+        .hold_pending(session, second)
+        .await
+        .expect("move the hold");
+
+    let freed = fixture.attempt().await;
+    assert_eq!(freed.last_user(), "First");
+    fixture
+        .engine
+        .release_pending(session, first)
+        .await
+        .expect("a late release of the old row");
+    freed.complete("First answer").await;
+    fixture
+        .wait_for(session, |state| state.pending.len() == 1)
+        .await;
+    fixture
+        .assert_no_attempt("the row being edited stays held")
+        .await;
+    fixture
+        .engine
+        .release_pending(session, second)
+        .await
+        .expect("release the edited row");
+    assert_eq!(fixture.attempt().await.last_user(), "Second");
+    fixture.engine.shutdown().await.expect("shutdown");
+}

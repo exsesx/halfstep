@@ -2590,7 +2590,7 @@ async fn a_held_queued_input_waits_while_earlier_ones_still_run() {
         .expect("queue");
 
     engine
-        .hold_pending(session.id, Some(held.message_id))
+        .hold_pending(session.id, held.message_id)
         .await
         .expect("hold while editing");
     complete(&running, "Running answer").await;
@@ -2608,7 +2608,7 @@ async fn a_held_queued_input_waits_while_earlier_ones_still_run() {
     assert_no_attempt(&requests, "a held head starts nothing").await;
 
     engine
-        .hold_pending(session.id, None)
+        .release_pending(session.id, held.message_id)
         .await
         .expect("cancel the edit");
     let released = next_attempt(&requests).await;
@@ -2616,7 +2616,7 @@ async fn a_held_queued_input_waits_while_earlier_ones_still_run() {
     complete(&released, "Held answer").await;
     wait_for(&events, |session| session.pending.is_empty()).await;
     assert!(matches!(
-        engine.hold_pending(session.id, Some(held.message_id)).await,
+        engine.hold_pending(session.id, held.message_id).await,
         Err(ChatError::AlreadySent)
     ));
     engine.shutdown().await.expect("shutdown");
@@ -2648,7 +2648,7 @@ async fn saving_a_held_edit_sends_the_new_text_in_the_same_place() {
         .await
         .expect("queue");
     engine
-        .hold_pending(session.id, Some(edited.message_id))
+        .hold_pending(session.id, edited.message_id)
         .await
         .expect("hold");
     complete(&running, "Running answer").await;
@@ -2696,7 +2696,7 @@ async fn steering_goes_ahead_of_queued_and_held_rows() {
         .await
         .expect("queue");
     engine
-        .hold_pending(session.id, Some(held.message_id))
+        .hold_pending(session.id, held.message_id)
         .await
         .expect("hold");
 
@@ -2718,7 +2718,7 @@ async fn steering_goes_ahead_of_queued_and_held_rows() {
     assert_no_attempt(&requests, "dispatch stops at the held row").await;
 
     engine
-        .hold_pending(session.id, None)
+        .release_pending(session.id, held.message_id)
         .await
         .expect("release");
     let held_attempt = next_attempt(&requests).await;
