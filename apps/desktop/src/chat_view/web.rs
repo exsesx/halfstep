@@ -105,24 +105,32 @@ impl MarkdownPlugin for Citations {
         };
         // A reply may cite a page by a slightly different address than its
         // source, so fall back to a source on the same site for the title.
-        let same_host = |source: &&WebSource| {
-            conversation_web_link(&source.url)
-                .and_then(|url| host(&url))
-                .is_some_and(|host| host == citation.host)
-        };
+        let on_site = source_on_site(&self.sources, &citation.host);
         let title = self
             .sources
             .iter()
             .find(|source| source.url == citation.url)
-            .or_else(|| self.sources.iter().find(same_host))
+            .or(on_site)
             .and_then(|source| source.title.clone());
+        // Any link a reply names by its host draws as a pill, so only a site the
+        // provider reported searching gets its icon asked for.
+        let icon = on_site.and_then(|_| favicons::icon(&citation.host, cx));
         let id = ElementId::NamedInteger(
             format!("citation-{}", self.index).into(),
             citation.source_start as u64,
         );
 
-        source_pill(id, &citation.url, &citation.host, title, cx).into_any_element()
+        source_pill(id, &citation.url, &citation.host, title, icon, cx).into_any_element()
     }
+}
+
+/// The first of `sources` on `site`, a host as [`host`] gives it.
+fn source_on_site<'a>(sources: &'a [WebSource], site: &str) -> Option<&'a WebSource> {
+    sources.iter().find(|source| {
+        conversation_web_link(&source.url)
+            .and_then(|url| host(&url))
+            .is_some_and(|source_site| source_site == site)
+    })
 }
 
 const CITATION_NODE: &str = "halfstep-citation";
@@ -458,11 +466,14 @@ pub(super) fn sources(
             let host = host(&url)?;
             let id = ElementId::NamedInteger(format!("source-{index}").into(), position as u64);
 
+            let icon = favicons::icon(&host, cx);
+
             Some(source_pill(
                 id,
                 &source.url,
                 &host,
                 source.title.clone(),
+                icon,
                 cx,
             ))
         })
@@ -496,9 +507,9 @@ fn source_pill(
     url: &str,
     host: &str,
     title: Option<String>,
+    icon: Option<Arc<Image>>,
     cx: &mut App,
 ) -> HoverCard {
-    let icon = favicons::icon(host, cx);
     let glyph = cx.theme().muted_foreground;
     let link = conversation_web_link(url);
     let name = cut(host, PILL_HOST_CHARACTERS);
@@ -667,6 +678,25 @@ mod tests {
             found[1].url,
             "https://www.example.com/a?utm_source=chatgpt.com"
         );
+    }
+
+    #[test]
+    fn only_reported_sources_count_as_cited_sites() {
+        let sources = [
+            WebSource {
+                url: "https://www.docs.rs/rig".to_owned(),
+                title: Some("rig".to_owned()),
+            },
+            WebSource {
+                url: "file:///etc/hosts".to_owned(),
+                title: None,
+            },
+        ];
+
+        assert!(source_on_site(&sources, "docs.rs").is_some());
+        assert!(source_on_site(&sources, "example.com").is_none());
+        assert!(source_on_site(&sources, "etc").is_none());
+        assert!(source_on_site(&[], "docs.rs").is_none());
     }
 
     #[test]
