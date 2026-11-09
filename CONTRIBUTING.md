@@ -45,6 +45,6 @@ For a release, update the workspace version, run the checks, and review the deve
 
 ## CI and local validation
 
-The GitHub workflow runs the same checks on a macOS 15 Apple Silicon runner. Outside pull requests it then selects Xcode 26, which Icon Composer assets need, packages the development app, and uploads a zip plus generated notes. Main branch builds contain an unreleased preview; version tag builds contain that release's notes. The workflow does not publish GitHub releases or commit generated files.
+The GitHub workflow runs the same checks on a macOS 15 Apple Silicon runner for pull requests, version tags, and manual runs (Run workflow in the Actions tab). Pushes to main do not start it, since macOS runner minutes are limited; `mise run check` is the local gate. Outside pull requests it then selects Xcode 26, which Icon Composer assets need, packages the development app, and uploads a zip plus generated notes. Manual builds contain an unreleased preview; version tag builds contain that release's notes. The workflow does not publish GitHub releases or commit generated files.
 
 An uploaded build is a development artifact. Validate screen capture permissions, the captured display, and the visible app behavior on a real Mac when changing those paths. Automated tests cannot establish that system permission dialogs or ScreenCaptureKit sessions behave correctly.

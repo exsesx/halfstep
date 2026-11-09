@@ -3,7 +3,6 @@ name: Rust and macOS
 on:
   pull_request:
   push:
-    branches: [main]
     tags: ['v[0-9]*']
   workflow_dispatch:
 
@@ -64,7 +63,7 @@ jobs:
       - name: Check formatting, Clippy, tests, and docs
         run: mise run check
 
-      # Pull requests stop after the checks; main, tags and manual runs package.
+      # Pull requests stop after the checks; tags and manual runs package.
       - name: Build the development app bundle
         if: github.event_name != 'pull_request'
         run: mise run package
