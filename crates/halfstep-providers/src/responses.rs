@@ -23,14 +23,18 @@ pub(crate) fn body(request: &ChatRequest) -> Result<Value, BackendError> {
     let instructions = request
         .messages
         .iter()
-        .filter(|message| message.role == Role::System)
+        .take_while(|message| message.role == Role::System)
         .map(|message| message.content.as_str())
         .collect::<Vec<_>>()
         .join("\n\n");
     let mut input = Vec::new();
-    for message in &request.messages {
+    for message in request
+        .messages
+        .iter()
+        .skip_while(|message| message.role == Role::System)
+    {
         match message.role {
-            Role::System => {}
+            Role::System => input.push(json!({"role": "developer", "content": message.content})),
             Role::Assistant => input.push(json!({"role": "assistant", "content": message.content})),
             Role::User if message.images.is_empty() => {
                 input.push(json!({"role": "user", "content": message.content}))
@@ -103,27 +107,26 @@ pub(crate) async fn stream_body(
             .and_then(Result::ok)
             .unwrap_or(Value::Null);
 
-        return Err(api_error(
-            Some(status.as_u16()),
-            body.pointer("/error/code").and_then(Value::as_str),
-        ));
+        return Err(api_error_detail(Some(status.as_u16()), &body["error"]));
     }
 
-    let mut events = response.bytes_stream().eventsource();
+    let mut bytes = response.bytes_stream();
+    let timed = async_stream::try_stream! {
+        while let Some(chunk) = tokio::time::timeout(IDLE_TIMEOUT, bytes.next()).await.map_err(|_| unreachable_provider(Transport::Timeout))? {
+            yield chunk.map_err(|error| network_failure(&error))?;
+        }
+    };
+    let mut events = Box::pin(timed.eventsource());
 
-    Ok(Box::pin(async_stream::try_stream! {
+    Ok(web::paragraphs(Box::pin(async_stream::try_stream! {
         let mut completed = false;
-        let mut wrote_text = false;
-        let mut after_web_step = false;
         loop {
-            let next = tokio::time::timeout(IDLE_TIMEOUT, events.next())
-                .await
-                .map_err(|_| unreachable_provider(Transport::Timeout))?;
+            let next = events.next().await;
             let Some(event) = next else {
                 break;
             };
             let event = event.map_err(|error| match error {
-                EventStreamError::Transport(error) => network_failure(&error),
+                EventStreamError::Transport(error) => error,
                 EventStreamError::Utf8(_) | EventStreamError::Parser(_) => {
                     unreachable_provider(Transport::Decode)
                 }
@@ -141,19 +144,6 @@ pub(crate) async fn stream_body(
             })?;
             if let Some(event) = decode_event(&value)? {
                 completed = matches!(event, StreamEvent::Completed { .. });
-                match &event {
-                    StreamEvent::Web(_) => after_web_step = true,
-                    StreamEvent::TextDelta(text) if !text.is_empty() => {
-                        // Text resuming after a web step starts a new paragraph.
-                        if after_web_step && wrote_text {
-                            yield StreamEvent::TextDelta("\n\n".into());
-                        }
-
-                        after_web_step = false;
-                        wrote_text = true;
-                    }
-                    _ => {}
-                }
                 yield event;
                 if completed {
                     break;
@@ -167,7 +157,7 @@ pub(crate) async fn stream_body(
                 "ChatGPT's stream ended before completion. Try again.",
             ))?;
         }
-    }))
+    })))
 }
 
 fn decode_event(value: &Value) -> Result<Option<StreamEvent>, BackendError> {
@@ -212,13 +202,12 @@ fn decode_event(value: &Value) -> Result<Option<StreamEvent>, BackendError> {
                 finish_reason: Some("completed".into()),
             }))
         }
-        Some("response.failed" | "error") => Err(api_error(
+        Some("response.failed" | "error") => Err(api_error_detail(
             None,
             value
-                .pointer("/response/error/code")
-                .or_else(|| value.pointer("/error/code"))
-                .or_else(|| value.get("code"))
-                .and_then(Value::as_str),
+                .pointer("/response/error")
+                .or_else(|| value.get("error"))
+                .unwrap_or(value),
         )),
         Some("response.incomplete") => Err(failure(
             FailureKind::IncompleteResponse,
@@ -235,8 +224,56 @@ fn decode_event(value: &Value) -> Result<Option<StreamEvent>, BackendError> {
 pub(crate) fn api_error(status: Option<u16>, code: Option<&str>) -> BackendError {
     let error = classify(status, code);
 
-    if matches!(status, Some(408 | 429 | 500..=599)) {
+    if matches!(status, Some(408 | 429 | 500..=599))
+        || matches!(
+            code,
+            Some(
+                "overloaded_error"
+                    | "rate_limit_error"
+                    | "rate_limit_exceeded"
+                    | "server_error"
+                    | "subscription_sharing_usage_unavailable"
+                    | "subscription_sharing_user_unavailable"
+                    | "subscription_sharing_usage_limit_exceeded"
+            )
+        )
+    {
         return error.retryable();
+    }
+
+    error
+}
+
+fn api_error_detail(status: Option<u16>, detail: &Value) -> BackendError {
+    let code = detail["code"].as_str().or_else(|| detail["type"].as_str());
+    if code != Some("subscription_sharing_unsupported_capability") {
+        return api_error(status, code);
+    }
+    let param = detail["param"]
+        .as_str()
+        .unwrap_or_default()
+        .split(['[', '.'])
+        .next()
+        .unwrap_or_default();
+    let message = match param {
+        "tools" => {
+            "Web search isn't available for this model on your ChatGPT plan. Turn off web search and try again."
+        }
+        "service_tier" => {
+            "Fast mode isn't available for this model on your ChatGPT plan. Turn off fast mode and try again."
+        }
+        "model" => {
+            "This model isn't available on your ChatGPT plan. Select another available model."
+        }
+        "input" => {
+            "This input isn't supported on your ChatGPT plan. Remove unsupported attachments or choose a compatible model."
+        }
+        _ => return api_error(status, code),
+    };
+    let mut error =
+        failure(FailureKind::ModelUnavailable, message).with_provider_code(code.unwrap());
+    if let Some(status) = status {
+        error = error.with_http_status(status);
     }
 
     error
@@ -246,68 +283,97 @@ pub(crate) fn api_error(status: Option<u16>, code: Option<&str>) -> BackendError
 pub(crate) fn classify(status: Option<u16>, code: Option<&str>) -> BackendError {
     use ProviderCode::*;
 
-    let (kind, message) = match code.map(ProviderCode::classify) {
-        Some(SubscriptionSharingUserNotEligible) => (
-            FailureKind::Permission,
-            "ChatGPT plan usage is unavailable for this account or workspace. Choose another ChatGPT account or explicitly configure an API provider.",
-        ),
-        Some(SubscriptionSharingUsageLimitExceeded) => (
-            FailureKind::UsageLimit,
-            "ChatGPT plan usage is at its limit. Open Manage usage in Providers, or try again after the limit resets.",
-        ),
-        Some(SubscriptionSharingUsageUnavailable) => (
-            FailureKind::ProviderUnavailable,
-            "ChatGPT plan usage is temporarily unavailable. Open Manage usage in Providers and try again later.",
-        ),
-        Some(SubscriptionSharingUnsupportedCapability | SubscriptionSharingRouteNotSupported) => (
+    let (kind, message) = match code {
+        Some("model_not_found" | "model_not_available") => (
             FailureKind::ModelUnavailable,
-            "This model or request is not supported by ChatGPT plan usage. Select another available model.",
+            "The selected model is unavailable. Refresh models or select another model.",
         ),
-        Some(ChatpassScopeNotAuthorized | ChatpassInvalidAuthorizationContext) => (
-            FailureKind::Permission,
-            "ChatGPT plan usage is not enabled for this connection. Continue with ChatGPT again and grant plan access.",
+        Some("overloaded_error" | "server_error" | "subscription_sharing_user_unavailable") => (
+            FailureKind::ProviderUnavailable,
+            "The provider is temporarily unavailable. Try again later.",
         ),
         Some(
-            InvalidGrant
-            | InvalidRefreshToken
-            | TokenExpired
-            | RefreshTokenExpired
-            | RefreshTokenInvalidated
-            | RefreshTokenReused
-            | SubscriptionSharingInvalidUser,
+            "rate_limit_error" | "rate_limit_exceeded" | "insufficient_quota" | "billing_error",
         ) => (
-            FailureKind::Authentication,
-            "This ChatGPT session has expired or was disconnected. Continue with ChatGPT again.",
+            FailureKind::UsageLimit,
+            "The provider's usage or rate limit was reached. Check usage and billing before trying again.",
         ),
-        _ => match status {
-            Some(401) => (
-                FailureKind::Authentication,
-                "The provider rejected these credentials. Reconnect or save a valid API key.",
-            ),
-            Some(403) => (
+        Some("context_length_exceeded") => (
+            FailureKind::InvalidRequest,
+            "This conversation exceeds the model's context window. Compact it or start a new chat.",
+        ),
+        Some("subscription_sharing_invalid_user") => (
+            FailureKind::Authentication,
+            "ChatGPT could not validate this account's subscriber context. Check the selected account and try again later.",
+        ),
+        _ => match code.map(ProviderCode::classify) {
+            Some(SubscriptionSharingUserNotEligible) => (
                 FailureKind::Permission,
-                "This connection cannot access the selected model. Check access or select another model.",
+                "ChatGPT plan usage is unavailable for this account or workspace. Choose another ChatGPT account or explicitly configure an API provider.",
             ),
-            Some(404) => (
-                FailureKind::ModelUnavailable,
-                "The selected model is unavailable. Refresh the model list and select another model.",
-            ),
-            Some(429) => (
+            Some(SubscriptionSharingUsageLimitExceeded) => (
                 FailureKind::UsageLimit,
-                "The provider's usage or rate limit was reached. Check usage and try again later.",
+                "ChatGPT plan usage is at its limit. Open Manage usage in Providers, or try again after the limit resets.",
             ),
-            Some(400 | 422) => (
-                FailureKind::InvalidRequest,
-                "The provider rejected this request. Check the selected model and try again.",
-            ),
-            Some(500..=599) => (
+            Some(SubscriptionSharingUsageUnavailable) => (
                 FailureKind::ProviderUnavailable,
-                "The provider is temporarily unavailable. Try again later.",
+                "ChatGPT plan usage is temporarily unavailable. Open Manage usage in Providers and try again later.",
             ),
-            _ => (
-                FailureKind::Other,
-                "The provider could not complete this reply. Check your connection and model access before trying again.",
+            Some(
+                SubscriptionSharingUnsupportedCapability | SubscriptionSharingRouteNotSupported,
+            ) => (
+                FailureKind::ModelUnavailable,
+                "This model or request is not supported by ChatGPT plan usage. Select another available model.",
             ),
+            Some(ChatpassScopeNotAuthorized | ChatpassInvalidAuthorizationContext) => (
+                FailureKind::Permission,
+                "ChatGPT plan usage is not enabled for this connection. Continue with ChatGPT again and grant plan access.",
+            ),
+            Some(
+                InvalidGrant
+                | InvalidRefreshToken
+                | TokenExpired
+                | RefreshTokenExpired
+                | RefreshTokenInvalidated
+                | RefreshTokenReused,
+            ) => (
+                FailureKind::Authentication,
+                "This ChatGPT session has expired or was disconnected. Continue with ChatGPT again.",
+            ),
+            _ => match status {
+                Some(401) => (
+                    FailureKind::Authentication,
+                    "The provider rejected these credentials. Reconnect or save a valid API key.",
+                ),
+                Some(403) => (
+                    FailureKind::Permission,
+                    "This connection cannot access the selected model. Check access or select another model.",
+                ),
+                Some(404) => (
+                    FailureKind::ModelUnavailable,
+                    "The selected model is unavailable. Refresh the model list and select another model.",
+                ),
+                Some(402 | 429) => (
+                    FailureKind::UsageLimit,
+                    "The provider's usage or rate limit was reached. Check usage and try again later.",
+                ),
+                Some(413) => (
+                    FailureKind::InvalidRequest,
+                    "This request is too large. Remove attachments or shorten the conversation and try again.",
+                ),
+                Some(400 | 422) => (
+                    FailureKind::InvalidRequest,
+                    "The provider rejected this request. Check the selected model and try again.",
+                ),
+                Some(500..=599) => (
+                    FailureKind::ProviderUnavailable,
+                    "The provider is temporarily unavailable. Try again later.",
+                ),
+                _ => (
+                    FailureKind::Other,
+                    "The provider could not complete this reply. Check your connection and model access before trying again.",
+                ),
+            },
         },
     };
     let mut error = failure(kind, message);
@@ -364,6 +430,182 @@ pub(crate) mod tests {
             web: halfstep_core::WebAccess::Off,
             speed: halfstep_core::Speed::Standard,
         }
+    }
+
+    #[test]
+    fn resume_instructions_keep_their_position_after_the_partial_answer() {
+        let mut request = request();
+        request.messages.push(ContextMessage {
+            role: Role::Assistant,
+            content: "partial".into(),
+            images: vec![],
+        });
+        request.messages.push(ContextMessage {
+            role: Role::System,
+            content: "resume".into(),
+            images: vec![],
+        });
+        let body = body(&request).unwrap();
+
+        assert_eq!(body["instructions"], "Be concise");
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(
+            input.last().unwrap(),
+            &json!({"role":"developer", "content":"resume"})
+        );
+        assert_eq!(input[input.len() - 2]["content"], "partial");
+    }
+
+    #[test]
+    fn status_and_allowlisted_codes_classify_recovery_without_echoing_messages() {
+        for (status, code, kind, retryable) in [
+            (Some(402), None, FailureKind::UsageLimit, false),
+            (Some(413), None, FailureKind::InvalidRequest, false),
+            (
+                None,
+                Some("overloaded_error"),
+                FailureKind::ProviderUnavailable,
+                true,
+            ),
+            (
+                None,
+                Some("server_error"),
+                FailureKind::ProviderUnavailable,
+                true,
+            ),
+            (
+                None,
+                Some("rate_limit_error"),
+                FailureKind::UsageLimit,
+                true,
+            ),
+            (
+                None,
+                Some("rate_limit_exceeded"),
+                FailureKind::UsageLimit,
+                true,
+            ),
+            (
+                None,
+                Some("insufficient_quota"),
+                FailureKind::UsageLimit,
+                false,
+            ),
+            (None, Some("billing_error"), FailureKind::UsageLimit, false),
+            (
+                Some(400),
+                Some("context_length_exceeded"),
+                FailureKind::InvalidRequest,
+                false,
+            ),
+            (
+                None,
+                Some("context_length_exceeded"),
+                FailureKind::InvalidRequest,
+                false,
+            ),
+            (
+                None,
+                Some("subscription_sharing_user_unavailable"),
+                FailureKind::ProviderUnavailable,
+                true,
+            ),
+            (
+                None,
+                Some("subscription_sharing_usage_unavailable"),
+                FailureKind::ProviderUnavailable,
+                true,
+            ),
+            (
+                Some(401),
+                Some("subscription_sharing_invalid_user"),
+                FailureKind::Authentication,
+                false,
+            ),
+        ] {
+            let error = api_error(status, code);
+            assert_eq!(error.kind(), kind, "{code:?}");
+            assert_eq!(error.is_retryable(), retryable, "{code:?}");
+            if code == Some("subscription_sharing_invalid_user") {
+                assert!(!error.message().contains("sign in"));
+            }
+        }
+        assert!(api_error(Some(413), None).message().contains("large"));
+        assert!(
+            api_error(Some(400), Some("context_length_exceeded"))
+                .message()
+                .contains("context window")
+        );
+    }
+
+    #[test]
+    fn unsupported_capabilities_name_the_rejected_parameter_in_http_and_stream_errors() {
+        for (param, expected) in [
+            ("tools[0]", "Web search"),
+            ("service_tier", "Fast mode"),
+            ("model", "model"),
+            ("input[1].content", "input"),
+        ] {
+            let detail = json!({"code":"subscription_sharing_unsupported_capability", "param":param, "message":"secret-echo"});
+            for error in [
+                api_error_detail(Some(400), &detail),
+                decode_event(&json!({"type":"response.failed", "response":{"error":detail}}))
+                    .unwrap_err(),
+            ] {
+                assert!(error.message().contains(expected));
+                assert!(!error.is_retryable());
+                assert!(!format!("{error:?}").contains("secret-echo"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn keepalive_bytes_and_split_utf8_do_not_timeout_or_corrupt_text() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/responses", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 8192];
+            assert!(socket.read(&mut buffer).await.unwrap() > 0);
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+            for _ in 0..6 {
+                socket.write_all(b": keepalive\n\n").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            let event = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Привіт\"}\n\n";
+            let split = event.find('П').unwrap() + 1;
+            socket.write_all(&event.as_bytes()[..split]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            socket.write_all(&event.as_bytes()[split..]).await.unwrap();
+            socket
+                .write_all(b"data: {\"type\":\"response.completed\"}\n\n")
+                .await
+                .unwrap();
+        });
+        let events = stream(
+            &crate::network::stream_client().unwrap(),
+            &endpoint,
+            "test",
+            &request(),
+        )
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+        server.await.unwrap();
+
+        assert_eq!(
+            events[0].as_ref().unwrap(),
+            &StreamEvent::TextDelta("Привіт".into())
+        );
+        assert!(matches!(
+            events.last(),
+            Some(Ok(StreamEvent::Completed { .. }))
+        ));
     }
 
     #[test]

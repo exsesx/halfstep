@@ -71,6 +71,45 @@ pub(crate) fn activity(item: &Value) -> Option<WebActivity> {
     }
 }
 
+/// A successfully fetched page is a source even when the answer has no URL citation.
+pub(crate) fn fetched(item: &Value) -> Option<WebSource> {
+    if item["type"] != "web_fetch_tool_result" || item["content"]["type"] != "web_fetch_result" {
+        return None;
+    }
+
+    source(
+        item["content"]["url"].as_str()?,
+        item.pointer("/content/content/title")
+            .and_then(Value::as_str),
+    )
+}
+
+/// Separates text around provider-run web steps for both stream adapters.
+pub(crate) fn paragraphs(mut stream: halfstep_core::ChatStream) -> halfstep_core::ChatStream {
+    use futures_util::StreamExt;
+    use halfstep_core::StreamEvent;
+
+    Box::pin(async_stream::try_stream! {
+        let mut wrote_text = false;
+        let mut after_web_step = false;
+        while let Some(event) = stream.next().await {
+            let event = event?;
+            match &event {
+                StreamEvent::Web(_) => after_web_step = true,
+                StreamEvent::TextDelta(text) if !text.is_empty() => {
+                    if after_web_step && wrote_text {
+                        yield StreamEvent::TextDelta("\n\n".into());
+                    }
+                    after_web_step = false;
+                    wrote_text = true;
+                }
+                _ => {}
+            }
+            yield event;
+        }
+    })
+}
+
 fn page(url: String) -> Option<WebActivity> {
     web_url(&url).map(|_| WebActivity::Reading { url })
 }

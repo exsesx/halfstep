@@ -15,7 +15,6 @@ use rig_core::{
 };
 use rig_reqwest::ReqwestClient;
 
-use crate::network::STREAM_IDLE_TIMEOUT;
 use crate::{
     AvailableModel, TokenUsage, context_windows, emit_usage, failure, fast_mode, images, responses,
     unreachable_provider, web,
@@ -226,14 +225,10 @@ fn adapt_stream(
     mut stream: rig_core::streaming::CompletionStream,
     provider: Provider,
 ) -> ChatStream {
-    Box::pin(async_stream::try_stream! {
-        let mut wrote_text = false;
-        let mut after_web_step = false;
+    web::paragraphs(Box::pin(async_stream::try_stream! {
 
         loop {
-            let next = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next())
-                .await
-                .map_err(|_| unreachable_provider(Transport::Timeout))?;
+            let next = stream.next().await;
             let Some(item) = next else {
                 break;
             };
@@ -243,17 +238,13 @@ fn adapt_stream(
 
             match event {
                 RigEvent::Text { text, .. } if !text.is_empty() => {
-                    if after_web_step && wrote_text {
-                        yield StreamEvent::TextDelta("\n\n".into());
-                    }
-
-                    after_web_step = false;
-                    wrote_text = true;
                     yield StreamEvent::TextDelta(text);
                 }
                 RigEvent::End { content: AssistantContent::Opaque(opaque), .. } => {
+                    if let Some(source) = web::fetched(&opaque.item) {
+                        yield StreamEvent::Cited(source);
+                    }
                     if let Some(activity) = web::activity(&opaque.item) {
-                        after_web_step = true;
                         yield StreamEvent::Web(activity);
                     }
                 }
@@ -298,7 +289,7 @@ fn adapt_stream(
         }
 
         yield StreamEvent::Completed { finish_reason: Some("stop".into()) };
-    })
+    }))
 }
 
 /// The longest an API model catalog may take, every page included. The client's read
@@ -360,6 +351,13 @@ async fn bounded<T>(
 /// Rig's own `Display`, source chain, and preserved response can contain the request URL,
 /// provider bodies, or echoed prompts, so none of them is read.
 fn error(error: rig_core::error::ProviderError) -> BackendError {
+    if matches!(error, rig_core::error::ProviderError::Truncated) {
+        return failure(
+            FailureKind::IncompleteResponse,
+            "The provider's stream ended before completing this reply. Try again.",
+        )
+        .retryable();
+    }
     let response = error.provider_response();
     let status = response
         .and_then(|response| response.status)
@@ -377,7 +375,7 @@ fn error(error: rig_core::error::ProviderError) -> BackendError {
             FailureKind::InvalidRequest,
             "The selected model could not accept this request or its attachments. Choose a compatible model and try again.",
         ),
-        _ => responses::classify(status, code.as_deref()),
+        _ => responses::api_error(status, code.as_deref()),
     };
 
     if error.is_retryable() {
@@ -407,6 +405,19 @@ mod tests {
         };
 
         serde_json::from_slice(bytes).unwrap()
+    }
+
+    #[test]
+    fn truncated_streams_are_retryable_incomplete_responses() {
+        let failure = error(rig_core::error::ProviderError::Truncated);
+
+        assert_eq!(failure.kind(), FailureKind::IncompleteResponse);
+        assert!(failure.is_retryable());
+        let stalled = error(rig_core::error::ProviderError::Stalled(
+            std::time::Duration::from_secs(300),
+        ));
+        assert_eq!(stalled.diagnostic().transport, Some(Transport::Timeout));
+        assert!(stalled.is_retryable());
     }
 
     #[test]
@@ -1089,6 +1100,23 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn successful_claude_fetches_emit_sources_without_text_citations() {
+        let frames = claude_reply(
+            vec![block(
+                0,
+                serde_json::json!({"type":"web_fetch_tool_result", "tool_use_id":"fetch_1", "content":{"type":"web_fetch_result", "url":"https://example.com/page", "content":{"type":"document", "title":"Page", "source":{"type":"text", "media_type":"text/plain", "data":"body"}}}}),
+                &[],
+            )],
+            "end_turn",
+        );
+        let events = adapt_stream(claude_stream(&frames), Provider::Anthropic)
+            .collect::<Vec<_>>()
+            .await;
+
+        assert!(events.iter().any(|event| matches!(event, Ok(StreamEvent::Cited(source)) if source.url == "https://example.com/page" && source.title.as_deref() == Some("Page"))), "{events:?}");
     }
 
     #[tokio::test]

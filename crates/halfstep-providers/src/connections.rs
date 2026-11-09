@@ -15,7 +15,7 @@ use tokio::sync::{Mutex, Notify};
 
 use crate::{
     credentials::{self, Keychain, Vault},
-    failure, fast_mode, oauth, responses, rig_backend, suggestions,
+    failure, oauth, responses, rig_backend, suggestions,
 };
 
 /// A model returned by the explicitly selected provider's live catalog.
@@ -457,8 +457,7 @@ impl Connections {
                 &token,
                 &request,
             )
-            .await
-            .map_err(|error| fast_mode::explain_rejection(&request, error));
+            .await;
         }
 
         let key = self.api_key(request.selection.provider).await?;

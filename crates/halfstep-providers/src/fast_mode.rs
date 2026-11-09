@@ -4,10 +4,7 @@
 //! the body fields a request in that mode sends: `service_tier: "priority"` for
 //! OpenAI and ChatGPT plan usage, `speed: "fast"` for Claude. OpenRouter lists none.
 
-use halfstep_core::{
-    BackendError, ChatRequest, FailureKind, ModelSelection, Provider, ProviderCode, RequestPurpose,
-    Speed,
-};
+use halfstep_core::{ChatRequest, ModelSelection, Provider, RequestPurpose, Speed};
 use serde_json::{Map, Value};
 
 /// Claude models whose fast mode is a research preview behind a waitlist or due to
@@ -29,28 +26,6 @@ pub(crate) fn request_fields(request: &ChatRequest) -> Option<Map<String, Value>
     }
 
     fast_fields(&request.selection)
-}
-
-/// Names fast mode when ChatGPT plan usage rejects a fast reply's tier, so the user
-/// knows what to turn off. Other failures pass through unchanged.
-pub(crate) fn explain_rejection(request: &ChatRequest, error: BackendError) -> BackendError {
-    let unsupported = error.diagnostic().provider_code
-        == Some(ProviderCode::SubscriptionSharingUnsupportedCapability);
-    if !unsupported || request_fields(request).is_none() {
-        return error;
-    }
-
-    let mut explained = BackendError::new(
-        FailureKind::ModelUnavailable,
-        "Fast mode isn't available for this model on your ChatGPT plan. Turn off fast mode beside the model name and try again.",
-    )
-    .with_provider_code("subscription_sharing_unsupported_capability");
-
-    if let Some(status) = error.diagnostic().http_status {
-        explained = explained.with_http_status(status);
-    }
-
-    explained
 }
 
 fn fast_fields(selection: &ModelSelection) -> Option<Map<String, Value>> {
@@ -140,39 +115,6 @@ mod tests {
         for (provider, model) in standard_only {
             assert!(!supports_fast_mode(&selection(provider, model)), "{model}");
         }
-    }
-
-    #[test]
-    fn a_plan_rejection_of_a_fast_reply_names_fast_mode() {
-        let mut request = crate::responses::tests::request();
-        request.selection = selection(Provider::ChatGpt, "gpt-6.1-sol");
-        let rejection = || {
-            crate::responses::api_error(
-                Some(400),
-                Some("subscription_sharing_unsupported_capability"),
-            )
-        };
-
-        let standard = explain_rejection(&request, rejection());
-        assert!(!standard.message().contains("Fast mode"));
-
-        request.speed = Speed::Fast;
-        let fast = explain_rejection(&request, rejection());
-        assert!(fast.message().contains("Fast mode"));
-        assert_eq!(fast.kind(), FailureKind::ModelUnavailable);
-        assert_eq!(fast.diagnostic().http_status, Some(400));
-
-        let limit = explain_rejection(
-            &request,
-            crate::responses::api_error(
-                Some(429),
-                Some("subscription_sharing_usage_limit_exceeded"),
-            ),
-        );
-        assert!(
-            !limit.message().contains("Fast mode"),
-            "other failures pass through"
-        );
     }
 
     #[test]
