@@ -27,13 +27,16 @@ use objc2_app_kit::{
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
 use objc2_foundation::{
-    NSData, NSDistributedNotificationCenter, NSNotification, NSNotificationSuspensionBehavior,
-    NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string,
+    NSAppleEventDescriptor, NSAppleEventManager, NSData, NSDistributedNotificationCenter,
+    NSNotification, NSNotificationSuspensionBehavior, NSObject, NSObjectProtocol, NSPoint, NSRect,
+    NSSize, NSString, ns_string,
 };
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle};
 
 /// Menu actions are infrequent; this bounds queued clicks while the UI is busy.
 const MENU_ACTION_CAPACITY: usize = 16;
+const CORE_EVENT_CLASS: u32 = u32::from_be_bytes(*b"aevt");
+const REOPEN_APPLICATION_EVENT: u32 = u32::from_be_bytes(*b"rapp");
 /// Menu bar artwork is rendered at 2x but displayed at the standard 18-point size.
 const MENU_ICON_POINTS: f64 = 18.0;
 const MENU_ICON_PIXELS: u16 = 36;
@@ -526,6 +529,13 @@ define_class!(
         fn open_existing_instance(&self, _notification: &NSNotification) {
             let _ = self.ivars().sender.try_send(MenuBarAction::Show);
         }
+
+        // SAFETY: Apple event handlers receive the event and reply descriptors
+        // on the main thread; neither descriptor escapes this callback.
+        #[unsafe(method(reopenApplication:withReplyEvent:))]
+        fn reopen_application(&self, _event: &NSAppleEventDescriptor, _reply: &NSAppleEventDescriptor) {
+            let _ = self.ivars().sender.try_send(MenuBarAction::Show);
+        }
     }
 );
 
@@ -654,6 +664,19 @@ impl MenuBar {
                     None,
                     NSNotificationSuspensionBehavior::DeliverImmediately,
                 );
+        }
+
+        // GPUI's delegate ignores reopen when the collapsed panel is visible.
+        // SAFETY: The public Apple event API takes a retained target, its two-
+        // descriptor selector, and UInt32 event codes. Drop removes this handler.
+        unsafe {
+            let _: () = msg_send![
+                &*NSAppleEventManager::sharedAppleEventManager(),
+                setEventHandler: &*target,
+                andSelector: sel!(reopenApplication:withReplyEvent:),
+                forEventClass: CORE_EVENT_CLASS,
+                andEventID: REOPEN_APPLICATION_EVENT,
+            ];
         }
 
         Ok((
@@ -877,6 +900,15 @@ fn activate_text_input(view: &NSView) {
 
 impl Drop for MenuBar {
     fn drop(&mut self) {
+        // SAFETY: These UInt32 codes match the public Apple event registration.
+        unsafe {
+            let _: () = msg_send![
+                &*NSAppleEventManager::sharedAppleEventManager(),
+                removeEventHandlerForEventClass: CORE_EVENT_CLASS,
+                andEventID: REOPEN_APPLICATION_EVENT,
+            ];
+        }
+
         // SAFETY: This target is registered for this exact distributed
         // notification and remains retained until after removal.
         unsafe {
