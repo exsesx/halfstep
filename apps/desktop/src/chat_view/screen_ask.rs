@@ -2,7 +2,7 @@ use gpui_kit::Context;
 use halfstep_core::{ImageInput, InputMode};
 use halfstep_macos::CaptureError;
 
-use super::{ChatEvent, ChatView, Retry, Screen};
+use super::{ChatEvent, ChatView, Retry, Screen, export::ToastKind};
 
 /// Sent with the screenshot when the ask-about-screen shortcut is pressed.
 pub(super) const SCREEN_PROMPT: &str = "Here's my screen. Help me with what I'm looking at.";
@@ -23,7 +23,7 @@ impl ChatView {
             } else {
                 BUSY_TOAST
             };
-            self.show_toast(toast, cx);
+            self.show_toast(toast, ToastKind::Info, cx);
 
             return false;
         }

@@ -133,7 +133,7 @@ impl ChatView {
     ) {
         self.export(format, window, cx, move |this, text, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            this.show_toast("Copied", cx);
+            this.show_toast("Copied", ToastKind::Done, cx);
         });
     }
 
@@ -168,7 +168,7 @@ impl ChatView {
                             .background_spawn(async move { write_replacing(&path, &text) })
                             .await;
                         let _ = view.update(cx, |this, cx| match written {
-                            Ok(()) => this.show_toast("Saved", cx),
+                            Ok(()) => this.show_toast("Saved", ToastKind::Done, cx),
                             Err(error) => {
                                 this.error = Some(format!("Could not save the export: {error}."));
                                 cx.notify();
@@ -183,10 +183,18 @@ impl ChatView {
     }
 }
 
-/// A brief confirmation at the bottom left, such as "Copied".
+/// Whether a toast confirms something done, with a check, or only informs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ToastKind {
+    Done,
+    Info,
+}
+
+/// A brief message at the bottom left, such as "Copied".
 #[derive(Clone)]
 pub(super) struct Toast {
     pub text: SharedString,
+    pub kind: ToastKind,
     /// Counts toasts, so each one's entrance plays and only the latest hides.
     pub key: usize,
     /// Set while it animates out, just before it is removed.
@@ -194,12 +202,19 @@ pub(super) struct Toast {
 }
 
 impl ChatView {
-    /// Shows `text` as a small confirmation at the bottom left for a moment, then
-    /// lets it sink away.
-    pub(super) fn show_toast(&mut self, text: &'static str, cx: &mut Context<Self>) {
+    /// Shows `text` at the bottom left for as long as it takes to read, then lets
+    /// it sink away.
+    pub(super) fn show_toast(
+        &mut self,
+        text: &'static str,
+        kind: ToastKind,
+        cx: &mut Context<Self>,
+    ) {
         let key = self.toast.as_ref().map_or(0, |toast| toast.key + 1);
+        let shown_for = super::reading_time(text);
         self.toast = Some(Toast {
             text: text.into(),
+            kind,
             key,
             leaving: false,
         });
@@ -207,7 +222,7 @@ impl ChatView {
             let latest =
                 |this: &ChatView| this.toast.as_ref().is_some_and(|toast| toast.key == key);
 
-            cx.background_executor().timer(TOAST_FOR).await;
+            cx.background_executor().timer(shown_for).await;
             let _ = view.update(cx, |this, cx| {
                 if latest(this) {
                     if let Some(toast) = this.toast.as_mut() {
@@ -228,9 +243,6 @@ impl ChatView {
         cx.notify();
     }
 }
-
-/// How long a confirmation stays: long enough to read one word.
-const TOAST_FOR: std::time::Duration = std::time::Duration::from_millis(1600);
 
 #[cfg(test)]
 mod tests {

@@ -243,7 +243,7 @@ impl ChatView {
     ) {
         if self.has_draft(cx) {
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-            self.notice = Some("Already sent; your edit was copied.".to_owned());
+            self.show_notice("Already sent; your edit was copied.", cx);
         } else {
             let parts = split_message(text);
             let typed = parts.typed.to_owned();
@@ -251,7 +251,7 @@ impl ChatView {
                 .extend(parts.attachments.iter().map(PendingText::restored));
             self.input
                 .update(cx, |input, cx| input.set_value(typed, window, cx));
-            self.notice = Some("Already sent; your edit is in the composer.".to_owned());
+            self.show_notice("Already sent; your edit is in the composer.", cx);
         }
         cx.notify();
     }

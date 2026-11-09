@@ -250,6 +250,8 @@ pub(crate) struct ChatView {
     /// The conversation's saved error once dismissed, hidden until it changes.
     dismissed_error: Option<String>,
     notice: Option<String>,
+    /// Clears an informational notice once it has been read; see [`Self::show_notice`].
+    notice_task: Option<Task<()>>,
     capturing: bool,
     capture_task: Option<Task<()>>,
     screen_permission: ScreenPermission,
@@ -336,6 +338,7 @@ impl ChatView {
             error: None,
             dismissed_error: None,
             notice: None,
+            notice_task: None,
             capturing: false,
             capture_task: None,
             screen_permission: ScreenPermission::default(),
@@ -1474,6 +1477,31 @@ impl ChatView {
         self.error.as_ref().or(saved).cloned()
     }
 
+    /// Shows `text` under the composer until it has had time to be read. Notices
+    /// about work under way, or asking for an action, are set directly and stay.
+    fn show_notice(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        let text = text.into();
+        let shown = text.clone();
+        let wait = reading_time(&text);
+        self.notice = Some(text);
+        self.notice_task = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.notice.as_ref() == Some(&shown) {
+                    this.notice = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.notice_task = None;
+        cx.notify();
+    }
+
     fn dismiss_error(&mut self, cx: &mut Context<Self>) {
         self.error = None;
         self.dismissed_error = self
@@ -1576,11 +1604,10 @@ impl ChatView {
                         cx.open_url(url.as_str());
                     } else {
                         let _ = link_owner.update(cx, |this, cx| {
-                            this.notice = Some(
-                                "Only valid HTTP and HTTPS links can be opened from a conversation."
-                                    .to_owned(),
+                            this.show_notice(
+                                "Only valid HTTP and HTTPS links can be opened from a conversation.",
+                                cx,
                             );
-                            cx.notify();
                         });
                     }
                 })
@@ -2431,18 +2458,22 @@ impl Render for ChatView {
 
         let toast = self.toast.clone().map(|toast| {
             let pill = h_flex()
+                .id(("toast-pill", toast.key))
                 .debug_selector(|| "toast".to_owned())
+                .role(gpui_kit::Role::Status)
                 .popover_style(cx)
                 .rounded_full()
                 .px(metrics.spacing(12.))
                 .py(metrics.spacing(6.))
                 .gap(metrics.spacing(6.))
                 .text_sm()
-                .child(
-                    Icon::new(assets::IconName::Check)
-                        .xsmall()
-                        .text_color(cx.theme().muted_foreground),
-                )
+                .when(toast.kind == export::ToastKind::Done, |pill| {
+                    pill.child(
+                        Icon::new(assets::IconName::Check)
+                            .xsmall()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                })
                 .child(toast.text);
 
             if toast.leaving {
@@ -2536,6 +2567,8 @@ impl Render for ChatView {
             .when_some(error, |this, error| {
                 this.child(
                     h_flex()
+                        .id("chat-error")
+                        .role(gpui_kit::Role::Alert)
                         .items_start()
                         .gap(metrics.spacing(8.))
                         .px(metrics.spacing(16.))
@@ -2557,15 +2590,36 @@ impl Render for ChatView {
             .children(self.render_screen_permission(cx))
             .when_some(self.notice.clone(), |this, notice| {
                 this.child(
-                    div()
+                    h_flex()
+                        .id("chat-notice")
+                        .role(gpui_kit::Role::Status)
+                        .items_start()
+                        .gap(metrics.spacing(8.))
                         .px(metrics.spacing(16.))
                         .pb(metrics.spacing(8.))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(notice),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(notice),
+                        )
+                        .child(
+                            icon_button("dismiss-chat-notice", assets::IconName::Close, "Dismiss")
+                                .on_click(cx.listener(|this, _, _, cx| this.dismiss_notice(cx))),
+                        ),
                 )
             })
     }
+}
+
+/// How long a brief message stays: long enough to read one word, and about
+/// 15 characters a second for longer text, up to 8 seconds.
+fn reading_time(text: &str) -> Duration {
+    let characters = text.chars().count() as u64;
+
+    Duration::from_millis((1_000 + characters * 65).clamp(1_600, 8_000))
 }
 
 /// The key hint as one line, with keys named per the user's setting, for the send
@@ -2839,6 +2893,7 @@ mod alignment_tests {
             error: None,
             dismissed_error: None,
             notice: None,
+            notice_task: None,
             capturing: false,
             capture_task: None,
             screen_permission: ScreenPermission::default(),
@@ -4078,6 +4133,19 @@ mod tests {
         assert!(super::has_fenced_code("  ~~~\ncode\n~~~"));
         assert!(!super::has_fenced_code("use `inline` code"));
         assert!(!super::has_fenced_code("plain text"));
+    }
+
+    #[test]
+    fn brief_messages_stay_long_enough_to_read() {
+        use super::reading_time;
+        use std::time::Duration;
+
+        assert_eq!(reading_time("Copied"), Duration::from_millis(1_600));
+        assert!(
+            reading_time("Finishing the last request. Try again in a moment.")
+                > Duration::from_secs(3)
+        );
+        assert_eq!(reading_time(&"x".repeat(500)), Duration::from_secs(8));
     }
 
     #[test]
