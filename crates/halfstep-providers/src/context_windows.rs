@@ -1,27 +1,47 @@
-//! Model input limits from Rig's built-in catalog, used to size each conversation's context.
+//! Bundled limits and family fallbacks used when live catalog limits are unavailable.
 
 use halfstep_core::{ModelSelection, Provider};
 use rig_core::catalog::{Catalog, Resolved};
 
-/// The most input tokens `selection` accepts in one request, when the catalog lists it.
-///
-/// The catalog is compiled into Rig from models.dev, so a model released after this
-/// build is unknown and the chat core falls back to its default window. Dated
-/// snapshots of a listed model resolve to that model.
+/// Input limit from the bundled catalog, then a family default for newer models.
+/// Live account metadata takes precedence in `Connections`.
 #[must_use]
 pub fn context_window(selection: &ModelSelection) -> Option<usize> {
-    catalog_entry(selection)?
-        .spec
-        .input_limit()
+    catalog_entry(selection)
+        .and_then(|entry| entry.spec.input_limit())
         .and_then(|tokens| usize::try_from(tokens).ok())
+        .or_else(|| Some(family_limits(selection).0))
 }
 
-/// The most output tokens `selection` can write in one reply, when the catalog lists it.
 pub(crate) fn output_limit(selection: &ModelSelection) -> Option<u64> {
-    catalog_entry(selection)?
-        .spec
-        .max_output_tokens
+    catalog_entry(selection)
+        .and_then(|entry| entry.spec.max_output_tokens)
         .map(u64::from)
+        .or_else(|| Some(family_limits(selection).1))
+}
+
+fn family_limits(selection: &ModelSelection) -> (usize, u64) {
+    let id = selection
+        .model
+        .rsplit('/')
+        .next()
+        .unwrap_or(&selection.model);
+    if [
+        "claude-fable-",
+        "claude-opus-",
+        "claude-sonnet-",
+        "claude-haiku-",
+    ]
+    .iter()
+    .any(|family| id.starts_with(family))
+    {
+        return (1_000_000, 128_000);
+    }
+    if id.starts_with("gpt-6-") || id.starts_with("gpt-6.") {
+        return (922_000, 128_000);
+    }
+
+    (128_000, 128_000)
 }
 
 /// `selection`'s catalog entry, found under its connection's name in the catalog.
@@ -58,7 +78,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_models_report_their_input_limit_and_unknown_ones_none() {
+    fn catalog_models_keep_their_limits_and_new_families_get_defaults() {
         assert_eq!(
             context_window(&selection(Provider::Anthropic, "claude-sonnet-5-5")),
             Some(1_000_000)
@@ -76,8 +96,16 @@ mod tests {
             Some(1_000_000)
         );
         assert_eq!(
+            context_window(&selection(Provider::Anthropic, "claude-fable-5-2")),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            output_limit(&selection(Provider::Anthropic, "claude-fable-5-2")),
+            Some(128_000)
+        );
+        assert_eq!(
             context_window(&selection(Provider::OpenAi, "fixture-model")),
-            None
+            Some(128_000)
         );
     }
 }

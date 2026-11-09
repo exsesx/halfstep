@@ -29,7 +29,25 @@ pub(crate) fn request_fields(request: &ChatRequest) -> Option<Map<String, Value>
 }
 
 fn fast_fields(selection: &ModelSelection) -> Option<Map<String, Value>> {
-    let resolved = crate::context_windows::catalog_entry(selection)?;
+    let resolved = crate::context_windows::catalog_entry(selection);
+    if resolved.is_none() {
+        let id = selection.model.as_str();
+        let fields = match selection.provider {
+            Provider::Anthropic
+                if at_least(id, "claude-fable-", (5, 2))
+                    || at_least(id, "claude-opus-", (5, 5)) =>
+            {
+                serde_json::json!({"speed": "fast"})
+            }
+            Provider::OpenAi | Provider::ChatGpt if at_least(id, "gpt-", (6, 0)) => {
+                serde_json::json!({"service_tier": "priority"})
+            }
+            _ => return None,
+        };
+
+        return fields.as_object().cloned();
+    }
+    let resolved = resolved?;
 
     // The catalog id, so a dated snapshot of a preview model is left out too.
     if selection.provider == Provider::Anthropic
@@ -45,6 +63,22 @@ fn fast_fields(selection: &ModelSelection) -> Option<Map<String, Value>> {
         Value::Object(fields) if !fields.is_empty() => Some(fields.clone()),
         _ => None,
     }
+}
+
+fn at_least(id: &str, prefix: &str, minimum: (u32, u32)) -> bool {
+    let Some(version) = id.strip_prefix(prefix) else {
+        return false;
+    };
+    let mut parts = version.split(['-', '.']);
+    let Some(major) = parts.next().and_then(|part| part.parse::<u32>().ok()) else {
+        return false;
+    };
+    let minor = parts
+        .next()
+        .and_then(|part| part.parse::<u32>().ok())
+        .unwrap_or(0);
+
+    (major, minor) >= minimum
 }
 
 #[cfg(test)]
@@ -114,6 +148,17 @@ mod tests {
 
         for (provider, model) in standard_only {
             assert!(!supports_fast_mode(&selection(provider, model)), "{model}");
+        }
+    }
+
+    #[test]
+    fn new_supported_family_members_offer_fast_mode() {
+        for (provider, id) in [
+            (Provider::Anthropic, "claude-fable-5-2"),
+            (Provider::Anthropic, "claude-opus-5-9"),
+            (Provider::OpenAi, "gpt-6.2-astra"),
+        ] {
+            assert!(supports_fast_mode(&selection(provider, id)), "{id}");
         }
     }
 

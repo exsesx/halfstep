@@ -133,6 +133,7 @@ impl CatalogCache {
                     .models
                     .into_iter()
                     .map(|model| AvailableModel {
+                        metadata: Default::default(),
                         id: model.id,
                         name: model.name,
                     })
@@ -1341,6 +1342,7 @@ mod tests {
             models: ids
                 .iter()
                 .map(|id| AvailableModel {
+                    metadata: Default::default(),
                     id: (*id).into(),
                     name: (*id).into(),
                 })
@@ -1545,6 +1547,7 @@ mod tests {
         let renamed = state.load_catalog(
             Provider::ChatGpt,
             vec![AvailableModel {
+                metadata: Default::default(),
                 id: "gpt-6.1-sol".into(),
                 name: "GPT 6.1 Sol".into(),
             }],

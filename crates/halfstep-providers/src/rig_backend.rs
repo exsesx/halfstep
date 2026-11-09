@@ -1,9 +1,9 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use futures_util::StreamExt;
 use halfstep_core::{
-    BackendError, ChatRequest, ChatStream, FailureKind, ModelSelection, Operation, Provider,
-    RequestPurpose, Role, StreamEvent, Transport, WebAccess,
+    BackendError, ChatRequest, ChatStream, FailureKind, ModelSelection, Provider, RequestPurpose,
+    Role, StreamEvent, Transport, WebAccess,
 };
 use rig_core::{
     ProviderResponseError,
@@ -16,12 +16,9 @@ use rig_core::{
 use rig_reqwest::ReqwestClient;
 
 use crate::{
-    AvailableModel, TokenUsage, context_windows, emit_usage, failure, fast_mode, images, responses,
+    TokenUsage, context_windows, emit_usage, failure, fast_mode, images, responses,
     unreachable_provider, web,
 };
-
-/// Reply cap for a Claude model released after Rig's catalog was compiled.
-const UNLISTED_CLAUDE_OUTPUT_TOKENS: u64 = 32_000;
 
 pub(crate) fn request(request: &ChatRequest) -> Result<CompletionRequest, BackendError> {
     images::validate_roles(request)?;
@@ -75,8 +72,7 @@ pub(crate) fn request(request: &ChatRequest) -> Result<CompletionRequest, Backen
     // Anthropic requires a reply cap; anything below the model's own limit cuts long
     // answers off as incomplete.
     if request.selection.provider == Provider::Anthropic {
-        let limit = context_windows::output_limit(&request.selection)
-            .unwrap_or(UNLISTED_CLAUDE_OUTPUT_TOKENS);
+        let limit = context_windows::output_limit(&request.selection).unwrap_or(128_000);
         completion = completion.max_tokens(limit);
     }
     if request.purpose == RequestPurpose::Reply {
@@ -121,16 +117,6 @@ fn cache_reply(completion: CompletionRequest, request: &ChatRequest) -> Completi
         }
         Provider::ChatGpt => completion,
     }
-}
-
-pub(crate) fn stream(
-    request: ChatRequest,
-    key: String,
-    http: &ReqwestClient,
-) -> Result<ChatStream, BackendError> {
-    let completion = self::request(&request)?;
-
-    send(&request.selection, key, completion, http)
 }
 
 /// Streams a prepared completion; see [`request`].
@@ -292,60 +278,6 @@ fn adapt_stream(
     }))
 }
 
-/// The longest an API model catalog may take, every page included. The client's read
-/// timeout only bounds each silence, so a server that trickles bytes would otherwise
-/// keep Connections loading for good.
-const CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
-
-pub(crate) async fn models(
-    provider: Provider,
-    key: String,
-    http: &reqwest::Client,
-) -> Result<Vec<AvailableModel>, BackendError> {
-    let http = ReqwestClient::from(http.clone());
-    let models = match provider {
-        Provider::OpenAi => {
-            let client = openai::OpenAIConfig::new(key).connect(http);
-            bounded(client.list_models(), CATALOG_TIMEOUT).await
-        }
-        Provider::Anthropic => {
-            let client = anthropic::AnthropicConfig::new(key).connect(http);
-            bounded(client.list_models(), CATALOG_TIMEOUT).await
-        }
-        Provider::OpenRouter => {
-            let client = openrouter(key).connect(http);
-            bounded(client.list_models(), CATALOG_TIMEOUT).await
-        }
-        Provider::ChatGpt => {
-            return Err(failure(
-                FailureKind::Configuration,
-                "ChatGPT models require the account catalog.",
-            ));
-        }
-    }
-    .map_err(|failure| failure.during(Operation::ModelCatalog))?;
-
-    Ok(models
-        .data
-        .into_iter()
-        .map(|model| AvailableModel {
-            name: model.name.unwrap_or_else(|| model.id.clone()),
-            id: model.id,
-        })
-        .collect())
-}
-
-/// Waits up to `limit` for a Rig call, then gives up with a retryable timeout.
-async fn bounded<T>(
-    call: impl Future<Output = Result<T, rig_core::error::ProviderError>>,
-    limit: Duration,
-) -> Result<T, BackendError> {
-    match tokio::time::timeout(limit, call).await {
-        Ok(result) => result.map_err(error),
-        Err(_) => Err(unreachable_provider(Transport::Timeout)),
-    }
-}
-
 /// Classifies a Rig failure from its kind, status, and code alone.
 ///
 /// Rig's own `Display`, source chain, and preserved response can contain the request URL,
@@ -421,6 +353,31 @@ mod tests {
     }
 
     #[test]
+    fn fable_requests_keep_default_thinking_and_support_fast_web_replies() {
+        let mut input = crate::responses::tests::request();
+        input.selection.provider = Provider::Anthropic;
+        input.selection.model = "claude-fable-5-2".into();
+        input.web = WebAccess::Search;
+        input.speed = halfstep_core::Speed::Fast;
+        let body = encoded_body(
+            anthropic::AnthropicConfig::new("test-key")
+                .completion(&input.selection.model)
+                .encode(request(&input).unwrap(), Mode::Streaming)
+                .unwrap(),
+        );
+
+        assert_eq!(body["max_tokens"], 128_000);
+        assert_eq!(body["speed"], "fast");
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("temperature").is_none());
+        assert!(
+            body.get("tool_choice")
+                .is_none_or(|choice| choice["type"] == "auto")
+        );
+        assert_eq!(body["tools"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
     fn real_rig_encoders_keep_history_and_provider_contracts() {
         let mut input = crate::responses::tests::request();
         input.selection.provider = Provider::OpenAi;
@@ -442,7 +399,7 @@ mod tests {
                 .encode(request(&input).unwrap(), Mode::Streaming)
                 .unwrap(),
         );
-        assert_eq!(anthropic["max_tokens"], UNLISTED_CLAUDE_OUTPUT_TOKENS);
+        assert_eq!(anthropic["max_tokens"], 128_000);
 
         input.selection.model = "claude-sonnet-5-5".into();
         let listed = encoded_body(
@@ -578,7 +535,12 @@ mod tests {
         input.messages[1].images.push(images::tests::fixture());
 
         let http = crate::network::inference_client().unwrap();
-        let error = match stream(input.clone(), "test-key".into(), &http) {
+        let error = match send(
+            &input.selection,
+            "test-key".into(),
+            request(&input).unwrap(),
+            &http,
+        ) {
             Err(error) => error,
             Ok(_) => panic!("text-only model must reject image without issuing a request"),
         };
@@ -1137,25 +1099,5 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Ok(StreamEvent::Completed { .. })))
         );
-    }
-
-    #[tokio::test]
-    async fn a_catalog_that_never_answers_ends_in_a_retryable_timeout() {
-        let silent = std::future::pending::<Result<(), rig_core::error::ProviderError>>();
-
-        let error = bounded(silent, Duration::from_millis(20))
-            .await
-            .expect_err("a silent server times out");
-
-        assert_eq!(error.kind(), FailureKind::Network);
-        assert_eq!(error.diagnostic().transport, Some(Transport::Timeout));
-        assert!(error.is_retryable());
-    }
-
-    #[tokio::test]
-    async fn a_catalog_that_answers_in_time_is_unchanged() {
-        let listed = bounded(async { Ok(3) }, Duration::from_millis(20)).await;
-
-        assert_eq!(listed.ok(), Some(3));
     }
 }

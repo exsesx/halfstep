@@ -2038,14 +2038,15 @@ fn suggestion_caption(settings: &Settings) -> String {
         return "Suggestions use your chat model's connection once you choose a model.".to_owned();
     };
     let model = match settings.suggestion_model {
-        SuggestionModel::Fast => halfstep_providers::suggestion_model(chat),
-        SuggestionModel::Chat => chat.clone(),
+        SuggestionModel::Fast => {
+            "an available fast model, falling back to your chat model".to_owned()
+        }
+        SuggestionModel::Chat => model_names::display_name(chat),
     };
 
     format!(
-        "Uses {} on your {} connection. Each suggestion sends the last few messages, as Send does.",
-        model_names::display_name(&model),
-        model_picker::provider_name(model.provider),
+        "Uses {model} on your {} connection. Each suggestion sends the last few messages, as Send does.",
+        model_picker::provider_name(chat.provider),
     )
 }
 

@@ -1,8 +1,9 @@
 use std::{
+    collections::HashMap,
     fmt,
     future::Future,
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -19,12 +20,15 @@ use crate::{
 };
 
 /// A model returned by the explicitly selected provider's live catalog.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AvailableModel {
     /// Exact identifier sent in inference requests.
     pub id: String,
     /// Provider-supplied display name, falling back to the identifier.
     pub name: String,
+    /// Limits and capabilities published by the provider; absent in older caches.
+    #[serde(default)]
+    pub metadata: crate::ModelMetadata,
 }
 
 /// A saved ChatGPT registration, without credentials or identity-token contents.
@@ -101,6 +105,8 @@ pub struct Connections {
     pub(crate) inner: Arc<Inner>,
 }
 
+type ModelCatalogs = HashMap<(Provider, Option<String>), Vec<AvailableModel>>;
+
 pub(crate) struct Inner {
     pub http: reqwest::Client,
     /// ChatGPT streams; see [`crate::network::stream_client`].
@@ -110,6 +116,8 @@ pub(crate) struct Inner {
     pub vault: Arc<dyn Vault>,
     /// Origin of the ChatGPT identity server; tests point it at a loopback server.
     pub auth_origin: String,
+    pub resource_origin: String,
+    pub catalogs: RwLock<ModelCatalogs>,
     // Every credential mutation and token refresh shares this lock.
     pub credentials: Mutex<()>,
     pending_credentials: Arc<PendingCredentials>,
@@ -163,6 +171,8 @@ impl Connections {
                 inference,
                 vault,
                 auth_origin: crate::oauth::ISSUER.to_owned(),
+                resource_origin: "https://api.openai.com/v1".to_owned(),
+                catalogs: RwLock::default(),
                 credentials: Mutex::new(()),
                 pending_credentials: Arc::default(),
             }),
@@ -177,6 +187,47 @@ impl Connections {
         Self {
             inner: Arc::new(Inner {
                 auth_origin: origin,
+                ..inner
+            }),
+        }
+    }
+
+    /// Restore an account's cached catalog without contacting its provider.
+    pub fn restore_catalog(
+        &self,
+        provider: Provider,
+        account_id: Option<String>,
+        models: Vec<AvailableModel>,
+    ) {
+        self.inner
+            .catalogs
+            .write()
+            .unwrap()
+            .insert((provider, account_id), models);
+    }
+
+    /// The loaded metadata for this exact provider, account, and model.
+    pub fn model_metadata(
+        &self,
+        selection: &halfstep_core::ModelSelection,
+    ) -> crate::ModelMetadata {
+        self.inner
+            .catalogs
+            .read()
+            .unwrap()
+            .get(&(selection.provider, selection.account_id.clone()))
+            .and_then(|models| models.iter().find(|model| model.id == selection.model))
+            .map(|model| model.metadata.clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_resource_origin(self, origin: String) -> Self {
+        let inner = Arc::into_inner(self.inner).expect("connections are not shared yet");
+
+        Self {
+            inner: Arc::new(Inner {
+                resource_origin: origin,
                 ..inner
             }),
         }
@@ -376,16 +427,35 @@ impl Connections {
 
     /// Fetch a live catalog only in response to an explicit connect or model-selection action.
     pub async fn models(&self, provider: Provider) -> Result<Vec<AvailableModel>, ProviderError> {
+        let account_id = if provider == Provider::ChatGpt {
+            let _guard = self.inner.credentials.lock().await;
+            credentials::load(&self.inner.vault).await?.active_client_id
+        } else {
+            None
+        };
         let models = if provider == Provider::ChatGpt {
-            oauth::models(self).await
+            oauth::models(self, account_id.as_deref()).await
         } else {
             match self.api_key(provider).await {
-                Ok(key) => rig_backend::models(provider, key, &self.inner.http).await,
+                Ok(key) => crate::catalog::models(provider, &key, &self.inner.http).await,
                 Err(error) => Err(error),
             }
-        };
+        }
+        .map_err(|error| error.during(Operation::ModelCatalog))?;
+        self.restore_catalog(provider, account_id, models.clone());
 
-        Ok(models.map_err(|error| error.during(Operation::ModelCatalog))?)
+        Ok(models)
+    }
+
+    /// The best available fast sibling, restricted to this connection's loaded catalog.
+    pub fn suggestion_model(
+        &self,
+        chat: &halfstep_core::ModelSelection,
+    ) -> halfstep_core::ModelSelection {
+        let catalogs = self.inner.catalogs.read().unwrap();
+        let models = catalogs.get(&(chat.provider, chat.account_id.clone()));
+
+        suggestions::suggestion_model(chat, models.map(Vec::as_slice).unwrap_or_default())
     }
 
     async fn api_key(&self, provider: Provider) -> Result<String, BackendError> {
@@ -407,8 +477,11 @@ impl Connections {
 impl Backend for Connections {
     fn stream(&self, request: ChatRequest) -> BackendFuture<'_> {
         Box::pin(async move {
-            if request.purpose == RequestPurpose::Title {
-                return self.stream_suggestion(request).await;
+            if matches!(
+                request.purpose,
+                RequestPurpose::Title | RequestPurpose::Suggestion
+            ) {
+                return self.stream_fast_suggestion(request).await;
             }
 
             self.open_stream(request)
@@ -418,16 +491,17 @@ impl Backend for Connections {
     }
 
     fn context_window(&self, selection: &halfstep_core::ModelSelection) -> Option<usize> {
-        crate::context_window(selection)
+        self.model_metadata(selection)
+            .context_window
+            .or_else(|| crate::context_window(selection))
     }
 
-    /// Titles use the suggestion model: the fast sibling on the same connection and
-    /// account, or the chat model itself where there is none.
+    /// Keep the original chat model so auxiliary routing can retry it if needed.
     fn title_model(
         &self,
         chat: &halfstep_core::ModelSelection,
     ) -> Option<halfstep_core::ModelSelection> {
-        Some(crate::suggestion_model(chat))
+        Some(chat.clone())
     }
 }
 
@@ -436,12 +510,21 @@ impl Connections {
         &self,
         request: ChatRequest,
     ) -> Result<halfstep_core::ChatStream, BackendError> {
+        self.send_request(&request, false).await
+    }
+
+    async fn send_request(
+        &self,
+        request: &ChatRequest,
+        auxiliary: bool,
+    ) -> Result<halfstep_core::ChatStream, BackendError> {
         if request.selection.model.trim().is_empty() {
             return Err(failure(
                 FailureKind::Configuration,
                 "Choose a model in Providers before sending.",
             ));
         }
+        let metadata = self.model_metadata(&request.selection);
         if request.selection.provider == Provider::ChatGpt {
             let account_id = request.selection.account_id.as_deref().ok_or_else(|| {
                 failure(
@@ -450,24 +533,27 @@ impl Connections {
                 )
             })?;
             let token = oauth::access_token(self, account_id).await?;
+            let body = if auxiliary {
+                suggestions::responses_body(request)?
+            } else {
+                responses::body(request)?
+            };
 
-            return responses::stream(
+            return responses::stream_body(
                 &self.inner.streams,
-                "https://api.openai.com/v1/responses",
+                &format!("{}/responses", self.inner.resource_origin),
                 &token,
-                &request,
+                body,
             )
             .await;
         }
-
         let key = self.api_key(request.selection.provider).await?;
+        let completion = prepare_completion(request, auxiliary, &metadata)?;
 
-        rig_backend::stream(request, key, &self.inner.inference)
+        rig_backend::send(&request.selection, key, completion, &self.inner.inference)
     }
 
-    /// Starts a next-message suggestion, or a conversation title, with the least
-    /// reasoning the model allows and a short output limit where supported. Send it to
-    /// [`crate::suggestion_model`]'s choice.
+    /// Streams a title or suggestion on exactly the requested model with reduced reasoning.
     ///
     /// # Errors
     /// Returns connection, authentication, request, or provider errors.
@@ -475,35 +561,71 @@ impl Connections {
         &self,
         request: ChatRequest,
     ) -> Result<halfstep_core::ChatStream, BackendError> {
-        if request.selection.provider == Provider::ChatGpt {
-            let account_id = request.selection.account_id.as_deref().ok_or_else(|| {
-                failure(
-                    FailureKind::Configuration,
-                    "Choose a ChatGPT account and model in Providers before sending.",
-                )
-            })?;
-            let token = oauth::access_token(self, account_id).await?;
-
-            return responses::stream_body(
-                &self.inner.streams,
-                "https://api.openai.com/v1/responses",
-                &token,
-                suggestions::responses_body(&request)?,
-            )
+        self.send_request(&request, true)
             .await
-            .map_err(|error| error.during(Operation::Inference));
-        }
-
-        let key = self.api_key(request.selection.provider).await?;
-
-        rig_backend::send(
-            &request.selection,
-            key,
-            suggestions::completion(&request)?,
-            &self.inner.inference,
-        )
-        .map_err(|error| error.during(Operation::Inference))
+            .map_err(|error| error.during(Operation::Inference))
     }
+
+    /// Uses an available fast sibling; an unavailable sibling retries once on the chat model.
+    /// The retry is limited to model rejection before any output, on the same account.
+    ///
+    /// # Errors
+    /// Returns connection, authentication, request, or provider errors.
+    pub async fn stream_fast_suggestion(
+        &self,
+        request: ChatRequest,
+    ) -> Result<halfstep_core::ChatStream, BackendError> {
+        use futures_util::StreamExt;
+        let mut fast = request.clone();
+        fast.selection = self.suggestion_model(&request.selection);
+        let owner = self.clone();
+
+        Ok(Box::pin(async_stream::try_stream! {
+            let different = fast.selection.model != request.selection.model;
+            let mut retried = false;
+            let mut stream = match owner.stream_suggestion(fast).await {
+                Ok(stream) => stream,
+                Err(error) if different && error.kind() == FailureKind::ModelUnavailable => {
+                    retried = true;
+                    owner.stream_suggestion(request.clone()).await?
+                }
+                Err(error) => Err(error)?,
+            };
+            let mut received = false;
+            while let Some(event) = stream.next().await {
+                match event {
+                    Err(error) if different && !received && !retried && error.kind() == FailureKind::ModelUnavailable => {
+                        retried = true;
+                        stream = owner.stream_suggestion(request.clone()).await?;
+                    }
+                    event => {
+                        let event = event?;
+                        received = true;
+                        yield event;
+                    }
+                }
+            }
+        }))
+    }
+}
+
+fn prepare_completion(
+    request: &ChatRequest,
+    auxiliary: bool,
+    metadata: &crate::ModelMetadata,
+) -> Result<rig_core::completion::CompletionRequest, BackendError> {
+    let mut completion = if auxiliary {
+        suggestions::completion(request, metadata)?
+    } else {
+        rig_backend::request(request)?
+    };
+    let short_auxiliary =
+        auxiliary && completion.max_tokens == Some(suggestions::MAX_OUTPUT_TOKENS);
+    if !short_auxiliary && let Some(limit) = metadata.max_output_tokens {
+        completion = completion.max_tokens(limit);
+    }
+
+    Ok(completion)
 }
 
 pub(crate) fn status(saved: &credentials::Credentials, provider: Provider) -> ConnectionStatus {
@@ -569,6 +691,59 @@ fn api_key_name(provider: Provider) -> Result<&'static str, BackendError> {
 mod tests {
     use super::*;
     use crate::credentials::tests::MemoryVault;
+
+    #[test]
+    fn live_metadata_drives_context_and_output_without_crossing_accounts() {
+        let connections =
+            Connections::with_vault(Arc::new(crate::credentials::tests::MemoryVault::default()))
+                .unwrap();
+        let mut request = crate::responses::tests::request();
+        request.selection.provider = Provider::Anthropic;
+        request.selection.model = "claude-fable-5-2".into();
+        let metadata = crate::ModelMetadata {
+            context_window: Some(2_000_000),
+            max_output_tokens: Some(256_000),
+            ..Default::default()
+        };
+        connections.restore_catalog(
+            Provider::Anthropic,
+            request.selection.account_id.clone(),
+            vec![AvailableModel {
+                id: request.selection.model.clone(),
+                name: "Fable".into(),
+                metadata: metadata.clone(),
+            }],
+        );
+
+        assert_eq!(
+            connections.context_window(&request.selection),
+            Some(2_000_000)
+        );
+        assert_eq!(
+            prepare_completion(&request, false, &metadata)
+                .unwrap()
+                .max_tokens,
+            Some(256_000)
+        );
+        request.selection.provider = Provider::OpenRouter;
+        assert_eq!(
+            prepare_completion(&request, false, &metadata)
+                .unwrap()
+                .max_tokens,
+            Some(256_000)
+        );
+        request.selection.provider = Provider::Anthropic;
+
+        request.selection.account_id = Some("different-account".into());
+        assert_eq!(
+            connections.context_window(&request.selection),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            connections.suggestion_model(&request.selection),
+            request.selection
+        );
+    }
 
     #[tokio::test]
     async fn explicitly_saved_keys_are_separate_and_removable() {

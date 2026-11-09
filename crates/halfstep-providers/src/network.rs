@@ -47,3 +47,45 @@ pub(crate) fn stream_client() -> reqwest::Result<Client> {
 pub(crate) fn inference_client() -> reqwest::Result<rig_reqwest::ReqwestClient> {
     Ok(stream_client()?.into())
 }
+
+/// Bounds an entire catalog or renewal operation, including trickling responses.
+pub(crate) async fn bounded<T>(
+    call: impl Future<Output = Result<T, halfstep_core::BackendError>>,
+) -> Result<T, halfstep_core::BackendError> {
+    bounded_for(call, Duration::from_secs(30)).await
+}
+
+async fn bounded_for<T>(
+    call: impl Future<Output = Result<T, halfstep_core::BackendError>>,
+    limit: Duration,
+) -> Result<T, halfstep_core::BackendError> {
+    tokio::time::timeout(limit, call)
+        .await
+        .map_err(|_| crate::unreachable_provider(halfstep_core::Transport::Timeout))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn overall_deadline_bounds_pending_work_and_keeps_completed_results() {
+        let error = bounded_for(
+            std::future::pending::<Result<(), halfstep_core::BackendError>>(),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.diagnostic().transport,
+            Some(halfstep_core::Transport::Timeout)
+        );
+        assert!(error.is_retryable());
+        assert_eq!(
+            bounded_for(async { Ok(3) }, Duration::from_millis(20))
+                .await
+                .unwrap(),
+            3
+        );
+    }
+}

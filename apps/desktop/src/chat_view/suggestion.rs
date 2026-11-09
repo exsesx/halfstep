@@ -16,7 +16,7 @@ use halfstep_core::{
     BackendError, ChatRequest, MessageId, SessionSnapshot, next_message_request, read_suggestion,
     suggestion_anchor,
 };
-use halfstep_providers::{Connections, suggestion_model};
+use halfstep_providers::Connections;
 use tokio::runtime::Handle;
 
 use super::{ChatView, Screen};
@@ -195,13 +195,8 @@ impl ChatView {
     /// now shows; the fast setting only picks the lighter model there.
     fn suggestion_request(&self) -> Option<ChatRequest> {
         let session = self.snapshot.as_ref()?;
-        let mut request = next_message_request(session, &self.instructions)?;
-        match self.suggestions.model {
-            SuggestionModel::Fast => request.selection = suggestion_model(&request.selection),
-            SuggestionModel::Chat => {}
-        }
 
-        Some(request)
+        next_message_request(session, &self.instructions)
     }
 
     fn request_suggestion(&mut self, cx: &mut Context<Self>) {
@@ -217,8 +212,13 @@ impl ChatView {
         };
 
         let connections = source.connections.clone();
+        let fast = self.suggestions.model == SuggestionModel::Fast;
         let work = source.runtime.spawn(async move {
-            let stream = connections.stream_suggestion(request).await?;
+            let stream = if fast {
+                connections.stream_fast_suggestion(request).await?
+            } else {
+                connections.stream_suggestion(request).await?
+            };
 
             read_suggestion(stream).await
         });
@@ -632,7 +632,10 @@ mod tests {
         let fast = request(&mut window_cx, SuggestionModel::Fast);
         assert_eq!(fast.selection.provider, halfstep_core::Provider::ChatGpt);
         assert_eq!(fast.selection.account_id, reply.account_id);
-        assert_eq!(fast.selection.model, "gpt-6-luna", "the reply's fast model");
+        assert_eq!(
+            fast.selection.model, reply.model,
+            "the provider chooses an available sibling when sending"
+        );
         let chat = request(&mut window_cx, SuggestionModel::Chat);
         assert_eq!(chat.selection, reply, "the reply's own model");
     }

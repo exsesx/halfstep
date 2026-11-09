@@ -9,7 +9,43 @@ pub(crate) fn display_name(selection: &ModelSelection) -> String {
         return name.to_owned();
     }
 
-    gpt_name(&selection.model).unwrap_or_else(|| selection.model.clone())
+    let id = selection
+        .model
+        .rsplit('/')
+        .next()
+        .unwrap_or(&selection.model);
+
+    claude_name(id)
+        .or_else(|| gpt_name(id))
+        .unwrap_or_else(|| selection.model.clone())
+}
+
+fn claude_name(id: &str) -> Option<String> {
+    let mut parts = id.strip_prefix("claude-")?.split('-');
+    let family = parts.next()?;
+    let family = match family {
+        "fable" => "Fable",
+        "opus" => "Opus",
+        "sonnet" => "Sonnet",
+        "haiku" => "Haiku",
+        "mythos" => "Mythos",
+        _ => return None,
+    };
+    let mut version = Vec::new();
+    for part in parts {
+        if part.len() == 8 && part.bytes().all(|byte| byte.is_ascii_digit()) {
+            break;
+        }
+        if !part
+            .split('.')
+            .all(|segment| !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return None;
+        }
+        version.push(part);
+    }
+
+    (!version.is_empty()).then(|| format!("{family} {}", version.join(".")))
 }
 
 fn gpt_name(id: &str) -> Option<String> {
@@ -41,6 +77,18 @@ fn gpt_name(id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_claude_ids_and_snapshots_have_readable_names() {
+        for (id, name) in [
+            ("claude-fable-5-2", "Fable 5.2"),
+            ("claude-sonnet-6-1-20270101", "Sonnet 6.1"),
+            ("claude-haiku-5.5", "Haiku 5.5"),
+        ] {
+            assert_eq!(claude_name(id).as_deref(), Some(name));
+        }
+        assert_eq!(claude_name("claude-3-5-sonnet"), None);
+    }
 
     #[test]
     fn provider_name_wins_and_empty_metadata_uses_the_legacy_fallback() {
@@ -78,8 +126,8 @@ mod tests {
             ("gpt-6.1-unknown", "gpt-6.1-unknown"),
             ("gpt-.1-sol", "gpt-.1-sol"),
             ("gpt-4o", "gpt-4o"),
-            ("openai/gpt-6.1-sol", "openai/gpt-6.1-sol"),
-            ("claude-sonnet-4-6", "claude-sonnet-4-6"),
+            ("openai/gpt-6.1-sol", "GPT 6.1 Sol"),
+            ("claude-sonnet-4-6", "Sonnet 4.6"),
         ] {
             let selection = ModelSelection {
                 model: id.into(),

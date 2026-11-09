@@ -766,41 +766,48 @@ async fn renew_access_token(
     Ok(token)
 }
 
-pub(crate) async fn models(connections: &Connections) -> Result<Vec<AvailableModel>, BackendError> {
-    let account_id = {
-        let _guard = connections.inner.credentials.lock().await;
-        credentials::load(&connections.inner.vault)
-            .await?
-            .active_client_id
-            .ok_or_else(|| {
-                failure(
-                    FailureKind::Configuration,
-                    "Continue with ChatGPT before loading models.",
-                )
-            })?
-    };
-    let token = access_token(connections, &account_id).await?;
+pub(crate) async fn models(
+    connections: &Connections,
+    account_id: Option<&str>,
+) -> Result<Vec<AvailableModel>, BackendError> {
+    let account_id = account_id.ok_or_else(|| {
+        failure(
+            FailureKind::Configuration,
+            "Continue with ChatGPT before loading models.",
+        )
+    })?;
+
+    crate::network::bounded(load_models(connections, account_id)).await
+}
+
+async fn load_models(
+    connections: &Connections,
+    account_id: &str,
+) -> Result<Vec<AvailableModel>, BackendError> {
+    let token = access_token(connections, account_id).await?;
     let response = connections
         .inner
         .http
-        .get(format!("{RESOURCE}/models"))
+        .get(format!("{}/models", connections.inner.resource_origin))
         .bearer_auth(token)
         .send()
         .await
         .map_err(|error| network_failure(&error))?;
     let status = response.status();
+    if !status.is_success() {
+        let body = response.json::<Value>().await.unwrap_or(Value::Null);
+
+        return Err(api_error(
+            Some(status.as_u16()),
+            body.pointer("/error/code").and_then(Value::as_str),
+        ));
+    }
     let body: Value = response.json().await.map_err(|_| {
         failure(
             FailureKind::MalformedResponse,
             "ChatGPT returned an unreadable model catalog.",
         )
     })?;
-    if !status.is_success() {
-        return Err(api_error(
-            Some(status.as_u16()),
-            body.pointer("/error/code").and_then(Value::as_str),
-        ));
-    }
     let models = body
         .get("models")
         .and_then(Value::as_array)
@@ -816,6 +823,7 @@ pub(crate) async fn models(connections: &Connections) -> Result<Vec<AvailableMod
         .filter(|model| model.get("visibility").and_then(Value::as_str) == Some("list"))
         .filter_map(|model| {
             Some(AvailableModel {
+                metadata: Default::default(),
                 id: model.get("slug")?.as_str()?.into(),
                 name: model.get("display_name")?.as_str()?.into(),
             })
@@ -1265,6 +1273,118 @@ mod tests {
                 "token_type": "Bearer"
             }),
         )
+    }
+
+    async fn resource_server(
+        replies: Vec<(u16, String)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<Value>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let mut bodies = vec![];
+            for (status, body) in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut socket).await;
+                let body_start = request.find("\r\n\r\n").unwrap() + 4;
+                bodies.push(serde_json::from_str(&request[body_start..]).unwrap_or(Value::Null));
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+
+            bodies
+        });
+
+        (origin, task)
+    }
+
+    fn resource_connection(origin: String) -> Connections {
+        let vault = Arc::new(MemoryVault(std::sync::Mutex::new(Credentials {
+            active_client_id: Some("test-account".into()),
+            accounts: vec![saved_account("test-account", vec![PLAN_SCOPE.into()])],
+            ..Credentials::default()
+        })));
+
+        Connections::with_vault(vault)
+            .unwrap()
+            .with_resource_origin(origin)
+    }
+
+    #[tokio::test]
+    async fn catalog_http_errors_are_classified_before_json_parsing() {
+        for (status, kind) in [
+            (401, FailureKind::Authentication),
+            (503, FailureKind::ProviderUnavailable),
+        ] {
+            let (origin, server) =
+                resource_server(vec![(status, "upstream unavailable".into())]).await;
+            let connections = resource_connection(origin);
+            let error = models(&connections, Some("test-account"))
+                .await
+                .unwrap_err();
+
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.diagnostic().http_status, Some(status));
+            server.await.unwrap();
+        }
+        let (origin, server) = resource_server(vec![(200, serde_json::json!({"models":[{"slug":"new-model", "display_name":"New model", "visibility":"list"}, {"slug":"hidden", "display_name":"Hidden", "visibility":"hide"}]}).to_string())]).await;
+        let connections = resource_connection(origin);
+        let models = connections.models(Provider::ChatGpt).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "new-model");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn title_and_suggestion_purposes_use_auxiliary_encoding_and_retry_the_chat_model() {
+        use futures_util::StreamExt;
+        use halfstep_core::{Backend, RequestPurpose};
+        for purpose in [RequestPurpose::Title, RequestPurpose::Suggestion] {
+            for streamed_error in [false, true] {
+                let failure = if streamed_error {
+                    (200, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"model_not_found\"}}}\n\n".into())
+                } else {
+                    (404, "{}".into())
+                };
+                let (origin, server) = resource_server(vec![
+                    failure,
+                    (200, "data: {\"type\":\"response.completed\"}\n\n".into()),
+                ])
+                .await;
+                let connections = resource_connection(origin);
+                connections.restore_catalog(
+                    Provider::ChatGpt,
+                    Some("test-account".into()),
+                    vec![AvailableModel {
+                        id: "gpt-6-luna".into(),
+                        name: "Luna".into(),
+                        metadata: Default::default(),
+                    }],
+                );
+                let mut request = crate::responses::tests::request();
+                request.purpose = purpose;
+                request.selection.model = "gpt-6.1-sol".into();
+                let events = connections
+                    .stream(request)
+                    .await
+                    .unwrap()
+                    .collect::<Vec<_>>()
+                    .await;
+                assert!(events.iter().all(Result::is_ok), "{events:?}");
+                let bodies = server.await.unwrap();
+
+                assert_eq!(bodies[0]["model"], "gpt-6-luna");
+                assert_eq!(bodies[0]["reasoning"]["effort"], "none");
+                assert_eq!(bodies[1]["model"], "gpt-6.1-sol");
+                assert!(
+                    bodies
+                        .iter()
+                        .all(|body| body.get("max_output_tokens").is_none())
+                );
+            }
+        }
     }
 
     #[tokio::test]

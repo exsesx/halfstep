@@ -74,6 +74,7 @@ pub(crate) fn body(request: &ChatRequest) -> Result<Value, BackendError> {
     Ok(body)
 }
 
+#[cfg(test)]
 pub(crate) async fn stream(
     http: &reqwest::Client,
     endpoint: &str,

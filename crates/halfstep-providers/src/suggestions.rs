@@ -15,32 +15,62 @@ use crate::{responses, rig_backend};
 /// Most output a suggestion may use when the model does not reason first. A
 /// reasoning model's limit also counts its thinking, so it keeps its usual one and
 /// reading stops early instead.
-const MAX_OUTPUT_TOKENS: u64 = 256;
+pub(crate) const MAX_OUTPUT_TOKENS: u64 = 256;
 
 /// The fast model for suggestions on `chat`'s connection and account.
 ///
 /// Returns `chat` itself when the connection has no known fast model, such as an
 /// OpenRouter model from a vendor without one.
 #[must_use]
-pub fn suggestion_model(chat: &ModelSelection) -> ModelSelection {
-    let fast = match chat.provider {
-        Provider::Anthropic => Some("claude-haiku-5-5"),
-        Provider::ChatGpt | Provider::OpenAi => Some("gpt-6-luna"),
-        Provider::OpenRouter => match chat.model.split_once('/') {
-            Some(("anthropic", _)) => Some("anthropic/claude-haiku-5.5"),
-            Some(("openai", _)) => Some("openai/gpt-6-luna"),
-            _ => None,
-        },
+pub fn suggestion_model(chat: &ModelSelection, models: &[crate::AvailableModel]) -> ModelSelection {
+    let prefix = match chat.provider {
+        Provider::Anthropic => "claude-haiku-",
+        Provider::ChatGpt | Provider::OpenAi => "gpt-",
+        Provider::OpenRouter if chat.model.starts_with("anthropic/") => "anthropic/claude-haiku-",
+        Provider::OpenRouter if chat.model.starts_with("openai/") => "openai/gpt-",
+        Provider::OpenRouter => return chat.clone(),
+    };
+    let fast = models
+        .iter()
+        .filter(|model| {
+            (if chat.provider == Provider::Anthropic {
+                model
+                    .metadata
+                    .family
+                    .as_deref()
+                    .map_or_else(|| model.id.starts_with(prefix), |family| family == "haiku")
+            } else {
+                model.id.starts_with(prefix)
+            }) && (prefix.contains("haiku")
+                || model
+                    .id
+                    .split('-')
+                    .any(|part| matches!(part, "luna" | "nano" | "mini")))
+        })
+        .max_by_key(|model| {
+            let rank = if model.id.contains("luna") {
+                3
+            } else if model.id.contains("nano") {
+                2
+            } else {
+                1
+            };
+            let version: Vec<u32> = model
+                .id
+                .split(['-', '.', '/'])
+                .filter_map(|part| part.parse().ok())
+                .collect();
+
+            (rank, version)
+        });
+    let Some(model) = fast else {
+        return chat.clone();
     };
 
-    match fast {
-        Some(model) if model != chat.model => ModelSelection {
-            provider: chat.provider,
-            model: model.to_owned(),
-            display_name: None,
-            account_id: chat.account_id.clone(),
-        },
-        _ => chat.clone(),
+    ModelSelection {
+        model: model.id.clone(),
+        display_name: Some(model.name.clone()),
+        ..chat.clone()
     }
 }
 
@@ -57,10 +87,18 @@ pub(crate) fn responses_body(request: &ChatRequest) -> Result<Value, BackendErro
 
 /// The Rig completion for a suggestion: the normal request with the least reasoning,
 /// and a short output limit once reasoning is off.
-pub(crate) fn completion(request: &ChatRequest) -> Result<CompletionRequest, BackendError> {
+pub(crate) fn completion(
+    request: &ChatRequest,
+    metadata: &crate::ModelMetadata,
+) -> Result<CompletionRequest, BackendError> {
     let mut completion = rig_backend::request(request)?;
 
-    match lightest_reasoning(&request.selection) {
+    let reasoning = match metadata.can_disable_thinking {
+        Some(true) => Some(Reasoning::Off),
+        Some(false) => None,
+        None => lightest_reasoning(&request.selection),
+    };
+    match reasoning {
         Some(Reasoning::Off) => {
             completion = completion
                 .reasoning(Reasoning::Off)
@@ -118,8 +156,6 @@ fn responses_effort(reasoning: Reasoning) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use rig_core::catalog::Catalog;
-
     use super::*;
 
     fn selection(provider: Provider, model: &str) -> ModelSelection {
@@ -132,58 +168,40 @@ mod tests {
     }
 
     #[test]
-    fn suggestions_use_the_fast_model_on_the_same_connection_and_account() {
-        let cases = [
-            (Provider::Anthropic, "claude-sonnet-5-5", "claude-haiku-5-5"),
-            (Provider::ChatGpt, "gpt-6.1-sol", "gpt-6-luna"),
-            (Provider::OpenAi, "gpt-6-astra", "gpt-6-luna"),
-            (
-                Provider::OpenRouter,
-                "anthropic/claude-sonnet-5.5",
-                "anthropic/claude-haiku-5.5",
-            ),
-            (
-                Provider::OpenRouter,
-                "openai/gpt-6-sol",
-                "openai/gpt-6-luna",
-            ),
-        ];
-
-        for (provider, chat, fast) in cases {
-            let suggested = suggestion_model(&selection(provider, chat));
-
-            assert_eq!(suggested.provider, provider, "{chat}");
-            assert_eq!(suggested.model, fast, "{chat}");
-            assert_eq!(suggested.account_id.as_deref(), Some("account"), "{chat}");
-            assert_eq!(suggested.display_name, None, "{chat}");
-        }
-
-        // Models without a fast sibling, and fast models themselves, suggest as is.
-        let chat = selection(Provider::OpenRouter, "mistralai/mistral-large");
-        assert_eq!(suggestion_model(&chat), chat);
-
-        let fast = selection(Provider::Anthropic, "claude-haiku-5-5");
-        assert_eq!(suggestion_model(&fast), fast);
+    fn suggestions_only_choose_an_available_fast_sibling_on_the_same_account() {
+        let chat = selection(Provider::Anthropic, "claude-fable-5-2");
+        assert_eq!(suggestion_model(&chat, &[]), chat);
+        let models = ["claude-haiku-5-5", "claude-haiku-5-12"].map(|id| crate::AvailableModel {
+            id: id.into(),
+            name: id.into(),
+            metadata: Default::default(),
+        });
+        let fast = suggestion_model(&chat, &models);
+        assert_eq!(fast.model, "claude-haiku-5-12");
+        assert_eq!(fast.account_id, chat.account_id);
+        assert_eq!(fast.provider, chat.provider);
+        let other = selection(Provider::OpenAi, "gpt-6-astra");
+        assert_eq!(suggestion_model(&other, &models), other);
     }
 
     #[test]
-    fn every_fast_model_is_a_cheap_catalog_model() {
-        for (vendor, model) in [
-            ("anthropic", "claude-haiku-5-5"),
-            ("openai", "gpt-6-luna"),
-            ("chatgpt", "gpt-6-luna"),
-            ("openrouter", "anthropic/claude-haiku-5.5"),
-            ("openrouter", "openai/gpt-6-luna"),
-        ] {
-            let resolved = Catalog::builtin()
-                .resolve(&format!("{vendor}/{model}"))
-                .unwrap_or_else(|_| panic!("{vendor}/{model} is in Rig's catalog"));
+    fn live_thinking_controls_override_stale_catalog_defaults() {
+        let mut input = crate::responses::tests::request();
+        input.selection.provider = Provider::Anthropic;
+        input.selection.model = "claude-haiku-5-5".into();
+        let metadata = crate::ModelMetadata {
+            can_disable_thinking: Some(false),
+            ..Default::default()
+        };
+        let prepared = completion(&input, &metadata).unwrap();
+        assert_ne!(prepared.max_tokens, Some(256));
 
-            assert!(!resolved.spec.deprecated, "{vendor}/{model}");
-            if let Some(pricing) = resolved.spec.pricing {
-                assert!(pricing.input <= 0.2, "{vendor}/{model} input price");
-            }
-        }
+        input.selection.model = "claude-haiku-new".into();
+        let metadata = crate::ModelMetadata {
+            can_disable_thinking: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(completion(&input, &metadata).unwrap().max_tokens, Some(256));
     }
 
     #[test]
@@ -220,7 +238,10 @@ mod tests {
         let claude = encoded(
             anthropic::AnthropicConfig::new("test-key")
                 .completion("claude-haiku-5-5")
-                .encode(completion(&input).unwrap(), Mode::Streaming)
+                .encode(
+                    completion(&input, &Default::default()).unwrap(),
+                    Mode::Streaming,
+                )
                 .unwrap(),
         );
 
@@ -239,7 +260,10 @@ mod tests {
                 .connect(rig_core::test_utils::SilentStreamingClient)
                 .responses("gpt-5-nano")
                 .wire
-                .encode(completion(&input).unwrap(), Mode::Streaming)
+                .encode(
+                    completion(&input, &Default::default()).unwrap(),
+                    Mode::Streaming,
+                )
                 .unwrap(),
         );
 

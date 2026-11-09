@@ -36,17 +36,19 @@
 //! clears local tokens.
 //!
 //! Requests go to `/v1/responses` with `store:false`, `stream:true`, and the full
-//! history in `input`; system messages are lifted into `instructions`, and fields the
+//! history in `input`; leading system messages become `instructions`, later system
+//! messages stay in place as developer input, and fields the
 //! [preview rejects](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
 //! are omitted. Only `response.completed` ends a reply successfully; EOF,
 //! `response.incomplete`, and late usage errors fail it and keep the partial text.
 //! Rig streams likewise succeed only after `finish()` accepts a terminal event. No
-//! request is retried automatically.
+//! reply is retried automatically. Titles and suggestions retry an unavailable fast
+//! sibling once on the chat model, before any output and on the same account.
 //!
 //! # Provider details
 //!
-//! - Anthropic replies are capped at the model's catalog output limit (32,000 tokens
-//!   for a model the catalog does not list). Resume keeps the partial
+//! - Anthropic replies use live catalog output limits, then bundled model or family
+//!   defaults (128,000 output tokens for an unknown model). Resume keeps the partial
 //!   reply and adds a labeled continuation request instead of assistant prefill, which
 //!   current Claude models reject; OpenRouter uses the same shape.
 //! - Only replies use prompt caching. Anthropic and OpenRouter send a five-minute
@@ -59,9 +61,9 @@
 //!   OpenAI and ChatGPT `web_search`, nothing for OpenRouter. The definitions never
 //!   change between replies, so they keep the cached prefix stable. Anthropic's
 //!   `pause_turn` fails the reply as incomplete rather than reading as a stop.
-//! - Fast mode, offered by [`supports_fast_mode`] when Rig's catalog lists a `fast`
-//!   mode, adds `service_tier: "priority"` for OpenAI and ChatGPT and `speed: "fast"`
-//!   for Claude Opus 5.5. Only replies run fast, and different speeds do not share a
+//! - Fast mode, offered by [`supports_fast_mode`] for documented supported families
+//!   and bundled models, adds `service_tier: "priority"` for OpenAI and ChatGPT and `speed: "fast"`
+//!   for current Claude Fable and Opus models. Only replies run fast, and different speeds do not share a
 //!   prompt cache.
 //! - PDFs go natively, as text and page images the model reads: an Anthropic
 //!   `document` block, or an OpenAI and ChatGPT `input_file` named `document.pdf`, so
@@ -70,7 +72,7 @@
 //!   OpenRouter runs Mistral OCR, billed per page to the user's account, which keeps
 //!   scans and tables for every model.
 //! - Next-message suggestions and conversation titles use the connection's fast
-//!   sibling model ([`suggestion_model`]), with reasoning off or at its lowest level
+//!   sibling model from the loaded account catalog ([`Connections::suggestion_model`]), with reasoning off or at its lowest level
 //!   and a small output limit where the API accepts one. Titles reach the core's
 //!   `Backend` as `RequestPurpose::Title`.
 //!
@@ -80,6 +82,7 @@
 //! make live inference calls, so sign-in, token rotation, revocation, and API-key
 //! inference are checked by hand.
 
+mod catalog;
 mod connections;
 mod context_windows;
 mod credentials;
@@ -93,6 +96,7 @@ mod rig_backend;
 mod suggestions;
 mod web;
 
+pub use catalog::ModelMetadata;
 pub use connections::{
     AvailableModel, ConnectionOverview, ConnectionStatus, Connections, SavedAccount,
 };
