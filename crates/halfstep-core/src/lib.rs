@@ -2,8 +2,9 @@
 //!
 //! This crate owns local conversations independently of GPUI, AppKit, Rig, and
 //! provider-specific history. It runs no capture, audio, client-side tools, or
-//! retrieval. Besides replies, it asks a model only for context summaries,
-//! conversation titles, and, when the app asks, next-message suggestions. Replies may
+//! retrieval. Besides replies, it asks a model only for context summaries and
+//! conversation titles; for next-message suggestions it builds the request and reads
+//! the answer, but the app sends it. Replies may
 //! use the provider's own web tools ([`WebAccess::Search`]): their steps stream as
 //! [`StreamEvent::Web`] into a run's unsaved activity, and cited pages are saved with
 //! the run. History stays on disk until the user deletes a conversation.

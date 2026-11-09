@@ -70,6 +70,25 @@ enum Command {
     Titled(SessionId, RunId, Result<Option<String>, BackendError>),
 }
 
+/// How an active reply ended. Only a failure carries an error.
+enum Ending {
+    Complete,
+    Stopped,
+    Interrupted,
+    Failed(BackendError),
+}
+
+impl Ending {
+    fn status(&self) -> RunStatus {
+        match self {
+            Self::Complete => RunStatus::Complete,
+            Self::Stopped => RunStatus::Stopped,
+            Self::Interrupted => RunStatus::Interrupted,
+            Self::Failed(_) => RunStatus::Failed,
+        }
+    }
+}
+
 /// Which pending inputs the next run answers together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Batch {
@@ -1018,7 +1037,7 @@ impl Worker {
                     *after = Batch::Through(message.id);
                 }
                 Some(_) => {
-                    self.finish(RunStatus::Stopped, None)?;
+                    self.finish(Ending::Stopped)?;
                     session = self.load(id)?;
                 }
                 None => {}
@@ -1068,7 +1087,7 @@ impl Worker {
             .as_ref()
             .is_some_and(|active| active.session.id == id)
         {
-            return self.finish(RunStatus::Stopped, None);
+            return self.finish(Ending::Stopped);
         }
 
         let mut session = self.load(id)?;
@@ -1084,7 +1103,7 @@ impl Worker {
 
     fn stop_active(&mut self) -> Result<(), ChatError> {
         if self.active.is_some() {
-            self.finish(RunStatus::Stopped, None)?;
+            self.finish(Ending::Stopped)?;
         }
 
         Ok(())
@@ -1166,7 +1185,7 @@ impl Worker {
                     return Ok(());
                 }
 
-                self.finish(RunStatus::Stopped, None)?;
+                self.finish(Ending::Stopped)?;
             }
         }
 
@@ -1821,13 +1840,10 @@ impl Worker {
                 {
                     let limit = self.config.response_limit_bytes;
 
-                    return self.finish(
-                        RunStatus::Failed,
-                        Some(BackendError::new(
-                            FailureKind::ResponseLimit,
-                            format!("The response exceeded the {limit} byte limit."),
-                        )),
-                    );
+                    return self.finish(Ending::Failed(BackendError::new(
+                        FailureKind::ResponseLimit,
+                        format!("The response exceeded the {limit} byte limit."),
+                    )));
                 }
 
                 message.content.push_str(&delta);
@@ -1853,11 +1869,11 @@ impl Worker {
             ProviderUpdate::Checkpoint => self.checkpoint()?,
             ProviderUpdate::Complete => {
                 let id = active.session.id;
-                self.finish(RunStatus::Complete, None)?;
+                self.finish(Ending::Complete)?;
                 self.title_first_reply(id);
                 self.start(id, Batch::Next)?;
             }
-            ProviderUpdate::Failed(error) => self.finish(RunStatus::Failed, Some(error))?,
+            ProviderUpdate::Failed(error) => self.finish(Ending::Failed(error))?,
         }
 
         Ok(())
@@ -1887,7 +1903,7 @@ impl Worker {
         Ok(())
     }
 
-    fn finish(&mut self, status: RunStatus, error: Option<BackendError>) -> Result<(), ChatError> {
+    fn finish(&mut self, ending: Ending) -> Result<(), ChatError> {
         if self.active.as_ref().is_some_and(ActiveRun::compacting) {
             return self.stop_compaction();
         }
@@ -1896,6 +1912,11 @@ impl Worker {
             return Ok(());
         };
         active.task.abort();
+        let status = ending.status();
+        let error = match ending {
+            Ending::Failed(error) => Some(error),
+            Ending::Complete | Ending::Stopped | Ending::Interrupted => None,
+        };
         let message = active
             .session
             .messages
@@ -1915,11 +1936,7 @@ impl Worker {
         };
 
         let message = message.clone();
-        let run = active
-            .session
-            .runs
-            .last_mut()
-            .expect("an active generation has a run record");
+        let run = active.run_mut();
         run.status = status;
         run.web_activity = None;
         run.error.clone_from(&error);
@@ -2109,7 +2126,7 @@ impl Worker {
     /// already shown as the conversation's failure.
     fn storage_failed(&mut self, error: ChatError) {
         // A failed write here was kept as unsaved state; `error` already reports it.
-        let _ = self.finish(RunStatus::Interrupted, None);
+        let _ = self.finish(Ending::Interrupted);
 
         if matches!(
             error,
@@ -2483,9 +2500,7 @@ mod tests {
             worker
                 .update(run_id, ProviderUpdate::Failed(error))
                 .expect("stale terminal event");
-            worker
-                .finish(RunStatus::Stopped, None)
-                .expect("already stopped");
+            worker.finish(Ending::Stopped).expect("already stopped");
         });
 
         assert_eq!(

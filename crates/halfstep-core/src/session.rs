@@ -395,7 +395,8 @@ pub struct AcceptedInput {
     pub message_id: MessageId,
 }
 
-/// Explicit resource bounds for context, commands, and partial checkpoints.
+/// Request bounds and options: the context budget, when to summarize, the longest
+/// reply kept, and the provider web tools replies may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineConfig {
     /// A cap on each request's context in UTF-8 bytes, with images counted by their
