@@ -1,5 +1,8 @@
 //! Local calendar time, for timestamps shown in the interface.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use objc2::rc::Retained;
 use objc2_foundation::{
     NSCalendar, NSCalendarIdentifierGregorian, NSCalendarUnit, NSDate, NSDateFormatter, NSLocale,
@@ -16,7 +19,14 @@ thread_local! {
 
         NSCalendar::calendarWithIdentifier(identifier).unwrap_or_else(NSCalendar::currentCalendar)
     };
+
+    /// Local times already read, by the minute since the epoch they fall in, since
+    /// a minute is the finest part kept. Cleared when the time zone changes.
+    static MINUTES: RefCell<HashMap<i64, LocalTime>> = RefCell::default();
 }
+
+/// Most minutes remembered before starting over, far more than one screen shows.
+const REMEMBERED_MINUTES: usize = 4_096;
 
 /// A moment as the Gregorian calendar shows it in the user's current time zone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,33 +47,52 @@ pub struct LocalTime {
 /// The calendar is always Gregorian, so day arithmetic on the result holds
 /// whatever calendar the user prefers; the time zone is the system's current one.
 pub fn local_time(unix_ms: u64) -> LocalTime {
-    GREGORIAN.with(|calendar| read_local_time(calendar, unix_ms))
+    GREGORIAN.with(|calendar| {
+        MINUTES.with_borrow_mut(|minutes| {
+            // A new calendar takes the default time zone when it is made; a kept one
+            // follows it here, so a change of time zone still shows.
+            let zone = NSTimeZone::defaultTimeZone();
+            if !calendar.timeZone().isEqualToTimeZone(&zone) {
+                calendar.setTimeZone(&zone);
+                minutes.clear();
+            }
+
+            let minute = i64::try_from(unix_ms / 60_000).unwrap_or(i64::MAX);
+            if let Some(time) = minutes.get(&minute) {
+                return *time;
+            }
+
+            if minutes.len() == REMEMBERED_MINUTES {
+                minutes.clear();
+            }
+
+            let time = read_local_time(calendar, unix_ms);
+            minutes.insert(minute, time);
+
+            time
+        })
+    })
 }
 
 fn read_local_time(calendar: &NSCalendar, unix_ms: u64) -> LocalTime {
-    // A new calendar takes the default time zone when it is made; a kept one
-    // follows it here, so a change of time zone still shows.
-    let zone = NSTimeZone::defaultTimeZone();
-    if !calendar.timeZone().isEqualToTimeZone(&zone) {
-        calendar.setTimeZone(&zone);
-    }
-
     // Milliseconds stay exact in an f64 for the next 285,000 years.
     let date = NSDate::dateWithTimeIntervalSince1970(unix_ms as f64 / 1000.);
-    let part = |unit| {
-        let value = calendar.component_fromDate(unit, &date);
-
-        u32::try_from(value).unwrap_or_default()
-    };
+    let units = NSCalendarUnit::Year
+        | NSCalendarUnit::Month
+        | NSCalendarUnit::Day
+        | NSCalendarUnit::Weekday
+        | NSCalendarUnit::Hour
+        | NSCalendarUnit::Minute;
+    let parts = calendar.components_fromDate(units, &date);
+    let part = |value: isize| u32::try_from(value).unwrap_or_default();
 
     LocalTime {
-        year: i32::try_from(calendar.component_fromDate(NSCalendarUnit::Year, &date))
-            .unwrap_or_default(),
-        month: part(NSCalendarUnit::Month),
-        day: part(NSCalendarUnit::Day),
-        weekday: part(NSCalendarUnit::Weekday),
-        hour: part(NSCalendarUnit::Hour),
-        minute: part(NSCalendarUnit::Minute),
+        year: i32::try_from(parts.year()).unwrap_or_default(),
+        month: part(parts.month()),
+        day: part(parts.day()),
+        weekday: part(parts.weekday()),
+        hour: part(parts.hour()),
+        minute: part(parts.minute()),
     }
 }
 
