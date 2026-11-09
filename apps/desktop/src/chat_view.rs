@@ -1092,11 +1092,17 @@ impl ChatView {
         self.session_command(async move { engine.steer_now(id, message).await }, cx);
     }
 
-    fn remove_queued(&mut self, message: MessageId, cx: &mut Context<Self>) {
+    fn remove_queued(&mut self, message: MessageId, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(engine), Some(session)) = (self.engine.clone(), self.snapshot.as_ref()) else {
             return;
         };
         let id = session.id;
+        let text = session
+            .messages
+            .iter()
+            .find(|candidate| candidate.id == message)
+            .map(|candidate| candidate.content.clone())
+            .filter(|text| !text.trim().is_empty());
         // Removing the row being edited also ends its hold in the engine.
         if self
             .queued_edit
@@ -1105,7 +1111,22 @@ impl ChatView {
         {
             self.queued_edit = None;
         }
-        self.session_command(async move { engine.remove_queued(id, message).await }, cx);
+        self.error = None;
+        cx.spawn_in(window, async move |view, cx| {
+            let result = engine.remove_queued(id, message).await;
+            let _ = view.update_in(cx, |this, window, cx| match result {
+                Ok(_) => {
+                    if let Some(text) = text {
+                        this.keep_removed_text(&text, window, cx);
+                    }
+                }
+                Err(error) => {
+                    this.error = Some(error.to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Unpins every source of one pinned text, so duplicates leave together.
@@ -1989,11 +2010,16 @@ impl ChatView {
         };
         // The pending tray shows queued messages, so the hint does not count them.
         let hint = if self.is_compacting() {
-            self.render_key_hint(&[], Some("Summarizing earlier messages to make room…"), cx)
+            self.render_key_hint(
+                "composer-hint",
+                &[],
+                Some("Summarizing earlier messages to make room…"),
+                cx,
+            )
         } else if paused && has_pending {
-            self.render_key_hint(&hint_items, Some("Paused"), cx)
+            self.render_key_hint("composer-hint", &hint_items, Some("Paused"), cx)
         } else {
-            self.render_key_hint(&hint_items, None, cx)
+            self.render_key_hint("composer-hint", &hint_items, None, cx)
         };
         let usage = self.context_usage();
         let context = ContextReadout::new(&usage);
@@ -2228,6 +2254,7 @@ impl ChatView {
     /// drawn by the UI kit, as keycaps or text per the user's setting.
     fn render_key_hint(
         &self,
+        id: &'static str,
         items: &[HintItem],
         status: Option<&str>,
         cx: &mut Context<Self>,
@@ -2249,8 +2276,8 @@ impl ChatView {
         };
 
         h_flex()
-            .id("composer-hint")
-            .debug_selector(|| "composer-hint".to_owned())
+            .id(id)
+            .debug_selector(move || id.to_owned())
             .aria_label(spoken)
             .min_w_0()
             .overflow_hidden()
@@ -3672,6 +3699,66 @@ mod alignment_tests {
                 .update(|_, cx| cx.read_from_clipboard())
                 .and_then(|item| item.text()),
             Some("Second late edit".to_owned())
+        );
+    }
+
+    #[gpui::test]
+    fn leaving_a_queued_edit_keeps_changed_text_and_ends_an_unchanged_one(cx: &mut TestAppContext) {
+        let (mut window_cx, view) = open_queue_fixture(cx);
+        let third = view.read_with(&window_cx, |chat, _| {
+            chat.snapshot.as_ref().expect("fixture session").messages[2].id
+        });
+        let begin = |window_cx: &mut VisualTestContext| {
+            window_cx.update(|window, cx| {
+                view.update(cx, |chat, cx| chat.begin_queued_edit(third, window, cx))
+            });
+        };
+        let leave = |window_cx: &mut VisualTestContext| {
+            window_cx.update(|window, cx| {
+                view.update(cx, |chat, cx| chat.leave_queued_edit(window, cx))
+            });
+        };
+
+        begin(&mut window_cx);
+        leave(&mut window_cx);
+
+        assert!(
+            view.read_with(&window_cx, |chat, _| chat.queued_edit.is_none()),
+            "an unchanged edit just ends"
+        );
+
+        begin(&mut window_cx);
+        window_cx.update(|window, cx| {
+            view.update(cx, |chat, cx| {
+                let input = chat.queued_edit.as_ref().expect("editing").input.clone();
+                input.update(cx, |input, cx| input.set_value("Changed", window, cx));
+            })
+        });
+        leave(&mut window_cx);
+
+        assert!(
+            view.read_with(&window_cx, |chat, _| chat.queued_edit.is_some()),
+            "a changed edit is saved, not discarded"
+        );
+    }
+
+    #[gpui::test]
+    fn a_removed_queued_message_returns_to_an_empty_composer(cx: &mut TestAppContext) {
+        let (mut window_cx, view) = open_queue_fixture(cx);
+
+        window_cx.update(|window, cx| {
+            view.update(cx, |chat, cx| {
+                chat.keep_removed_text("Queued text", window, cx)
+            })
+        });
+
+        let (draft, notice) = view.read_with(&window_cx, |chat, cx| {
+            (chat.input.read(cx).value().to_string(), chat.notice.clone())
+        });
+        assert_eq!(draft, "Queued text");
+        assert_eq!(
+            notice.as_deref(),
+            Some("Removed from the queue; its text is in the composer.")
         );
     }
 

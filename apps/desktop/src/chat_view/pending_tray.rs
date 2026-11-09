@@ -18,7 +18,15 @@ use halfstep_core::{
 };
 
 use super::{ChatView, attachments::PendingText, is_queued};
-use crate::{appearance::UiMetrics, icon_button, settings::Density, tooltips::tooltip, ui_kit};
+use crate::{
+    SendAlternate, SendMessage,
+    appearance::UiMetrics,
+    composer_keys::{self, HintItem, ReplyState},
+    icon_button,
+    settings::{Density, SendMode},
+    tooltips::tooltip,
+    ui_kit,
+};
 
 /// Longest single-line preview kept for a tray row; the row truncates it anyway.
 const PREVIEW_CHARACTERS: usize = 200;
@@ -28,7 +36,9 @@ const PREVIEW_CHARACTERS: usize = 200;
 pub(super) struct QueuedEdit {
     session: SessionId,
     message: MessageId,
-    input: Entity<TextareaState>,
+    pub(super) input: Entity<TextareaState>,
+    /// The typed text when the edit began, so leaving it unchanged saves nothing.
+    original: String,
     /// The message's attached text as (name, text); the edit changes only what was typed.
     attached: Vec<(String, String)>,
     _events: Subscription,
@@ -115,20 +125,17 @@ impl ChatView {
         }) else {
             return;
         };
+        // Return keys follow the composer's send setting through its bindings, which
+        // the field's key context picks up; see `render_pending_tray`.
         let input = cx.new(|cx| {
-            let mut state = TextareaState::new(window, cx)
-                .auto_grow(1, 6)
-                .submit_on_enter(true);
-            state.set_value(text, window, cx);
+            let mut state = TextareaState::new(window, cx).auto_grow(1, 6);
+            state.set_value(text.clone(), window, cx);
             state
         });
-        let events = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
-            InputEvent::PressEnter {
-                shift: false,
-                secondary: false,
-            } => this.save_queued_edit(window, cx),
-            InputEvent::Blur => this.cancel_queued_edit(cx),
-            _ => {}
+        let events = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            if let InputEvent::Blur = event {
+                this.leave_queued_edit(window, cx);
+            }
         });
 
         // Starting another edit replaces this one, and its hold; one row edits at a time.
@@ -136,6 +143,7 @@ impl ChatView {
             session,
             message,
             input: input.clone(),
+            original: text,
             attached,
             _events: events,
         });
@@ -191,6 +199,21 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Leaving the field keeps what was typed: changed text is saved, and text left
+    /// as it was, or emptied, ends the edit with the message unchanged.
+    pub(super) fn leave_queued_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.queued_edit.as_ref() else {
+            return;
+        };
+        let typed = edit.input.read(cx).value();
+
+        if typed.trim().is_empty() || typed.as_ref() == edit.original {
+            self.cancel_queued_edit(cx);
+        } else {
+            self.save_queued_edit(window, cx);
+        }
+    }
+
     fn save_queued_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(edit), Some(engine), Some(session)) = (
             self.queued_edit.as_ref(),
@@ -233,17 +256,52 @@ impl ChatView {
         .detach();
     }
 
-    /// Keeps an edit that arrived after its message was sent: in the composer when
-    /// it is empty, with its attached text as cards, otherwise on the clipboard whole.
+    /// Keeps an edit that arrived after its message was sent; see [`Self::keep_text`].
     pub(super) fn keep_unsent_edit(
         &mut self,
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.keep_text(
+            text,
+            "Already sent; your edit is in the composer.",
+            "Already sent; your edit was copied.",
+            window,
+            cx,
+        );
+    }
+
+    /// Keeps the text of a queued message that was removed, so a mistaken removal
+    /// costs nothing to send again; see [`Self::keep_text`].
+    pub(super) fn keep_removed_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.keep_text(
+            text,
+            "Removed from the queue; its text is in the composer.",
+            "Removed from the queue; its text was copied.",
+            window,
+            cx,
+        );
+    }
+
+    /// Puts `text` in the composer when it is empty, with its attached text as
+    /// cards, otherwise on the clipboard whole, and says which.
+    fn keep_text(
+        &mut self,
+        text: &str,
+        in_composer: &'static str,
+        copied: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.has_draft(cx) {
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-            self.show_notice("Already sent; your edit was copied.", cx);
+            self.show_notice(copied, cx);
         } else {
             let parts = split_message(text);
             let typed = parts.typed.to_owned();
@@ -251,7 +309,7 @@ impl ChatView {
                 .extend(parts.attachments.iter().map(PendingText::restored));
             self.input
                 .update(cx, |input, cx| input.set_value(typed, window, cx));
-            self.show_notice("Already sent; your edit is in the composer.", cx);
+            self.show_notice(in_composer, cx);
         }
         cx.notify();
     }
@@ -271,6 +329,9 @@ impl ChatView {
             Density::Compact => 26.,
         });
         let muted = cx.theme().muted_foreground;
+        let save_key = composer_keys::hint(self.send_mode, self.composer_mode, ReplyState::Idle)
+            .first()
+            .map_or("enter", |item| item.keystroke);
         let rows = messages
             .into_iter()
             .enumerate()
@@ -306,8 +367,18 @@ impl ChatView {
                                 .flex_1()
                                 .min_w_0()
                                 .py(metrics.spacing(4.))
+                                .key_context(match self.send_mode {
+                                    SendMode::CommandEnter => "SendOnCommand",
+                                    SendMode::Enter => "SendOnEnter",
+                                })
                                 .on_action(cx.listener(|this, _: &Escape, _, cx| {
                                     this.cancel_queued_edit(cx)
+                                }))
+                                .on_action(cx.listener(|this, _: &SendMessage, window, cx| {
+                                    this.save_queued_edit(window, cx)
+                                }))
+                                .on_action(cx.listener(|this, _: &SendAlternate, window, cx| {
+                                    this.save_queued_edit(window, cx)
                                 }))
                                 .child(
                                     Textarea::new(&edit.input)
@@ -316,12 +387,21 @@ impl ChatView {
                                         .bordered(false)
                                         .aria_label("Edit queued message"),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(metrics.text(11.))
-                                        .text_color(muted)
-                                        .child("Editing · Enter to save · Esc to cancel"),
-                                ),
+                                .child(self.render_key_hint(
+                                    "queued-edit-hint",
+                                    &[
+                                        HintItem {
+                                            keystroke: save_key,
+                                            label: "save",
+                                        },
+                                        HintItem {
+                                            keystroke: "escape",
+                                            label: "cancel",
+                                        },
+                                    ],
+                                    Some("Editing"),
+                                    cx,
+                                )),
                         ),
                         None => this.child(
                             div()
@@ -383,7 +463,9 @@ impl ChatView {
                             assets::IconName::Trash,
                             "Remove from queue",
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| this.remove_queued(id, cx))),
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| this.remove_queued(id, window, cx),
+                        )),
                     )
                     .child(
                         tooltip(
