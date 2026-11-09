@@ -16,15 +16,23 @@ Local storage does not make cloud inference local or end-to-end encrypted.
   credentials. Settings and conversation storage do not contain these credentials.
 - Appearance, behavior, selected account/model identifiers, and your standing
   instructions are stored in `settings.json` beside the conversation database.
+  If settings cannot be parsed or validated, the original bytes are copied to
+  `settings.json.unreadable`; the next successful settings save removes that copy.
 - Loaded model lists, each with the account it came from but no credentials, are
   kept in `model-catalogs.json` there, so the model menu fills before a refresh.
+- An empty `instance.lock` file in the same directory keeps two Halfstep processes
+  from using the application data at once. It remains after quitting and contains
+  no conversation or account data.
 - Copy and export actions put the chosen text, Markdown or JSON on the system
   clipboard. Other clipboard tools may retain it independently of Halfstep. Export's
   Save writes one file, only where you choose in the macOS save panel.
 
 Deleting a conversation removes its live snapshot, image payloads, and journal records. It does
 not promise forensic erasure of SQLite free pages, WAL files, backups, or copies
-you exported. Signing out removes the selected local credential and attempts
+you exported. Editing a queued message or replacing chat context removes the earlier
+text from retained history and JSON exports; these edits have the same forensic
+erasure limits as deletion. Signing out removes the selected local credential and,
+for ChatGPT, the stored account identity along with its tokens, then attempts
 provider revocation; a failed revocation is reported.
 
 ## Network and screen access
@@ -38,6 +46,11 @@ of every reply in that conversation; each is at most 8 KB. JSON exports include
 the chat context, not the instructions; Markdown exports hold the transcript only.
 Use the context view to inspect the stored request manifest. Switching providers
 is explicit; failures never silently fall back to a paid API.
+
+Signing in to ChatGPT again while an account is still saved can include that
+account's ID token as `id_token_hint` and its email as `login_hint` in the browser's
+authorization URL. The sign-in service receives them, and the browser may retain
+the URL in its history. Signing out removes that saved identity and its tokens.
 
 Two features start requests without a Send: next-message suggestions and
 conversation titles, both described below.
@@ -74,16 +87,20 @@ question may search again. Summaries and next-message suggestions never search.
 Halfstep itself still requests no page, and a source opens in your browser only
 when you click it. To show a cited site's icon, Halfstep asks DuckDuckGo's icon
 service (`icons.duckduckgo.com`) for it by host name, once per site per run, when a
-reply with sources is drawn. DuckDuckGo receives the host name, not the page address,
-and sees this Mac's address; the cited site is never contacted. Local and IP-address
-hosts are never sent. Icons are kept in memory only, and a site without one shows a
-neutral globe.
+reply with sources is drawn. Only hosts in that reply's provider-reported sources
+are eligible, not arbitrary links in the reply text. DuckDuckGo receives the host
+name, not the page address, and sees this Mac's address; the cited site is never
+contacted. Local and IP-address hosts and hosts with private suffixes (including
+`.lan`, `.home`, `.corp`, `.intranet`, `.private`, and `.internal`) are never sent.
+Icons are kept in memory only, and a site without one shows a neutral globe.
 
-Replies ask the provider to cache the conversation so the next reply can reuse it:
-Anthropic requests, and OpenRouter requests to Claude models, carry a 5-minute cache
-marker, and OpenAI API requests carry the conversation's random ID as
-`prompt_cache_key`. Providers keep the cached prompt for minutes (OpenAI documents
-30 minutes by default). Summaries, suggestions and titles are not cached.
+Replies ask the provider to cache the conversation so the next reply can reuse it.
+Anthropic requests carry a 5-minute cache marker. OpenRouter requests carry an
+ephemeral cache marker except for model IDs starting with `openai/`, `deepseek/`,
+`x-ai/`, or `groq/`, whose upstreams cache automatically. OpenAI API requests carry
+the conversation's random ID as `prompt_cache_key`. Cache retention follows the
+provider's policy. Summaries, suggestions and titles do not request caching,
+but an upstream may still cache automatically.
 
 ChatGPT requests use `store: false`. This is a request setting, not a promise about
 all provider-side logging or retention. Provider terms and account controls still
