@@ -33,7 +33,7 @@
 //! an identity-only grant stays signed in but cannot run inference. Each queued request
 //! keeps the account registration it was accepted with, so switching the picker cannot
 //! move queued usage to another account. Sign-out attempts remote revocation and
-//! clears local tokens.
+//! removes the selected local account and its tokens.
 //!
 //! Requests go to `/v1/responses` with `store:false`, `stream:true`, and the full
 //! history in `input`; leading system messages become `instructions`, later system

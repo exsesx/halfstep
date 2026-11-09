@@ -118,8 +118,9 @@ pub(crate) struct Inner {
     pub auth_origin: String,
     pub resource_origin: String,
     pub catalogs: RwLock<ModelCatalogs>,
-    // Every credential mutation and token refresh shares this lock.
+    // Serializes vault reads and writes; renewal network I/O uses its own lock.
     pub credentials: Mutex<()>,
+    pub renewal: Mutex<()>,
     pending_credentials: Arc<PendingCredentials>,
 }
 
@@ -174,6 +175,7 @@ impl Connections {
                 resource_origin: "https://api.openai.com/v1".to_owned(),
                 catalogs: RwLock::default(),
                 credentials: Mutex::new(()),
+                renewal: Mutex::new(()),
                 pending_credentials: Arc::default(),
             }),
         })

@@ -155,74 +155,65 @@ impl PendingLogin {
     pub fn cancel(self) {}
 
     async fn callback(&self) -> Result<Callback, BackendError> {
-        let (mut socket, peer) = self.listener.accept().await.map_err(|_| {
-            failure(
-                FailureKind::Interrupted,
-                "The sign-in callback listener stopped. Try again.",
-            )
-        })?;
-        if !peer.ip().is_loopback() {
-            return Err(failure(
-                FailureKind::Authentication,
-                "The sign-in callback did not come from this computer.",
-            ));
-        }
+        loop {
+            let (mut socket, peer) = self.listener.accept().await.map_err(|_| {
+                failure(
+                    FailureKind::Interrupted,
+                    "The sign-in callback listener stopped. Try again.",
+                )
+            })?;
+            let parsed = tokio::time::timeout(Duration::from_secs(10), async {
+                if !peer.ip().is_loopback() {
+                    return None;
+                }
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") && request.len() < 8192
+                {
+                    let read = socket.read(&mut buffer).await.ok()?;
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let request = String::from_utf8(request).ok()?;
 
-        let mut request = Vec::new();
-        let mut buffer = [0u8; 1024];
-        while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") && request.len() < 8192 {
-            let read = tokio::time::timeout(Duration::from_secs(10), socket.read(&mut buffer))
-                .await
-                .map_err(|_| {
-                    failure(
-                        FailureKind::Authentication,
-                        "The sign-in callback was incomplete. Try again.",
-                    )
-                })?
-                .map_err(|_| {
-                    failure(
-                        FailureKind::Authentication,
-                        "The sign-in callback could not be read.",
-                    )
-                })?;
-            if read == 0 {
-                break;
+                parse_callback(
+                    &request,
+                    &self.redirect_uri,
+                    self.state.secret(),
+                    self.previous
+                        .as_ref()
+                        .map(|account| account.client_id.as_str()),
+                )
+                .ok()
+            })
+            .await
+            .ok()
+            .flatten();
+            let (status, body) = if parsed.is_some() {
+                (
+                    "200 OK",
+                    "Sign-in received. Return to Halfstep to finish connecting.",
+                )
+            } else {
+                (
+                    "400 Bad Request",
+                    "Sign-in could not be verified. Return to Halfstep and try again.",
+                )
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ =
+                tokio::time::timeout(Duration::from_secs(1), socket.write_all(reply.as_bytes()))
+                    .await;
+            let _ = socket.shutdown().await;
+            if let Some(callback) = parsed {
+                return Ok(callback);
             }
-            request.extend_from_slice(&buffer[..read]);
         }
-        let request = String::from_utf8(request).map_err(|_| {
-            failure(
-                FailureKind::Authentication,
-                "The sign-in callback was invalid.",
-            )
-        })?;
-        let parsed = parse_callback(
-            &request,
-            &self.redirect_uri,
-            self.state.secret(),
-            self.previous
-                .as_ref()
-                .map(|account| account.client_id.as_str()),
-        );
-        let (status, body) = if parsed.is_ok() {
-            (
-                "200 OK",
-                "Sign-in received. Return to Halfstep to finish connecting.",
-            )
-        } else {
-            (
-                "400 Bad Request",
-                "Sign-in could not be verified. Return to Halfstep and try again.",
-            )
-        };
-        let reply = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = socket.write_all(reply.as_bytes()).await;
-        let _ = socket.shutdown().await;
-
-        parsed
     }
 }
 
@@ -301,11 +292,10 @@ pub(crate) async fn begin(
             ("code_challenge", challenge.as_str()),
         ]);
         if let Some(account) = &previous {
-            if let Some(tokens) = &account.tokens {
-                query.append_pair("id_token_hint", &tokens.id_token);
-                if !tokens.plan_enabled() {
-                    query.append_pair("prompt", "consent");
-                }
+            if let Some(tokens) = &account.tokens
+                && !tokens.plan_enabled()
+            {
+                query.append_pair("prompt", "consent");
             }
             if let Some(email) = &account.email {
                 query.append_pair("login_hint", email);
@@ -548,13 +538,22 @@ fn verify_identity(
             "ChatGPT returned an unreadable identity token.",
         )
     })?;
-    let claims = token.claims(&verifier, |actual: Option<&Nonce>| {
-        if actual.is_some_and(|actual| actual.secret() == nonce.secret()) || (matches!(policy, NoncePolicy::Refresh) && actual.is_none()) {
-            Ok(())
-        } else {
-            Err("The identity token nonce did not match.".into())
-        }
-    }).map_err(|_| failure(FailureKind::Authentication, "ChatGPT's identity token could not be verified. No connection was changed; sign in again."))?;
+    let claims = token
+        .claims(&verifier, |actual: Option<&Nonce>| {
+            if actual.is_some_and(|actual| actual.secret() == nonce.secret())
+                || (matches!(policy, NoncePolicy::Refresh) && actual.is_none())
+            {
+                Ok(())
+            } else {
+                Err("The identity token nonce did not match.".into())
+            }
+        })
+        .map_err(|_| {
+            failure(
+                FailureKind::Authentication,
+                "ChatGPT's identity token could not be verified. Sign in again.",
+            )
+        })?;
     if claims.subject().as_str().is_empty() {
         return Err(failure(
             FailureKind::Authentication,
@@ -671,91 +670,118 @@ async fn renew_access_token(
     connections: &Connections,
     account_id: &str,
 ) -> Result<String, BackendError> {
-    let _guard = connections.inner.credentials.lock().await;
-    let mut saved = credentials::load(&connections.inner.vault).await?;
-    let account = saved
-        .accounts
-        .iter_mut()
-        .find(|account| account.client_id == account_id)
-        .ok_or_else(|| failure(FailureKind::Configuration, "This message's ChatGPT account is no longer saved. Choose an account and model, then resume."))?;
-    let tokens = account.tokens.as_ref().ok_or_else(|| {
+    let _renewal = connections.inner.renewal.lock().await;
+    let account = {
+        let _guard = connections.inner.credentials.lock().await;
+        credentials::load(&connections.inner.vault).await?.accounts.into_iter()
+            .find(|account| account.client_id == account_id)
+            .ok_or_else(|| failure(FailureKind::Configuration, "This message's ChatGPT account is no longer saved. Choose an account and model, then resume."))?
+    };
+    let old = account.tokens.as_ref().ok_or_else(|| {
         failure(
             FailureKind::Authentication,
             "This ChatGPT account is signed out. Continue with ChatGPT again.",
         )
     })?;
-    if !tokens.plan_enabled() {
+    if !old.plan_enabled() {
         return Err(failure(
             FailureKind::Permission,
             "ChatGPT plan usage is not enabled. Continue with ChatGPT again and grant plan access.",
         ));
     }
-    if tokens.expires_at > now().saturating_add(60) {
-        return Ok(tokens.access_token.clone());
+    if old.expires_at > now().saturating_add(60) {
+        return Ok(old.access_token.clone());
     }
-    let refresh = tokens.refresh_token.as_deref().ok_or_else(|| {
+    let refresh = old.refresh_token.as_deref().ok_or_else(|| {
         failure(
             FailureKind::Authentication,
             "This ChatGPT session cannot renew. Continue with ChatGPT again.",
         )
     })?;
-    // The server rotates the refresh token on use, so every network step that can fail
-    // runs before the exchange; afterwards only local checks stand between it and the save.
-    let keys = identity_keys(connections)
-        .await
-        .map_err(|error| error.during(Operation::IdentityVerification))?;
-    let response = match token_request(
-        connections,
-        &[
-            ("grant_type", "refresh_token"),
-            ("client_id", &account.client_id),
-            ("refresh_token", refresh),
-            ("resource", RESOURCE),
-        ],
-    )
-    .await
-    {
-        Ok(response) => response,
+    let mut exchanged = false;
+    let result = crate::network::bounded(async {
+        // Fetch verification keys before spending the rotating refresh token.
+        let keys = identity_keys(connections)
+            .await
+            .map_err(|error| error.during(Operation::IdentityVerification))?;
+        let response = token_request(
+            connections,
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", &account.client_id),
+                ("refresh_token", refresh),
+                ("resource", RESOURCE),
+            ],
+        )
+        .await?;
+        exchanged = true;
+        if response.refresh_token.is_none() {
+            return Err(failure(
+                FailureKind::Authentication,
+                "ChatGPT did not return its replacement refresh token. Sign in again.",
+            ));
+        }
+        if let Some(id_token) = &response.id_token {
+            let identity = verify_identity(
+                id_token,
+                &account.client_id,
+                &Nonce::new(old.nonce.clone()),
+                NoncePolicy::Refresh,
+                keys,
+            )
+            .map_err(|error| error.during(Operation::IdentityVerification))?;
+            if identity.subject != account.subject {
+                return Err(failure(
+                    FailureKind::Authentication,
+                    "ChatGPT token renewal changed account identity. Sign in again.",
+                ));
+            }
+        }
+
+        response.into_tokens(old.nonce.clone(), Some(old))
+    })
+    .await;
+    let _guard = connections.inner.credentials.lock().await;
+    let mut saved = credentials::load(&connections.inner.vault).await?;
+    let current = saved
+        .accounts
+        .iter_mut()
+        .find(|current| current.client_id == account_id)
+        .filter(|current| {
+            current.tokens.as_ref().is_some_and(|tokens| {
+                tokens.refresh_token == old.refresh_token && tokens.access_token == old.access_token
+            })
+        });
+    let Some(current) = current else {
+        return Err(failure(
+            FailureKind::Interrupted,
+            "The ChatGPT connection changed during renewal. Try again with the selected account.",
+        ));
+    };
+    let tokens = match result {
+        Ok(tokens) => tokens,
         Err(error) => {
-            if error
-                .diagnostic()
-                .provider_code
-                .is_some_and(ProviderCode::ends_session)
+            if exchanged
+                || (error.kind() == FailureKind::MalformedResponse
+                    && error.diagnostic().operation == Some(Operation::TokenExchange))
+                || error
+                    .diagnostic()
+                    .provider_code
+                    .is_some_and(ProviderCode::ends_session)
             {
-                account.tokens = None;
+                current.tokens = None;
                 credentials::save(&connections.inner.vault, saved).await?;
             }
 
             return Err(error);
         }
     };
-    if response.refresh_token.is_none() {
-        return Err(failure(
-            FailureKind::Authentication,
-            "ChatGPT did not return its replacement refresh token. Sign in again.",
-        ));
-    }
-    if let Some(id_token) = &response.id_token {
-        let identity = verify_identity(
-            id_token,
-            &account.client_id,
-            &Nonce::new(tokens.nonce.clone()),
-            NoncePolicy::Refresh,
-            keys,
-        )
-        .map_err(|error| error.during(Operation::IdentityVerification))?;
-        if identity.subject != account.subject {
-            return Err(failure(
-                FailureKind::Authentication,
-                "ChatGPT token renewal changed account identity. Sign in again.",
-            ));
-        }
-    }
-    let tokens = response.into_tokens(tokens.nonce.clone(), Some(tokens))?;
     let token = tokens.access_token.clone();
     let permitted = tokens.plan_enabled();
-    account.tokens = Some(tokens);
-    credentials::save(&connections.inner.vault, saved).await?;
+    current.tokens = Some(tokens);
+    if let Err(error) = credentials::save(&connections.inner.vault, saved).await {
+        tracing::warn!(diagnostic = ?error.diagnostic(), "renewed credentials could not be saved");
+    }
     if !permitted {
         return Err(failure(
             FailureKind::Permission,
@@ -835,18 +861,17 @@ async fn load_models(
 pub(crate) async fn disconnect(connections: &Connections) -> Result<(), BackendError> {
     let guard = connections.inner.credentials.lock().await;
     let mut saved = credentials::load(&connections.inner.vault).await?;
-    let Some(account) = saved
+    let Some(index) = saved
         .accounts
-        .iter_mut()
-        .find(|account| Some(&account.client_id) == saved.active_client_id.as_ref())
+        .iter()
+        .position(|account| Some(&account.client_id) == saved.active_client_id.as_ref())
     else {
         return Ok(());
     };
-    let client_id = account.client_id.clone();
-    let refresh_token = account
-        .tokens
-        .take()
-        .and_then(|tokens| tokens.refresh_token);
+    let account = saved.accounts.remove(index);
+    saved.active_client_id = None;
+    let client_id = account.client_id;
+    let refresh_token = account.tokens.and_then(|tokens| tokens.refresh_token);
     credentials::save(&connections.inner.vault, saved).await?;
     drop(guard);
 
@@ -854,7 +879,7 @@ pub(crate) async fn disconnect(connections: &Connections) -> Result<(), BackendE
         return Ok(());
     };
 
-    revoke(connections, &client_id, &refresh_token).await.map_err(|_| {
+    crate::network::bounded(revoke(connections, &client_id, &refresh_token)).await.map_err(|_| {
         failure(FailureKind::Other, "Signed out locally. Remote revocation was not confirmed; disconnect Halfstep in ChatGPT Settings to end remote access.")
             .during(Operation::Revocation)
     })
@@ -1113,6 +1138,7 @@ mod tests {
             .query_pairs()
             .collect::<std::collections::HashMap<_, _>>();
 
+        assert!(!query.contains_key("id_token_hint"));
         assert_eq!(query["client_id"], "issued-client");
         assert_eq!(query["prompt"], "consent");
         assert_eq!(query["resource"], RESOURCE);
@@ -1273,6 +1299,126 @@ mod tests {
                 "token_type": "Bearer"
             }),
         )
+    }
+
+    #[tokio::test]
+    async fn concurrent_expired_accesses_exchange_once() {
+        let server = identity_server(true, rotation("subject-account-a")).await;
+        let (connections, _) = expired_account(&server).await;
+        let (first, second) = tokio::join!(
+            access_token(&connections, "account-a"),
+            access_token(&connections, "account-a")
+        );
+
+        assert_eq!(first.unwrap(), "access-new");
+        assert_eq!(second.unwrap(), "access-new");
+        assert_eq!(
+            server
+                .token_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rotated_access_token_is_usable_when_the_vault_write_fails() {
+        struct Unwritable(credentials::Credentials);
+        impl credentials::Vault for Unwritable {
+            fn load(&self) -> Result<credentials::Credentials, BackendError> {
+                Ok(self.0.clone())
+            }
+            fn save(&self, _: &credentials::Credentials) -> Result<(), BackendError> {
+                Err(failure(FailureKind::Credentials, "test save failure"))
+            }
+        }
+        let server = identity_server(true, rotation("subject-account-a")).await;
+        let (_, vault) = expired_account(&server).await;
+        let connections =
+            Connections::with_vault(Arc::new(Unwritable(vault.0.lock().unwrap().clone())))
+                .unwrap()
+                .with_auth_origin(server.origin);
+
+        assert_eq!(
+            access_token(&connections, "account-a").await.unwrap(),
+            "access-new"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_token_type_after_rotation_clears_the_spent_session() {
+        let mut token = rotation("subject-account-a");
+        token.1.as_object_mut().unwrap().remove("token_type");
+        let server = identity_server(true, token).await;
+        let (connections, vault) = expired_account(&server).await;
+
+        assert!(access_token(&connections, "account-a").await.is_err());
+        assert!(saved_tokens(&vault).is_none());
+    }
+
+    #[tokio::test]
+    async fn callback_ignores_unrelated_requests_until_matching_state_arrives() {
+        let connections = Connections::with_vault(Arc::new(MemoryVault::default())).unwrap();
+        let login = begin(&connections, LoginChoice::New).await.unwrap();
+        let address = login.listener.local_addr().unwrap();
+        let valid = format!(
+            "GET /auth/callback?state={}&code=valid&client_id=issued HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            login.state.secret()
+        );
+        let task = tokio::spawn(async move { login.callback().await });
+        for (request, status) in [
+            ("GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n".to_owned(), "400"),
+            ("GET /auth/callback?state=wrong&code=bad&client_id=issued HTTP/1.1\r\nHost: localhost\r\n\r\n".to_owned(), "400"),
+            (valid, "200"),
+        ] {
+            let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
+        }
+
+        assert_eq!(task.await.unwrap().unwrap().code, "valid");
+    }
+
+    #[tokio::test]
+    async fn renewal_does_not_hold_the_vault_lock_during_network_io() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = IdentityServer {
+            origin: format!("http://{}", listener.local_addr().unwrap()),
+            token_requests: Arc::default(),
+        };
+        let (connections, _) = expired_account(&server).await;
+        let owner = connections.clone();
+        let task = tokio::spawn(async move { access_token(&owner, "account-a").await });
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+
+        assert!(connections.inner.credentials.try_lock().is_ok());
+        socket
+            .write_all(b"HTTP/1.1 503 Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn sign_out_removes_account_identity_but_keeps_the_documented_host_identifier() {
+        let mut account = saved_account("account-a", vec![PLAN_SCOPE.into()]);
+        account.tokens.as_mut().unwrap().refresh_token = None;
+        account.email = Some("private@example.invalid".into());
+        let vault = Arc::new(MemoryVault(std::sync::Mutex::new(Credentials {
+            active_client_id: Some("account-a".into()),
+            host_id: Some("stable-host".into()),
+            accounts: vec![account],
+            ..Credentials::default()
+        })));
+        let connections = Connections::with_vault(vault.clone()).unwrap();
+        disconnect(&connections).await.unwrap();
+        let saved = vault.0.lock().unwrap();
+
+        assert!(saved.accounts.is_empty());
+        assert_eq!(saved.active_client_id, None);
+        assert_eq!(saved.host_id.as_deref(), Some("stable-host"));
     }
 
     async fn resource_server(
@@ -1447,10 +1593,9 @@ mod tests {
             let (connections, vault) = expired_account(&server).await;
 
             assert!(access_token(&connections, "account-a").await.is_err());
-            assert_eq!(
-                saved_tokens(&vault).unwrap().refresh_token.as_deref(),
-                Some("refresh-account-a"),
-                "a rejected answer keeps the saved session"
+            assert!(
+                saved_tokens(&vault).is_none(),
+                "a successful exchange has spent the old refresh token"
             );
         }
     }
