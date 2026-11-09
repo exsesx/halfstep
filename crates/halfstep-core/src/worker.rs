@@ -65,8 +65,9 @@ enum Command {
     Shutdown(Reply<()>),
     Close(Reply<()>),
     Provider(RunId, ProviderUpdate),
-    /// A title request finished; `None` means the model wrote nothing usable.
-    Titled(SessionId, Result<Option<String>, BackendError>),
+    /// The title request with this identity finished; `None` means the model wrote
+    /// nothing usable.
+    Titled(SessionId, RunId, Result<Option<String>, BackendError>),
 }
 
 /// Which pending inputs the next run answers together.
@@ -595,6 +596,8 @@ impl ActiveRun {
 
 /// A title request in flight for one conversation.
 struct Titling {
+    /// Matches the result to this request, so a canceled one cannot answer a later one.
+    request: RunId,
     /// Dropping the conversation aborts it.
     task: JoinHandle<()>,
     /// Explicit regenerations answered when it finishes.
@@ -811,7 +814,7 @@ impl Worker {
                     Err(error) => respond(reply, Err(error)),
                 },
                 Command::Rename(id, title, reply) => respond(reply, self.rename(id, &title)),
-                Command::Titled(id, result) => self.titled(id, result),
+                Command::Titled(id, request, result) => self.titled(id, request, result),
                 Command::Shutdown(reply) => {
                     match self.stop_active().and_then(|()| self.save_all_unsaved()) {
                         Ok(()) => {
@@ -1998,6 +2001,7 @@ impl Worker {
         };
 
         let id = session.id;
+        let request_id = request.run_id;
         let backend = self.backend.clone();
         let commands = self.commands.clone();
         let task = self.runtime.spawn(async move {
@@ -2005,12 +2009,13 @@ impl Worker {
                 Ok(stream) => title::read_title(stream).await,
                 Err(error) => Err(error),
             };
-            let _ = commands.send(Command::Titled(id, result)).await;
+            let _ = commands.send(Command::Titled(id, request_id, result)).await;
         });
 
         self.titles.insert(
             id,
             Titling {
+                request: request_id,
                 task,
                 waiting: waiting.into_iter().collect(),
             },
@@ -2020,8 +2025,22 @@ impl Worker {
     /// Saves a finished title request's title and answers everyone waiting for it.
     ///
     /// A failure keeps the current title; only an explicit regeneration reports it.
-    fn titled(&mut self, id: SessionId, result: Result<Option<String>, BackendError>) {
-        // A conversation deleted meanwhile already answered its waiters.
+    fn titled(
+        &mut self,
+        id: SessionId,
+        request: RunId,
+        result: Result<Option<String>, BackendError>,
+    ) {
+        // A conversation deleted or renamed meanwhile already answered its waiters,
+        // and a later request may have taken this one's place.
+        if self
+            .titles
+            .get(&id)
+            .is_none_or(|titling| titling.request != request)
+        {
+            return;
+        }
+
         let Some(titling) = self.titles.remove(&id) else {
             return;
         };
@@ -2558,6 +2577,81 @@ mod tests {
             released,
             "canceling open after readiness must close the command channel and drop its blocking worker"
         );
+    }
+
+    struct TitleBackend;
+
+    impl Backend for TitleBackend {
+        fn stream(&self, _request: ChatRequest) -> BackendFuture<'_> {
+            Box::pin(async { Ok(Box::pin(futures_util::stream::pending()) as ChatStream) })
+        }
+
+        fn title_model(&self, chat: &ModelSelection) -> Option<ModelSelection> {
+            Some(chat.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_canceled_title_request_cannot_answer_a_later_one() {
+        let engine = ChatEngine::open(":memory:", Arc::new(TitleBackend), &Handle::current())
+            .await
+            .expect("open in-memory fixture");
+        let session = engine
+            .create_session("Stale title".to_owned())
+            .await
+            .expect("create");
+        let selection = ModelSelection {
+            provider: Provider::OpenAi,
+            model: "fixture".to_owned(),
+            account_id: None,
+            display_name: None,
+        };
+        engine
+            .submit(
+                session.id,
+                "Plan a trip".to_owned(),
+                InputMode::Queue,
+                selection,
+            )
+            .await
+            .expect("submit");
+        let before = engine.session(session.id).await.expect("load");
+        let (reply, regenerated) = async_channel::bounded(1);
+        engine
+            .inner
+            .commands
+            .send(Command::RegenerateTitle(session.id, reply))
+            .await
+            .expect("ask for a title");
+
+        engine
+            .inner
+            .commands
+            .send(Command::Titled(
+                session.id,
+                RunId::new(),
+                Ok(Some("Stale title".to_owned())),
+            ))
+            .await
+            .expect("inject a result from a canceled request");
+        let after = engine.session(session.id).await.expect("barrier");
+
+        assert_eq!(after.title, before.title);
+        assert!(
+            regenerated.is_empty(),
+            "the live request is still waited for"
+        );
+        let renamed = engine
+            .rename_session(session.id, "Trip".to_owned())
+            .await
+            .expect("rename");
+        let answered = regenerated
+            .recv()
+            .await
+            .expect("answered")
+            .expect("renamed");
+        assert_eq!(answered.title, renamed.title);
+        engine.shutdown().await.expect("shutdown");
     }
 
     #[tokio::test]
