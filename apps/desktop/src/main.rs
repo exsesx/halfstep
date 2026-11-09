@@ -2958,7 +2958,10 @@ fn main() {
             return;
         }
         Err(error) => {
-            eprintln!("Could not establish the Halfstep application instance: {error}");
+            tracing::error!(target: "halfstep::diagnostics", os_error = error.raw_os_error(), "instance lock failed");
+            halfstep_macos::show_startup_error(
+                "Halfstep could not access its application data. Check that your home folder is available and writable, then try again.",
+            );
 
             return;
         }
@@ -2970,7 +2973,10 @@ fn main() {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("Could not start Halfstep's background runtime: {error}");
+            tracing::error!(target: "halfstep::diagnostics", os_error = error.raw_os_error(), "background runtime startup failed");
+            halfstep_macos::show_startup_error(
+                "Halfstep could not start its background tasks. Close other applications and try again, or restart your Mac.",
+            );
 
             return;
         }
@@ -2979,8 +2985,11 @@ fn main() {
         let _entered = runtime.enter();
         match Connections::new() {
             Ok(connections) => connections,
-            Err(error) => {
-                eprintln!("Could not prepare Halfstep connections: {error}");
+            Err(_) => {
+                tracing::error!(target: "halfstep::diagnostics", "provider connections startup failed");
+                halfstep_macos::show_startup_error(
+                    "Halfstep could not prepare its provider connections. Quit and try again. If the problem continues, reinstall Halfstep.",
+                );
 
                 return;
             }
@@ -3081,8 +3090,11 @@ fn main() {
                 }
                 cx.set_global(Desktop(view));
             }
-            Err(error) => {
-                eprintln!("Could not open Halfstep: {error}");
+            Err(_) => {
+                tracing::error!(target: "halfstep::diagnostics", "main window startup failed");
+                halfstep_macos::show_startup_error(
+                    "Halfstep could not open its panel. Quit and try again, or restart your Mac.",
+                );
                 cx.quit();
             }
         }

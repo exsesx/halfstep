@@ -3,6 +3,7 @@ use std::{
     fs::{self, File, TryLockError},
     io,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use objc2_foundation::{NSDistributedNotificationCenter, NSString, ns_string};
@@ -22,7 +23,8 @@ pub struct InstanceGuard {
 impl InstanceGuard {
     /// Attempts to become the primary app instance using the user's Halfstep data directory.
     ///
-    /// `Some` holds the exclusive lock. `None` means an existing instance owns it;
+    /// Retries for up to two seconds so a terminating instance can release its lock.
+    /// `Some` holds the exclusive lock. `None` means an existing instance still owns it;
     /// request that instance to open, then exit without initializing application state.
     /// This covers both packaged launches and `cargo run` without a bundle identifier.
     ///
@@ -36,7 +38,24 @@ impl InstanceGuard {
         })?;
         let directory = PathBuf::from(home).join("Library/Application Support/Halfstep");
 
-        Self::try_acquire(&directory)
+        Self::acquire_with_retry(&directory, Duration::from_secs(2))
+    }
+
+    fn acquire_with_retry(directory: &Path, wait: Duration) -> io::Result<Option<Self>> {
+        let deadline = Instant::now() + wait;
+
+        loop {
+            if let Some(guard) = Self::try_acquire(directory)? {
+                return Ok(Some(guard));
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
     }
 
     fn try_acquire(directory: &Path) -> io::Result<Option<Self>> {
@@ -147,5 +166,40 @@ mod tests {
             "unusable storage must stop startup with an error"
         );
         fs::remove_file(directory).expect("remove test file");
+    }
+
+    #[test]
+    fn retry_acquires_after_a_terminating_instance_releases_its_lock() {
+        let directory = test_directory();
+        let primary = InstanceGuard::try_acquire(&directory)
+            .expect("open primary lock")
+            .expect("first instance acquires lock");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(75));
+            drop(primary);
+        });
+
+        let next = InstanceGuard::acquire_with_retry(&directory, Duration::from_secs(2))
+            .expect("retry lock")
+            .expect("acquire released lock");
+
+        release.join().expect("release thread");
+        drop(next);
+        fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn retry_defers_to_an_instance_that_keeps_running() {
+        let directory = test_directory();
+        let primary = InstanceGuard::try_acquire(&directory)
+            .expect("open primary lock")
+            .expect("first instance acquires lock");
+
+        let next = InstanceGuard::acquire_with_retry(&directory, Duration::from_millis(75))
+            .expect("retry lock");
+
+        assert!(next.is_none());
+        drop(primary);
+        fs::remove_dir_all(directory).expect("remove test directory");
     }
 }

@@ -77,6 +77,9 @@ mod clock;
 mod instance;
 
 #[cfg(target_os = "macos")]
+mod startup;
+
+#[cfg(target_os = "macos")]
 mod screen_capture;
 
 #[cfg(target_os = "macos")]
@@ -104,6 +107,9 @@ pub use clock::{LocalTime, local_time, uses_24_hour_clock};
 
 #[cfg(target_os = "macos")]
 pub use instance::{InstanceGuard, request_existing_instance_open};
+
+#[cfg(target_os = "macos")]
+pub use startup::show_startup_error;
 
 #[cfg(target_os = "macos")]
 pub use shell::{
