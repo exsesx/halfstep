@@ -219,6 +219,8 @@ impl ChatView {
 
         Some(
             v_flex()
+                .id("screen-permission")
+                .role(gpui_kit::Role::Status)
                 .mx(metrics.spacing(16.))
                 .mb(metrics.spacing(8.))
                 .p(metrics.spacing(10.))

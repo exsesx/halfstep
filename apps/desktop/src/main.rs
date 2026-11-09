@@ -2874,6 +2874,8 @@ impl Render for Halfstep {
                 |this, error| {
                     this.child(
                         v_flex()
+                            .id("quit-error")
+                            .role(gpui_kit::Role::Alert)
                             .items_start()
                             .gap(metrics.spacing(8.))
                             .px(metrics.spacing(16.))
@@ -2922,6 +2924,8 @@ impl Render for Halfstep {
                 |this, error| {
                     this.child(
                         h_flex()
+                            .id("panel-error")
+                            .role(gpui_kit::Role::Alert)
                             .items_start()
                             .gap(metrics.spacing(8.))
                             .px(metrics.spacing(16.))
