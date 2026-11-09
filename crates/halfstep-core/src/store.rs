@@ -1,7 +1,9 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::types::Type;
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+};
 use serde::Serialize;
 
 use crate::journal::{JournalEvent, OutputDelta, Redaction, WITHDRAWN};
@@ -94,6 +96,26 @@ const SCHEMA_V9: &str = "DELETE FROM events WHERE json_extract(payload, '$.kind'
 
 pub(crate) struct Store {
     connection: Connection,
+    path: PathBuf,
+}
+
+/// Exports one conversation over its own read-only connection, so a large export does
+/// not hold up the worker. WAL readers see the last commit before their first read.
+pub(crate) struct Exporter {
+    path: PathBuf,
+}
+
+impl Exporter {
+    pub(crate) fn export(self, id: SessionId) -> Result<String, ChatError> {
+        let mut connection = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        // One read transaction keeps the snapshot, journal, and images consistent.
+        let transaction = connection.transaction()?;
+
+        export(&transaction, id)
+    }
 }
 
 #[derive(Serialize)]
@@ -164,7 +186,10 @@ impl Store {
             migrate(&mut connection)?;
         }
 
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            path: path.to_owned(),
+        })
     }
 
     /// Closes the connection and reports a close failure instead of ignoring it on drop.
@@ -175,45 +200,7 @@ impl Store {
     }
 
     pub(crate) fn load(&self, id: SessionId) -> Result<SessionSnapshot, ChatError> {
-        let json: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT snapshot FROM snapshots WHERE session_id = ?1",
-                [id.to_string()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let json = json.ok_or(ChatError::NotFound(id))?;
-        let mut session: SessionSnapshot = serde_json::from_str(&json)?;
-        self.replay_output(&mut session)?;
-
-        Ok(session)
-    }
-
-    /// Appends output deltas journaled after the snapshot's watermark, in journal order.
-    fn replay_output(&self, session: &mut SessionSnapshot) -> Result<(), ChatError> {
-        let mut statement = self.connection.prepare(
-            "SELECT payload FROM events WHERE session_id = ?1 AND sequence >
-             (SELECT projected_sequence FROM sessions WHERE id = ?1) ORDER BY sequence ASC",
-        )?;
-        let rows = statement.query_map([session.id.to_string()], |row| row.get::<_, String>(0))?;
-
-        for row in rows {
-            let payload = row?;
-            let delta: OutputDelta<'_> = serde_json::from_str(&payload)?;
-            let message = session
-                .messages
-                .iter_mut()
-                .find(|message| {
-                    message.role == Role::Assistant && message.run_id == Some(delta.run_id)
-                })
-                .ok_or(ChatError::Inconsistent(
-                    "journaled output has no assistant message",
-                ))?;
-            message.content.push_str(&delta.text);
-        }
-
-        Ok(())
+        load(&self.connection, id)
     }
 
     pub(crate) fn list(&self) -> Result<Vec<SessionSummary>, ChatError> {
@@ -334,21 +321,7 @@ impl Store {
     }
 
     pub(crate) fn image(&self, session: SessionId, id: ImageId) -> Result<ImageInput, ChatError> {
-        self.connection
-            .query_row(
-                "SELECT mime_type, data FROM images WHERE session_id = ?1 AND id = ?2",
-                params![session.to_string(), id.to_string()],
-                |row| {
-                    Ok(ImageInput {
-                        mime_type: row.get(0)?,
-                        data: row.get(1)?,
-                        name: None,
-                        pages: None,
-                    })
-                },
-            )
-            .optional()?
-            .ok_or(ChatError::ImageNotFound(id))
+        image(&self.connection, session, id)
     }
 
     /// Journals newly streamed text for a running attempt without rewriting its snapshot.
@@ -382,33 +355,109 @@ impl Store {
         Ok(())
     }
 
+    /// Exports over this connection, for an in-memory store that a second connection
+    /// could not open.
+    #[cfg(test)]
     pub(crate) fn export(&self, id: SessionId) -> Result<String, ChatError> {
-        let session = self.load(id)?;
-        let mut statement = self
-            .connection
-            .prepare("SELECT payload FROM events WHERE session_id = ?1 ORDER BY sequence ASC")?;
-        let rows = statement.query_map([id.to_string()], |row| row.get::<_, String>(0))?;
-        let mut journal = Vec::new();
-
-        for row in rows {
-            journal.push(serde_json::from_str(&row?)?);
-        }
-
-        let mut images = Vec::new();
-
-        for message in &session.messages {
-            for attachment in &message.images {
-                images.push(ExportImage::new(attachment, self.image(id, attachment.id)?));
-            }
-        }
-
-        Ok(serde_json::to_string_pretty(&Export {
-            schema_version: EXPORT_VERSION,
-            session,
-            journal,
-            images,
-        })?)
+        export(&self.connection, id)
     }
+
+    pub(crate) fn exporter(&self) -> Exporter {
+        Exporter {
+            path: self.path.clone(),
+        }
+    }
+}
+
+fn load(connection: &Connection, id: SessionId) -> Result<SessionSnapshot, ChatError> {
+    let json: Option<String> = connection
+        .query_row(
+            "SELECT snapshot FROM snapshots WHERE session_id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let json = json.ok_or(ChatError::NotFound(id))?;
+    let mut session: SessionSnapshot = serde_json::from_str(&json)?;
+    replay_output(connection, &mut session)?;
+
+    Ok(session)
+}
+
+/// Appends output deltas journaled after the snapshot's watermark, in journal order.
+fn replay_output(connection: &Connection, session: &mut SessionSnapshot) -> Result<(), ChatError> {
+    let mut statement = connection.prepare(
+        "SELECT payload FROM events WHERE session_id = ?1 AND sequence >
+         (SELECT projected_sequence FROM sessions WHERE id = ?1) ORDER BY sequence ASC",
+    )?;
+    let rows = statement.query_map([session.id.to_string()], |row| row.get::<_, String>(0))?;
+
+    for row in rows {
+        let payload = row?;
+        let delta: OutputDelta<'_> = serde_json::from_str(&payload)?;
+        let message = session
+            .messages
+            .iter_mut()
+            .find(|message| message.role == Role::Assistant && message.run_id == Some(delta.run_id))
+            .ok_or(ChatError::Inconsistent(
+                "journaled output has no assistant message",
+            ))?;
+        message.content.push_str(&delta.text);
+    }
+
+    Ok(())
+}
+
+fn image(
+    connection: &Connection,
+    session: SessionId,
+    id: ImageId,
+) -> Result<ImageInput, ChatError> {
+    connection
+        .query_row(
+            "SELECT mime_type, data FROM images WHERE session_id = ?1 AND id = ?2",
+            params![session.to_string(), id.to_string()],
+            |row| {
+                Ok(ImageInput {
+                    mime_type: row.get(0)?,
+                    data: row.get(1)?,
+                    name: None,
+                    pages: None,
+                })
+            },
+        )
+        .optional()?
+        .ok_or(ChatError::ImageNotFound(id))
+}
+
+fn export(connection: &Connection, id: SessionId) -> Result<String, ChatError> {
+    let session = load(connection, id)?;
+    let mut statement = connection
+        .prepare("SELECT payload FROM events WHERE session_id = ?1 ORDER BY sequence ASC")?;
+    let rows = statement.query_map([id.to_string()], |row| row.get::<_, String>(0))?;
+    let mut journal = Vec::new();
+
+    for row in rows {
+        journal.push(serde_json::from_str(&row?)?);
+    }
+
+    let mut images = Vec::new();
+
+    for message in &session.messages {
+        for attachment in &message.images {
+            images.push(ExportImage::new(
+                attachment,
+                image(connection, id, attachment.id)?,
+            ));
+        }
+    }
+
+    Ok(serde_json::to_string_pretty(&Export {
+        schema_version: EXPORT_VERSION,
+        session,
+        journal,
+        images,
+    })?)
 }
 
 /// Upserts the picker columns, journals `event`, moves the watermark past it, since

@@ -799,11 +799,14 @@ impl Worker {
                     respond(reply, result);
                 }
                 Command::Export(id, reply) => {
-                    let result = self
-                        .checkpoint()
-                        .and_then(|()| self.save_unsaved(id))
-                        .and_then(|()| self.store.export(id));
-                    respond(reply, result);
+                    match self.checkpoint().and_then(|()| self.save_unsaved(id)) {
+                        Ok(()) => {
+                            let exporter = self.store.exporter();
+                            self.runtime
+                                .spawn_blocking(move || respond(reply, exporter.export(id)));
+                        }
+                        Err(error) => respond(reply, Err(error)),
+                    }
                 }
                 Command::Subscribe(reply) => {
                     let (sender, receiver) = async_channel::bounded(SUBSCRIBER_BACKLOG);

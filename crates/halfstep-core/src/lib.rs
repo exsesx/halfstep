@@ -126,7 +126,7 @@
 //! Recovery visits only conversations with pending inputs or unprojected output, marks
 //! running attempts interrupted, keeps partial text, and pauses. Nothing restarts
 //! without an explicit Resume. Export is versioned JSON with the snapshot, journal, and
-//! encoded images. Delete removes a conversation's rows through a foreign-key cascade;
+//! encoded images, read over its own connection so it holds up no other command. Delete removes a conversation's rows through a foreign-key cascade;
 //! it does not touch saved exports or wipe the disk. Credentials never enter this
 //! database.
 
