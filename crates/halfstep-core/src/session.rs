@@ -475,6 +475,12 @@ pub enum ChatError {
         "conversation images exceed the encoded-image context limit ({bytes}/{budget} bytes); start a new conversation, existing images remain saved"
     )]
     ImageContextLimit { bytes: usize, budget: usize },
+    /// Attachments sent together that one request could never carry, whatever
+    /// earlier history is summarized.
+    #[error(
+        "attachments sent together total {bytes} bytes, over the {maximum}-byte limit for one request; send fewer or smaller files at a time"
+    )]
+    AttachmentsTooLarge { bytes: usize, maximum: usize },
     #[error("choose a model in Providers before sending")]
     EmptyModel,
     #[error("message is not part of this conversation")]

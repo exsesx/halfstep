@@ -16,10 +16,11 @@ use crate::title::{self, conversation_title};
 use crate::{
     AcceptedInput, Backend, BackendError, ChatError, ChatRequest, Compaction,
     DEFAULT_CONTEXT_TOKENS, DEFAULT_TITLE, EngineConfig, EngineEvent, Failure, FailureKind,
-    ImageAttachment, ImageId, ImageInput, InputMode, MAX_INSTRUCTIONS_BYTES, Message, MessageId,
-    MessageStatus, ModelSelection, Operation, PendingInput, ProviderError, RequestPurpose, Role,
-    Run, RunId, RunStatus, SessionId, SessionSnapshot, SessionSummary, Speed, StreamEvent,
-    WebAccess, WebActivity, WebSource, WorkingState, WorkingStateKind, context_budget_bytes,
+    ImageAttachment, ImageId, ImageInput, InputMode, MAX_CONTEXT_IMAGE_BYTES,
+    MAX_INSTRUCTIONS_BYTES, Message, MessageId, MessageStatus, ModelSelection, Operation,
+    PendingInput, ProviderError, RequestPurpose, Role, Run, RunId, RunStatus, SessionId,
+    SessionSnapshot, SessionSummary, Speed, StreamEvent, WebAccess, WebActivity, WebSource,
+    WorkingState, WorkingStateKind, context_budget_bytes,
 };
 
 /// Bounds commands and provider deltas without blocking the UI thread.
@@ -1478,6 +1479,19 @@ impl Worker {
             return Ok(());
         }
 
+        // Summarizing history cannot make room for what the batch itself carries.
+        let attachments = context::attachment_bytes(&session, &inputs);
+
+        if attachments > MAX_CONTEXT_IMAGE_BYTES {
+            return self.block(
+                session,
+                &ChatError::AttachmentsTooLarge {
+                    bytes: attachments,
+                    maximum: MAX_CONTEXT_IMAGE_BYTES,
+                },
+            );
+        }
+
         let budget = self.context_budget(&session.pending[0].selection);
         let plan = context::plan(&session, &inputs, &self.instructions);
 
@@ -1485,27 +1499,14 @@ impl Worker {
             return self.start_compaction(session, prepared, budget, batch);
         }
 
-        let pending = &session.pending[0];
         let (messages, manifest) = match plan.materialize(&self.store, &session, budget) {
             Ok(context) => context,
             Err(error @ (ChatError::ContextLimit { .. } | ChatError::ImageContextLimit { .. })) => {
-                let failure = Failure::local(FailureKind::ContextLimit);
-                failure.emit_diagnostic();
-                session.paused = true;
-                session.last_error = Some(error.to_string());
-                session.last_failure = Some(failure);
-                self.commit(
-                    &session,
-                    JournalEvent::ContextBlocked {
-                        error: error.to_string(),
-                        failure,
-                    },
-                )?;
-
-                return Ok(());
+                return self.block(session, &error);
             }
             Err(error) => return Err(error),
         };
+        let pending = &session.pending[0];
         let run_id = RunId::new();
         let assistant_id = MessageId::new();
         let selection = pending.selection.clone();
@@ -1563,6 +1564,23 @@ impl Worker {
         });
 
         Ok(())
+    }
+
+    /// Pauses a queue whose next request cannot fit, keeping its inputs queued.
+    fn block(&mut self, mut session: SessionSnapshot, error: &ChatError) -> Result<(), ChatError> {
+        let failure = Failure::local(FailureKind::ContextLimit);
+        failure.emit_diagnostic();
+        session.paused = true;
+        session.last_error = Some(error.to_string());
+        session.last_failure = Some(failure);
+
+        self.commit(
+            &session,
+            JournalEvent::ContextBlocked {
+                error: error.to_string(),
+                failure,
+            },
+        )
     }
 
     /// Writes a summary of the oldest exchanges before answering `after`.

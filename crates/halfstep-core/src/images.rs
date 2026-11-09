@@ -109,6 +109,17 @@ pub(crate) fn validate(images: &[ImageInput]) -> Result<Vec<ImageAttachment>, Ch
         });
     }
 
+    let bytes = images.iter().fold(0usize, |total, image| {
+        total.saturating_add(image.data.len())
+    });
+
+    if bytes > MAX_CONTEXT_IMAGE_BYTES {
+        return Err(ChatError::AttachmentsTooLarge {
+            bytes,
+            maximum: MAX_CONTEXT_IMAGE_BYTES,
+        });
+    }
+
     images.iter().map(validate_image).collect()
 }
 

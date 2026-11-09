@@ -673,3 +673,92 @@ async fn a_withdrawn_queued_input_leaves_no_text_or_image_in_storage_or_export()
     );
     assert_eq!(recovered.pending.len(), 1, "only the kept question waits");
 }
+
+/// A PDF just over half the shared attachment budget, so two never fit one request.
+fn large_pdf() -> ImageInput {
+    let mut data = b"%PDF-1.7 ".to_vec();
+    data.resize(MAX_CONTEXT_IMAGE_BYTES / 2 + 1, b' ');
+
+    ImageInput {
+        mime_type: PDF_MIME_TYPE.into(),
+        data,
+        name: Some("large.pdf".into()),
+        pages: Some(1),
+    }
+}
+
+#[tokio::test]
+async fn a_message_whose_attachments_never_fit_one_request_is_refused() {
+    let database = TestDb::new();
+    let (backend, requests) = backend();
+    let engine = ChatEngine::open(&database.0, backend, &Handle::current())
+        .await
+        .unwrap();
+    let session = engine.create_session("Too large".into()).await.unwrap();
+
+    let refused = engine
+        .submit_with_images(
+            session.id,
+            "Compare these".into(),
+            InputMode::Queue,
+            selection(),
+            vec![large_pdf(), large_pdf()],
+        )
+        .await;
+
+    assert!(matches!(
+        refused,
+        Err(ChatError::AttachmentsTooLarge { maximum, .. }) if maximum == MAX_CONTEXT_IMAGE_BYTES
+    ));
+    let unchanged = engine.session(session.id).await.unwrap();
+    assert!(unchanged.messages.is_empty() && unchanged.pending.is_empty());
+    let stored: i64 = database
+        .connect()
+        .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stored, 0, "nothing that can never be sent is kept");
+    assert!(requests.is_empty());
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_steered_batch_too_large_to_send_pauses_without_advising_a_new_conversation() {
+    let database = TestDb::new();
+    let (backend, requests) = backend();
+    let engine = ChatEngine::open(&database.0, backend, &Handle::current())
+        .await
+        .unwrap();
+    let events = engine.subscribe().await.unwrap();
+    let session = engine.create_session("Steered".into()).await.unwrap();
+    engine
+        .submit_with_images(
+            session.id,
+            "First file".into(),
+            InputMode::Queue,
+            selection(),
+            vec![large_pdf()],
+        )
+        .await
+        .unwrap();
+    attempt(&requests).await;
+
+    engine
+        .submit_with_images(
+            session.id,
+            "Second file".into(),
+            InputMode::Steer,
+            selection(),
+            vec![large_pdf()],
+        )
+        .await
+        .unwrap();
+
+    let blocked = changed(&events, |snapshot| snapshot.last_error.is_some()).await;
+    assert!(blocked.paused);
+    assert_eq!(blocked.pending.len(), 2, "both inputs stay queued");
+    let error = blocked.last_error.unwrap();
+    assert!(error.contains("send fewer or smaller files"), "{error}");
+    assert!(!error.contains("new conversation"), "{error}");
+    assert!(requests.is_empty(), "nothing was sent");
+    engine.shutdown().await.unwrap();
+}

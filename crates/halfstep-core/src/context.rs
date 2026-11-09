@@ -423,6 +423,16 @@ fn unfinished_note(status: RunStatus) -> Option<&'static str> {
     }
 }
 
+/// Encoded attachment bytes the `inputs` themselves carry, apart from history.
+pub(crate) fn attachment_bytes(session: &SessionSnapshot, inputs: &[MessageId]) -> usize {
+    session
+        .messages
+        .iter()
+        .filter(|message| inputs.contains(&message.id))
+        .map(image_bytes)
+        .fold(0usize, usize::saturating_add)
+}
+
 fn image_bytes(message: &Message) -> usize {
     message
         .images
