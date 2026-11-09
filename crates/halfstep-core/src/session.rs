@@ -292,6 +292,27 @@ impl SessionSnapshot {
         self.is_pending(message) && !self.is_started(message)
     }
 
+    /// Appends text streamed into the reply `run` is writing, when that reply is `from`
+    /// bytes long, as [`EngineEvent::ReplyStreamed`] reports it. Text after a web step
+    /// also ends the step. Returns whether the text applied.
+    pub fn append_streamed(&mut self, run: RunId, from: usize, text: &str) -> bool {
+        let Some(message) = self
+            .messages
+            .iter_mut()
+            .rfind(|message| message.run_id == Some(run) && message.role == Role::Assistant)
+            .filter(|message| message.content.len() == from)
+        else {
+            return false;
+        };
+        message.content.push_str(text);
+
+        if let Some(run) = self.runs.iter_mut().rfind(|record| record.id == run) {
+            run.web_activity = None;
+        }
+
+        true
+    }
+
     /// Whether a reply or a summary of earlier exchanges is being written.
     #[must_use]
     pub fn is_running(&self) -> bool {
@@ -448,6 +469,16 @@ pub fn context_budget_bytes(window_tokens: usize, compact_at_percent: u8) -> usi
 )]
 pub enum EngineEvent {
     SessionChanged(SessionSnapshot),
+    /// Text a running reply streamed since the conversation's previous event. Apply it
+    /// to the latest snapshot with [`SessionSnapshot::append_streamed`]; when that
+    /// fails, an event was missed and the conversation should be loaded again.
+    ReplyStreamed {
+        session: SessionId,
+        run: RunId,
+        /// The reply's length in bytes before `text`.
+        from: usize,
+        text: String,
+    },
     SessionDeleted(SessionId),
     StorageFailed(String),
 }

@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+mod support;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -160,8 +162,8 @@ impl Fixture {
     async fn wait_for(&self, condition: impl Fn(&SessionSnapshot) -> bool) -> SessionSnapshot {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let EngineEvent::SessionChanged(session) =
-                    self.events.recv().await.expect("worker stays open")
+                if let Some(session) =
+                    support::follow(self.events.recv().await.expect("worker stays open"))
                     && session.id == self.session
                     && condition(&session)
                 {

@@ -27,6 +27,9 @@ use crate::{
 const COMMAND_CAPACITY: usize = 64;
 /// Persists partial output at most twice per second, plus every terminal transition.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(500);
+/// Streamed text is passed on at most this often, about the pace at which the app
+/// reveals it, so a fast stream costs one event per frame rather than per token.
+const STREAM_BATCH_INTERVAL: Duration = Duration::from_millis(33);
 
 type Reply<T> = Sender<Result<T, ChatError>>;
 
@@ -1849,11 +1852,17 @@ impl Worker {
                     )));
                 }
 
+                let from = message.content.len();
                 message.content.push_str(&delta);
                 // Text after a web step means the step is over.
                 active.run_mut().web_activity = None;
-                let snapshot = active.session.clone();
-                self.publish(EngineEvent::SessionChanged(snapshot));
+                let session = active.session.id;
+                self.publish(EngineEvent::ReplyStreamed {
+                    session,
+                    run: run_id,
+                    from,
+                    text: delta,
+                });
             }
             ProviderUpdate::Web(activity) => {
                 active.run_mut().web_activity = Some(activity);
@@ -2150,7 +2159,11 @@ impl Worker {
             let mut unread: Vec<EngineEvent> = std::iter::from_fn(|| receiver.try_recv().ok())
                 .filter(|older| !supersedes(&event, older))
                 .collect();
-            unread.push(event.clone());
+
+            if !absorbs(&mut unread, &event) {
+                unread.push(event.clone());
+            }
+
             let overflow = unread.len().saturating_sub(SUBSCRIBER_BACKLOG);
 
             unread
@@ -2167,13 +2180,57 @@ const SUBSCRIBER_BACKLOG: usize = 64;
 
 /// Whether `newer` makes `older` obsolete for a subscriber that has not read it yet.
 fn supersedes(newer: &EngineEvent, older: &EngineEvent) -> bool {
-    match (newer, older) {
-        (EngineEvent::SessionChanged(newer), EngineEvent::SessionChanged(older)) => {
-            newer.id == older.id
-        }
-        (EngineEvent::SessionDeleted(id), EngineEvent::SessionChanged(older)) => *id == older.id,
-        _ => false,
+    let older = match older {
+        EngineEvent::SessionChanged(older) => older.id,
+        EngineEvent::ReplyStreamed { session, .. } => *session,
+        EngineEvent::SessionDeleted(_) | EngineEvent::StorageFailed(_) => return false,
+    };
+
+    match newer {
+        EngineEvent::SessionChanged(newer) => newer.id == older,
+        EngineEvent::SessionDeleted(id) => *id == older,
+        EngineEvent::ReplyStreamed { .. } | EngineEvent::StorageFailed(_) => false,
     }
+}
+
+/// Folds streamed text into the unread event for the same conversation, so a
+/// subscriber that falls behind still has at most one event per conversation.
+/// Returns whether `event` was absorbed.
+fn absorbs(unread: &mut [EngineEvent], event: &EngineEvent) -> bool {
+    let EngineEvent::ReplyStreamed {
+        session,
+        run,
+        from,
+        text,
+    } = event
+    else {
+        return false;
+    };
+
+    for older in unread.iter_mut().rev() {
+        match older {
+            EngineEvent::SessionChanged(snapshot) if snapshot.id == *session => {
+                return snapshot.append_streamed(*run, *from, text);
+            }
+            EngineEvent::ReplyStreamed {
+                session: earlier,
+                run: earlier_run,
+                from: earlier_from,
+                text: earlier_text,
+            } if earlier == session => {
+                let continues = earlier_run == run && *earlier_from + earlier_text.len() == *from;
+
+                if continues {
+                    earlier_text.push_str(text);
+                }
+
+                return continues;
+            }
+            _ => {}
+        }
+    }
+
+    false
 }
 
 async fn stream(backend: Arc<dyn Backend>, request: ChatRequest, commands: Sender<Command>) {
@@ -2191,12 +2248,21 @@ async fn stream(backend: Arc<dyn Backend>, request: ChatRequest, commands: Sende
     };
     let mut timer = tokio::time::interval(CHECKPOINT_INTERVAL);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut batch = tokio::time::interval(STREAM_BATCH_INTERVAL);
+    batch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Text received since the last batch; every other update sends it first.
+    let mut text = String::new();
 
     loop {
         let update = tokio::select! {
-            _ = timer.tick() => ProviderUpdate::Checkpoint,
-            event = output.next() => match event {
-                Some(Ok(StreamEvent::TextDelta(delta))) => ProviderUpdate::Delta(delta),
+            _ = timer.tick() => Some(ProviderUpdate::Checkpoint),
+            _ = batch.tick(), if !text.is_empty() => None,
+            event = output.next() => Some(match event {
+                Some(Ok(StreamEvent::TextDelta(delta))) => {
+                    text.push_str(&delta);
+
+                    continue;
+                }
                 Some(Ok(StreamEvent::Web(activity))) => ProviderUpdate::Web(activity),
                 Some(Ok(StreamEvent::Cited(source))) => ProviderUpdate::Cited(source),
                 Some(Ok(StreamEvent::Completed { .. })) => ProviderUpdate::Complete,
@@ -2205,7 +2271,23 @@ async fn stream(backend: Arc<dyn Backend>, request: ChatRequest, commands: Sende
                     FailureKind::IncompleteResponse,
                     "The provider stream ended without a completion event.",
                 ).during(Operation::Inference)),
-            },
+            }),
+        };
+
+        if !text.is_empty() {
+            let delta = ProviderUpdate::Delta(std::mem::take(&mut text));
+
+            if commands
+                .send(Command::Provider(run_id, delta))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+
+        let Some(update) = update else {
+            continue;
         };
         let terminal = matches!(update, ProviderUpdate::Complete | ProviderUpdate::Failed(_));
 
@@ -2449,6 +2531,47 @@ mod tests {
                 EngineEvent::SessionChanged(finished),
             ]
         );
+    }
+
+    #[test]
+    fn streamed_text_folds_into_the_unread_event_it_continues() {
+        let run = RunId::new();
+        let mut streaming = SessionSnapshot::new("streaming".into(), 0);
+        streaming.messages.push(Message {
+            id: MessageId::new(),
+            role: Role::Assistant,
+            content: "Hel".into(),
+            status: MessageStatus::Streaming,
+            created_at_ms: 0,
+            run_id: Some(run),
+            images: Vec::new(),
+        });
+        let id = streaming.id;
+        let streamed = |from: usize, text: &str| EngineEvent::ReplyStreamed {
+            session: id,
+            run,
+            from,
+            text: text.into(),
+        };
+        let other = SessionSnapshot::new("other".into(), 0);
+        let mut unread = vec![
+            EngineEvent::SessionChanged(streaming),
+            EngineEvent::SessionChanged(other),
+        ];
+
+        assert!(absorbs(&mut unread, &streamed(3, "lo")));
+        assert!(
+            !absorbs(&mut unread, &streamed(9, "!")),
+            "a gap is kept apart"
+        );
+        let EngineEvent::SessionChanged(folded) = &unread[0] else {
+            panic!("the snapshot stays first");
+        };
+        assert_eq!(folded.messages[0].content, "Hello");
+
+        let mut unread = vec![streamed(5, ",")];
+        assert!(absorbs(&mut unread, &streamed(6, " world")));
+        assert_eq!(unread, [streamed(5, ", world")]);
     }
 
     #[tokio::test]
@@ -2721,6 +2844,7 @@ mod tests {
         assert!(
             std::iter::from_fn(|| events.try_recv().ok()).all(|event| match event {
                 EngineEvent::SessionChanged(session) => session.id != deleted.id,
+                EngineEvent::ReplyStreamed { session, .. } => session != deleted.id,
                 EngineEvent::SessionDeleted(_) => true,
                 EngineEvent::StorageFailed(_) => false,
             }),

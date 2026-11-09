@@ -1,5 +1,7 @@
 //! Pausing, stopping, holding, and starting the queue across conversations.
 
+mod support;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -198,8 +200,8 @@ impl Fixture {
     ) -> SessionSnapshot {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let EngineEvent::SessionChanged(changed) =
-                    self.events.recv().await.expect("worker stays open")
+                if let Some(changed) =
+                    support::follow(self.events.recv().await.expect("worker stays open"))
                     && changed.id == session
                     && condition(&changed)
                 {

@@ -1,5 +1,7 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
+mod support;
+
 use async_channel::{Receiver, Sender};
 use base64::Engine as _;
 use halfstep_core::{
@@ -103,7 +105,7 @@ async fn changed(
 ) -> SessionSnapshot {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let EngineEvent::SessionChanged(snapshot) = events.recv().await.expect("engine open")
+            if let Some(snapshot) = support::follow(events.recv().await.expect("engine open"))
                 && matches(&snapshot)
             {
                 return snapshot;

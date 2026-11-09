@@ -1,5 +1,7 @@
 //! Provider-run web steps and citations as a reply streams and after it is saved.
 
+mod support;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -78,8 +80,7 @@ async fn wait_for(
 ) -> SessionSnapshot {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let EngineEvent::SessionChanged(session) =
-                events.recv().await.expect("worker stays open")
+            if let Some(session) = support::follow(events.recv().await.expect("worker stays open"))
                 && condition(&session)
             {
                 return session;

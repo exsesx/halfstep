@@ -33,9 +33,9 @@ use gpui_kit::{
     div, prelude::*, px, relative,
 };
 use halfstep_core::{
-    ChatEngine, ChatError, ContextUsage, EngineConfig, EngineEvent, InputMode,
+    BYTES_PER_TOKEN, ChatEngine, ChatError, ContextUsage, EngineConfig, EngineEvent, InputMode,
     MAX_IMAGES_PER_MESSAGE, Message, MessageId, MessageStatus, ModelSelection, Provider, Role,
-    RunStatus, SessionId, SessionSnapshot, SessionSummary, WebAccess, WorkingStateKind,
+    RunId, RunStatus, SessionId, SessionSnapshot, SessionSummary, WebAccess, WorkingStateKind,
     compose_message, split_message,
 };
 use halfstep_providers::Connections;
@@ -189,14 +189,16 @@ impl MessageView {
     }
 }
 
-/// The composer's context readout and what it was counted from. Counting copies
-/// the retained conversation, so frames that change none of it, such as those
-/// releasing streamed words, reuse the last count.
+/// The composer's context readout and what it was counted from. Counting walks the
+/// retained conversation, so frames that change none of it, such as those releasing
+/// streamed words, reuse the last count, and streamed text is added to it.
 struct CachedUsage {
     window_tokens: Option<usize>,
     compact_at_percent: u8,
     instructions: String,
     usage: ContextUsage,
+    /// Reply text streamed since the count, which a recount would include.
+    streamed_bytes: usize,
 }
 
 pub(crate) struct ChatView {
@@ -667,6 +669,12 @@ impl ChatView {
                     self.apply_snapshot(snapshot, cx);
                 }
             }
+            EngineEvent::ReplyStreamed {
+                session,
+                run,
+                from,
+                text,
+            } => self.apply_streamed(session, run, from, &text, cx),
             EngineEvent::SessionDeleted(id) => {
                 self.sessions.retain(|session| session.id != id);
                 self.forget_chat_context(id);
@@ -841,6 +849,98 @@ impl ChatView {
                 .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
         }
         cx.notify();
+    }
+
+    /// Appends streamed reply text to the open conversation, touching only the
+    /// reply's row. Text an applied snapshot already holds is skipped; a gap means an
+    /// event was missed, so the conversation is loaded again.
+    fn apply_streamed(
+        &mut self,
+        id: SessionId,
+        run: RunId,
+        from: usize,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.snapshot.as_mut().filter(|session| session.id == id) else {
+            return;
+        };
+        let Some(index) = session
+            .messages
+            .iter()
+            .rposition(|message| message.run_id == Some(run) && message.role == Role::Assistant)
+        else {
+            self.reload(id, cx);
+
+            return;
+        };
+        let held = session.messages[index].content.len();
+
+        if from + text.len() <= held {
+            return;
+        }
+
+        let Some(rest) = (from <= held).then(|| text.get(held - from..)).flatten() else {
+            self.reload(id, cx);
+
+            return;
+        };
+
+        session.append_streamed(run, held, rest);
+        if let Some(cached) = self.context_usage.get_mut() {
+            cached.streamed_bytes += rest.len();
+        }
+
+        let message = &session.messages[index];
+        let Some(view) = self
+            .message_views
+            .get_mut(index)
+            .filter(|view| view.id == message.id)
+        else {
+            self.reload(id, cx);
+
+            return;
+        };
+        view.preview.take();
+        let paced = paces(message) && message.content.starts_with(&view.content);
+
+        if paced {
+            view.revealing = true;
+        } else {
+            view.revealing = false;
+            view.show(
+                &message.content,
+                message.status == MessageStatus::Streaming,
+                cx,
+            );
+            self.scroller.update(cx, |scroller, cx| {
+                scroller.remeasure_items(index..index + 1, cx)
+            });
+        }
+
+        if paced {
+            self.start_reveal(cx);
+        }
+        cx.notify();
+    }
+
+    /// Loads the open conversation again, after a missed event left it behind.
+    fn reload(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+
+        cx.spawn(async move |view, cx| {
+            let Ok(snapshot) = engine.session(id).await else {
+                return;
+            };
+            let _ = view.update(cx, |this, cx| {
+                if this.snapshot.as_ref().is_some_and(|open| open.id == id) {
+                    this.apply_snapshot(snapshot, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Starts the release ticker unless it is running; it stops itself once nothing
@@ -1586,7 +1686,10 @@ impl ChatView {
                 && cached.compact_at_percent == self.compact_at_percent
                 && cached.instructions == self.instructions
         }) {
-            return cached.usage;
+            let mut usage = cached.usage;
+            usage.estimated_tokens += cached.streamed_bytes.div_ceil(BYTES_PER_TOKEN);
+
+            return usage;
         }
 
         let usage =
@@ -1596,6 +1699,7 @@ impl ChatView {
             compact_at_percent: self.compact_at_percent,
             instructions: self.instructions.clone(),
             usage,
+            streamed_bytes: 0,
         });
 
         usage

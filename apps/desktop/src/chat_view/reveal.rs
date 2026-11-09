@@ -524,13 +524,15 @@ mod view_tests {
         AppContext, Bounds, Entity, Modifiers, Point, ScrollDelta, ScrollEvent, TestAppContext,
         VisualTestContext, WindowBounds, WindowOptions, point, px, size,
     };
-    use halfstep_core::{MessageStatus, SessionSnapshot};
+    use halfstep_core::{EngineEvent, MessageStatus, SessionSnapshot};
 
     use super::TICK;
     use crate::{
         appearance::UiMetrics,
         chat_view::{ChatView, alignment_tests::fixture_with},
     };
+
+    const RUN: &str = "00000000-0000-0000-0000-000000000004";
 
     /// A question and a reply that has just started streaming.
     fn streaming_session() -> SessionSnapshot {
@@ -556,7 +558,7 @@ mod view_tests {
                     "content": "",
                     "status": "Streaming",
                     "created_at_ms": 0,
-                    "run_id": null
+                    "run_id": RUN
                 }
             ],
             "pending": [], "runs": [], "working_state": []
@@ -620,6 +622,22 @@ mod view_tests {
                 session.messages[1].content = content.to_owned();
                 session.messages[1].status = status;
                 chat.apply_snapshot(session, cx);
+            })
+        });
+    }
+
+    /// Delivers streamed `text` that follows `from` bytes of the reply.
+    fn stream(window_cx: &mut VisualTestContext, view: &Entity<ChatView>, from: usize, text: &str) {
+        window_cx.update(|_, cx| {
+            view.update(cx, |chat, cx| {
+                let session = chat.snapshot.as_ref().expect("fixture session").id;
+                let event = EngineEvent::ReplyStreamed {
+                    session,
+                    run: serde_json::from_value(serde_json::json!(RUN)).expect("run id"),
+                    from,
+                    text: text.to_owned(),
+                };
+                chat.handle_event(event, cx);
             })
         });
     }
@@ -723,6 +741,35 @@ mod view_tests {
                 "no timer runs once everything is shown"
             );
         });
+    }
+
+    #[gpui::test]
+    fn streamed_text_is_paced_in_and_text_already_held_is_skipped(cx: &mut TestAppContext) {
+        let (mut window_cx, view) = open(cx, 1200.);
+        draw(&mut window_cx);
+
+        stream(&mut window_cx, &view, 0, "Streaming replies ");
+        stream(&mut window_cx, &view, 0, "Streaming replies ");
+        stream(&mut window_cx, &view, 10, "replies feel calm. ");
+        draw(&mut window_cx);
+
+        let reply = "Streaming replies feel calm. ";
+        view.read_with(&window_cx, |chat, _| {
+            let session = chat.snapshot.as_ref().expect("fixture session");
+            assert_eq!(
+                session.messages[1].content, reply,
+                "overlap is appended once"
+            );
+            assert!(chat.message_views[1].revealing);
+        });
+        assert_eq!(shown(&mut window_cx, &view), "", "paced like a snapshot");
+
+        let mut ticks = 0;
+        while shown(&mut window_cx, &view) != reply {
+            tick(&mut window_cx);
+            ticks += 1;
+            assert!(ticks < 60, "the text drains");
+        }
     }
 
     #[gpui::test]
