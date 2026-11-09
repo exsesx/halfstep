@@ -469,16 +469,16 @@ impl Halfstep {
                         .update(cx, |chat, cx| chat.set_selection(None, cx));
                     this.persist_settings(cx);
                 }
-                ConnectionsEvent::ChoicesChanged(choices) => {
-                    this.settings.favorite_models = choices.favorites.clone();
-                    this.settings.disabled_providers = choices.disabled.clone();
+                ConnectionsEvent::ChoicesChanged { saved, menu } => {
+                    this.settings.favorite_models = saved.favorites.clone();
+                    this.settings.disabled_providers = saved.disabled.clone();
                     this.chat
-                        .update(cx, |chat, cx| chat.set_model_choices(choices.clone(), cx));
+                        .update(cx, |chat, cx| chat.set_model_choices(menu.clone(), cx));
                     this.persist_settings(cx);
                 }
-                ConnectionsEvent::PauseRequested(reply) => {
+                ConnectionsEvent::PauseRequested { provider, reply } => {
                     this.chat.update(cx, |chat, cx| {
-                        chat.pause_for_connection_change(reply.clone(), cx)
+                        chat.pause_for_connection_change(*provider, reply.clone(), cx)
                     });
                 }
             },

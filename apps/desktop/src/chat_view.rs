@@ -518,8 +518,11 @@ impl ChatView {
         }
     }
 
+    /// Pauses the shown conversation before `provider`'s credentials change, when
+    /// its reply or queued messages use that provider.
     pub(crate) fn pause_for_connection_change(
         &mut self,
+        provider: Provider,
         reply: async_channel::Sender<Result<(), String>>,
         cx: &mut Context<Self>,
     ) {
@@ -527,7 +530,7 @@ impl ChatView {
         let id = self
             .snapshot
             .as_ref()
-            .filter(|session| has_unfinished_work(session))
+            .filter(|session| unfinished_work_uses(session, provider))
             .map(|session| session.id);
         cx.spawn(async move |_, _| {
             let result = match (engine, id) {
@@ -2637,6 +2640,20 @@ fn has_unfinished_work(session: &SessionSnapshot) -> bool {
             .runs
             .iter()
             .any(|run| run.status == RunStatus::Running)
+}
+
+/// Whether a running reply or a queued message of `session` uses `provider`.
+fn unfinished_work_uses(session: &SessionSnapshot, provider: Provider) -> bool {
+    let running = session
+        .runs
+        .iter()
+        .filter(|run| run.status == RunStatus::Running)
+        .map(|run| &run.selection);
+    let queued = session.pending.iter().map(|pending| &pending.selection);
+
+    running
+        .chain(queued)
+        .any(|selection| selection.provider == provider)
 }
 
 /// Which of the user's standing instructions and chat context a request carried.

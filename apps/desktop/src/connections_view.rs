@@ -43,9 +43,64 @@ const MODEL_LIST_HEIGHT: f32 = 320.;
 pub(crate) enum ConnectionsEvent {
     ModelSelected(ModelSelection),
     SelectionCleared,
-    /// Stars or provider switches changed; saved in settings, never with credentials.
-    ChoicesChanged(ModelChoices),
-    PauseRequested(async_channel::Sender<Result<(), String>>),
+    /// Stars or provider switches changed. `saved` goes to settings, never with
+    /// credentials; `menu` leaves out stars that cannot be used until their
+    /// provider or ChatGPT account is connected again.
+    ChoicesChanged {
+        saved: ModelChoices,
+        menu: ModelChoices,
+    },
+    /// A change to `provider`'s credentials is about to happen; a reply using it
+    /// should pause first.
+    PauseRequested {
+        provider: Provider,
+        reply: async_channel::Sender<Result<(), String>>,
+    },
+}
+
+/// Where a status line or message about an action is shown: in a provider's row,
+/// or beside the models list for catalog work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Provider(Provider),
+    Models,
+}
+
+/// The action under way, so its row says what is happening in its own words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Activity {
+    Checking,
+    SavingKey(Provider),
+    SigningIn,
+    SwitchingAccount,
+    Acknowledging,
+    LoadingModels,
+    Disconnecting(Provider),
+}
+
+impl Activity {
+    fn scope(self) -> Scope {
+        match self {
+            Self::SavingKey(provider) | Self::Disconnecting(provider) => Scope::Provider(provider),
+            Self::SigningIn | Self::SwitchingAccount | Self::Acknowledging => {
+                Scope::Provider(Provider::ChatGpt)
+            }
+            Self::Checking | Self::LoadingModels => Scope::Models,
+        }
+    }
+
+    /// What the row shows while the action runs. Signing in has its own prompt,
+    /// and checking shows in every status line instead.
+    fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Checking | Self::SigningIn => None,
+            Self::SavingKey(_) | Self::Acknowledging => Some("Saving…"),
+            Self::SwitchingAccount => Some("Switching account…"),
+            Self::LoadingModels => Some("Loading models…"),
+            Self::Disconnecting(Provider::ChatGpt) => Some("Signing out…"),
+            Self::Disconnecting(_) => Some("Removing key…"),
+        }
+    }
 }
 
 fn model_selection(
@@ -183,8 +238,58 @@ impl ConnectionState {
         self.choices.is_enabled(provider) && self.status(provider).is_connected()
     }
 
+    /// Whether `selection` can be used with the statuses read so far. A provider
+    /// not read yet counts as usable, so stars show at launch before its status.
+    fn is_usable(&self, selection: &ModelSelection) -> bool {
+        let Some(status) = self.statuses.get(&selection.provider) else {
+            return true;
+        };
+
+        has_credential(status)
+            && (selection.provider != Provider::ChatGpt
+                || selection.account_id.as_deref() == account_id(status))
+    }
+
+    /// The choices the composer menu offers: stars of a signed-out provider or of
+    /// another ChatGPT account are kept for reconnecting, not offered.
+    fn menu_choices(&self) -> ModelChoices {
+        let mut choices = self.choices.clone();
+        choices.retain_favorites(|favorite| self.is_usable(favorite));
+
+        choices
+    }
+
+    /// The first model to use when none is chosen: a usable star, else the first
+    /// model of a loaded ChatGPT or Anthropic catalog, which list their current
+    /// chat models first. OpenAI and OpenRouter catalogs mix in models that cannot
+    /// chat, in no useful order, so they wait for a choice.
+    fn default_model(&self) -> Option<ModelSelection> {
+        let starred = PROVIDERS
+            .into_iter()
+            .filter(|provider| self.is_listed(*provider))
+            .find_map(|provider| {
+                self.choices
+                    .favorites
+                    .iter()
+                    .find(|favorite| favorite.provider == provider && self.is_usable(favorite))
+            });
+        if let Some(starred) = starred {
+            return Some(starred.clone());
+        }
+
+        [Provider::ChatGpt, Provider::Anthropic]
+            .into_iter()
+            .filter(|provider| self.is_listed(*provider))
+            .find_map(|provider| {
+                let model = self.catalogs.get(&provider)?.models.first()?;
+
+                Some(model_selection(provider, model, self.status(provider)))
+            })
+    }
+
     /// Records a freshly read status. Losing the credential, or a different ChatGPT
-    /// account, drops that provider's catalog, current model, and stars.
+    /// account, drops that provider's catalog and current model; its stars stay
+    /// saved but leave the menu until it connects again.
     fn apply_status(&mut self, provider: Provider, status: ConnectionStatus) -> Invalidated {
         let connected = has_credential(&status);
         let account = account_id(&status).map(str::to_owned);
@@ -193,6 +298,7 @@ impl ConnectionState {
                 || (connected && (provider != Provider::ChatGpt || selection.account_id == account))
         };
         let mut invalidated = Invalidated::default();
+        let menu_before = self.menu_choices();
 
         if self
             .catalogs
@@ -212,8 +318,8 @@ impl ConnectionState {
             invalidated.selection = true;
         }
 
-        invalidated.choices = self.choices.retain_favorites(usable);
         self.statuses.insert(provider, status);
+        invalidated.choices = self.menu_choices() != menu_before;
 
         invalidated
     }
@@ -265,7 +371,7 @@ impl ConnectionState {
                     .iter()
                     .filter(move |favorite| favorite.provider == provider)
             })
-            .filter(|favorite| matches(favorite))
+            .filter(|favorite| self.is_usable(favorite) && matches(favorite))
             .cloned()
             .collect();
         let unstarred: Vec<_> = PROVIDERS
@@ -306,10 +412,10 @@ pub(crate) struct ConnectionsView {
     key_ring: bool,
     search_ring: bool,
     catalog_errors: Vec<(Provider, String)>,
-    busy: bool,
+    activity: Option<Activity>,
     signing_in: bool,
-    message: Option<String>,
-    error: Option<String>,
+    message: Option<(Scope, String)>,
+    error: Option<(Scope, String)>,
     operation: Option<AbortHandle>,
     bridge: Option<Task<()>>,
 }
@@ -377,7 +483,7 @@ impl ConnectionsView {
             key_ring: false,
             search_ring: false,
             catalog_errors: vec![],
-            busy: false,
+            activity: None,
             signing_in: false,
             message: None,
             error: None,
@@ -394,6 +500,7 @@ impl ConnectionsView {
         }
         let connections = self.connections.clone();
         self.run(
+            Activity::Checking,
             async move { connections.overview().await },
             |this, overview, _, cx| {
                 for (provider, status) in overview.statuses {
@@ -423,13 +530,18 @@ impl ConnectionsView {
             operation.abort();
         }
         self.bridge = None;
-        self.busy = false;
+        self.activity = None;
         self.signing_in = false;
         cx.notify();
     }
 
+    fn busy(&self) -> bool {
+        self.activity.is_some()
+    }
+
     fn run<T: Send + 'static>(
         &mut self,
+        activity: Activity,
         future: impl Future<Output = Result<T, ProviderError>> + Send + 'static,
         complete: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
         window: &mut Window,
@@ -438,7 +550,7 @@ impl ConnectionsView {
         if let Some(operation) = self.operation.take() {
             operation.abort();
         }
-        self.busy = true;
+        self.activity = Some(activity);
         self.error = None;
         self.message = None;
         let task = self.runtime.spawn(future);
@@ -447,18 +559,20 @@ impl ConnectionsView {
             let result = task.await;
             let _ = view.update_in(cx, |this, window, cx| {
                 this.operation = None;
-                this.busy = false;
+                this.activity = None;
                 match result {
                     Ok(Ok(value)) => complete(this, value, window, cx),
                     Ok(Err(error)) => {
                         this.signing_in = false;
-                        this.error = Some(error.message);
+                        this.error = Some((activity.scope(), error.message));
                     }
                     Err(error) if error.is_cancelled() => this.signing_in = false,
                     Err(_) => {
                         this.signing_in = false;
-                        this.error =
-                            Some("The connection action was interrupted. Try again.".into());
+                        this.error = Some((
+                            activity.scope(),
+                            "The connection action was interrupted. Try again.".into(),
+                        ));
                     }
                 }
                 cx.notify();
@@ -467,16 +581,23 @@ impl ConnectionsView {
         cx.notify();
     }
 
+    /// Runs a change to `provider`'s credentials once a reply using it has paused.
     fn mutate<T: Send + 'static>(
         &mut self,
+        provider: Provider,
+        activity: Activity,
         future: impl Future<Output = Result<T, ProviderError>> + Send + 'static,
         complete: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (sender, receiver) = async_channel::bounded(1);
-        cx.emit(ConnectionsEvent::PauseRequested(sender));
+        cx.emit(ConnectionsEvent::PauseRequested {
+            provider,
+            reply: sender,
+        });
         self.run(
+            activity,
             async move {
                 receiver
                     .recv()
@@ -508,8 +629,15 @@ impl ConnectionsView {
             cx.emit(ConnectionsEvent::SelectionCleared);
         }
         if invalidated.choices {
-            cx.emit(ConnectionsEvent::ChoicesChanged(self.state.choices.clone()));
+            self.emit_choices(cx);
         }
+    }
+
+    fn emit_choices(&self, cx: &mut Context<Self>) {
+        cx.emit(ConnectionsEvent::ChoicesChanged {
+            saved: self.state.choices.clone(),
+            menu: self.state.menu_choices(),
+        });
     }
 
     /// Writes catalogs still queued, so quitting right after a change keeps it.
@@ -593,7 +721,7 @@ impl ConnectionsView {
             }
         }
 
-        cx.emit(ConnectionsEvent::ChoicesChanged(self.state.choices.clone()));
+        self.emit_choices(cx);
         cx.notify();
     }
 
@@ -606,7 +734,7 @@ impl ConnectionsView {
 
     fn toggle_favorite(&mut self, selection: &ModelSelection, cx: &mut Context<Self>) {
         self.state.choices.toggle_favorite(selection);
-        cx.emit(ConnectionsEvent::ChoicesChanged(self.state.choices.clone()));
+        self.emit_choices(cx);
         cx.notify();
     }
 
@@ -619,7 +747,10 @@ impl ConnectionsView {
         cx: &mut Context<Self>,
     ) {
         if providers.is_empty() {
-            self.message = Some("Turn on a connected provider to load its models.".into());
+            self.message = Some((
+                Scope::Models,
+                "Turn on a connected provider to load its models.".into(),
+            ));
             cx.notify();
 
             return;
@@ -627,6 +758,7 @@ impl ConnectionsView {
 
         let connections = self.connections.clone();
         self.run(
+            Activity::LoadingModels,
             async move {
                 let mut results = Vec::with_capacity(providers.len());
                 for provider in providers {
@@ -654,11 +786,18 @@ impl ConnectionsView {
                 }
                 this.save_catalogs(cx);
 
-                this.message = Some(if count == 0 && this.catalog_errors.is_empty() {
-                    "No models were returned. Check account access and try again.".into()
+                if this.state.selection.is_none()
+                    && let Some(selection) = this.state.default_model()
+                {
+                    this.choose_model(selection, cx);
+                }
+
+                let message = if count == 0 && this.catalog_errors.is_empty() {
+                    "No models were returned. Check account access and try again."
                 } else {
-                    "Star the models you want in the composer's model menu.".into()
-                });
+                    "Star the models you want in the composer's model menu."
+                };
+                this.message = Some((Scope::Models, message.into()));
             },
             window,
             cx,
@@ -675,7 +814,10 @@ impl ConnectionsView {
     fn save_key(&mut self, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.key_input.read(cx).value().to_string();
         if key.trim().is_empty() {
-            self.error = Some("Paste an API key before saving.".into());
+            self.error = Some((
+                Scope::Provider(provider),
+                "Paste an API key before saving.".into(),
+            ));
             cx.notify();
 
             return;
@@ -685,6 +827,8 @@ impl ConnectionsView {
             .update(cx, |input, cx| input.set_value("", window, cx));
         let connections = self.connections.clone();
         self.mutate(
+            provider,
+            Activity::SavingKey(provider),
             async move { connections.save_api_key(provider, key).await },
             move |this, status, window, cx| {
                 // A new key may reach a different account, so its old catalog is dropped.
@@ -692,10 +836,9 @@ impl ConnectionsView {
                 this.save_catalogs(cx);
                 this.apply_status(provider, status, cx);
                 this.open_setup(None, window, cx);
-                this.message = Some(format!(
-                    "{} key saved in Keychain. Refresh models to load its catalog.",
-                    provider_name(provider)
-                ));
+                if this.state.is_listed(provider) {
+                    this.load_models(vec![provider], window, cx);
+                }
             },
             window,
             cx,
@@ -706,6 +849,8 @@ impl ConnectionsView {
         let connections = self.connections.clone();
         self.signing_in = true;
         self.mutate(
+            Provider::ChatGpt,
+            Activity::SigningIn,
             async move {
                 if new_account {
                     connections.begin_add_chatgpt_account().await
@@ -730,6 +875,8 @@ impl ConnectionsView {
     ) {
         let connections = self.connections.clone();
         self.mutate(
+            Provider::ChatGpt,
+            Activity::SigningIn,
             async move {
                 let status = pending.finish().await?;
                 let accounts = connections.accounts().await?;
@@ -765,7 +912,7 @@ impl ConnectionsView {
                 .on_ok(move |_, window, cx| {
                     let _ = owner.update(cx, |this, cx| {
                         let connections = this.connections.clone();
-                        this.mutate(async move { connections.acknowledge_plan_notice().await }, |this, (), window, cx| this.load_models(vec![Provider::ChatGpt], window, cx), window, cx);
+                        this.mutate(Provider::ChatGpt, Activity::Acknowledging, async move { connections.acknowledge_plan_notice().await }, |this, (), window, cx| this.load_models(vec![Provider::ChatGpt], window, cx), window, cx);
                     });
 
                     true
@@ -784,6 +931,8 @@ impl ConnectionsView {
 
         let connections = self.connections.clone();
         self.mutate(
+            Provider::ChatGpt,
+            Activity::SwitchingAccount,
             async move {
                 let status = connections.select_account(&id).await?;
                 let accounts = connections.accounts().await?;
@@ -805,6 +954,8 @@ impl ConnectionsView {
     fn disconnect(&mut self, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
         let connections = self.connections.clone();
         self.mutate(
+            provider,
+            Activity::Disconnecting(provider),
             async move {
                 let result = connections.disconnect(provider).await;
                 let status = connections.status(provider).await?;
@@ -814,7 +965,7 @@ impl ConnectionsView {
             },
             move |this, (status, accounts, error), _, cx| {
                 this.accounts = accounts;
-                this.error = error.map(|error| error.message);
+                this.error = error.map(|error| (Scope::Provider(provider), error.message));
                 this.apply_status(provider, status, cx);
             },
             window,
@@ -827,6 +978,9 @@ impl ConnectionsView {
         let status = self.state.status(provider);
         let muted = cx.theme().muted_foreground;
         let text = match status {
+            _ if self.activity == Some(Activity::Checking) && !self.status_loaded => {
+                "Checking…".into()
+            }
             _ if !self.status_loaded => String::new(),
             ConnectionStatus::Disconnected => "Not connected".into(),
             ConnectionStatus::ApiKeySaved => "Connected with an API key".into(),
@@ -850,6 +1004,70 @@ impl ConnectionsView {
             })
             .child(div().text_xs().text_color(muted).truncate().child(text))
             .into_any_element()
+    }
+
+    /// The running action's words, then the last message and error, for `scope`.
+    /// Errors are announced as alerts and the rest as status updates.
+    fn scope_notes(&self, scope: Scope, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let id = match scope {
+            Scope::Provider(provider) => PROVIDERS
+                .iter()
+                .position(|listed| *listed == provider)
+                .unwrap_or_default(),
+            Scope::Models => PROVIDERS.len(),
+        };
+        let activity = self
+            .activity
+            .filter(|activity| activity.scope() == scope)
+            .and_then(Activity::label);
+        let message = self
+            .message
+            .as_ref()
+            .filter(|(at, _)| *at == scope)
+            .map(|(_, message)| message.clone());
+        let error = self
+            .error
+            .as_ref()
+            .filter(|(at, _)| *at == scope)
+            .map(|(_, error)| error.clone());
+        let mut notes = Vec::new();
+
+        if let Some(activity) = activity {
+            notes.push(
+                div()
+                    .id(("connection-activity", id))
+                    .role(gpui_kit::Role::Status)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(activity)
+                    .into_any_element(),
+            );
+        }
+
+        if let Some(message) = message {
+            notes.push(
+                div()
+                    .id(("connection-message", id))
+                    .role(gpui_kit::Role::Status)
+                    .text_xs()
+                    .child(message)
+                    .into_any_element(),
+            );
+        }
+
+        if let Some(error) = error {
+            notes.push(
+                div()
+                    .id(("connection-error", id))
+                    .role(gpui_kit::Role::Alert)
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(error)
+                    .into_any_element(),
+            );
+        }
+
+        notes
     }
 
     fn provider_row(&self, index: usize, provider: Provider, cx: &mut Context<Self>) -> AnyElement {
@@ -888,7 +1106,7 @@ impl ConnectionsView {
                                 } else {
                                     "Remove key"
                                 })
-                                .disabled(self.busy)
+                                .disabled(self.busy())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.disconnect(provider, window, cx)
                                 })),
@@ -899,12 +1117,13 @@ impl ConnectionsView {
                             .with_size(metrics.control_size())
                             .accessibility_label(format!("Use {name}"))
                             .checked(on)
-                            .disabled(self.busy)
+                            .disabled(self.busy())
                             .on_click(cx.listener(move |this, on, window, cx| {
                                 this.switch_provider(provider, *on, window, cx)
                             })),
                     ),
             )
+            .children(self.scope_notes(Scope::Provider(provider), cx))
             .when(setup && provider != Provider::ChatGpt, |row| {
                 row.child(self.key_setup(provider, cx))
             })
@@ -929,7 +1148,7 @@ impl ConnectionsView {
                                 .with_size(metrics.control_size())
                                 .focus_bordered(self.key_ring)
                                 .id("provider-api-key")
-                                .disabled(self.busy)
+                                .disabled(self.busy())
                                 .aria_label(format!("{} API key", provider_name(provider))),
                         ),
                     )
@@ -938,7 +1157,7 @@ impl ConnectionsView {
                             .primary()
                             .with_size(metrics.control_size())
                             .label("Save")
-                            .disabled(self.busy)
+                            .disabled(self.busy())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.save_key(provider, window, cx)
                             })),
@@ -978,7 +1197,7 @@ impl ConnectionsView {
                                 .small()
                                 .label(account.label.clone())
                                 .selected(account.active)
-                                .disabled(self.busy)
+                                .disabled(self.busy())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.choose_account(id.clone(), window, cx)
                                 }))
@@ -995,7 +1214,7 @@ impl ConnectionsView {
                                 .primary()
                                 .with_size(metrics.control_size())
                                 .label("Continue with ChatGPT")
-                                .disabled(self.busy)
+                                .disabled(self.busy())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.start_login(false, window, cx)
                                 })),
@@ -1007,7 +1226,7 @@ impl ConnectionsView {
                                 .ghost()
                                 .small()
                                 .label("Add account")
-                                .disabled(self.busy)
+                                .disabled(self.busy())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.start_login(true, window, cx)
                                 })),
@@ -1224,7 +1443,7 @@ impl ConnectionsView {
                             assets::IconName::RefreshCw,
                             "Refresh models",
                         )
-                        .disabled(self.busy || listed.is_empty())
+                        .disabled(self.busy() || listed.is_empty())
                         .on_click(cx.listener(|this, _, window, cx| {
                             let providers = this.listed_providers();
                             this.load_models(providers, window, cx)
@@ -1239,12 +1458,20 @@ impl ConnectionsView {
                     .cleanable(true)
                     .aria_label("Search models"),
             )
-            .children(self.catalog_errors.iter().map(|(provider, error)| {
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().danger)
-                    .child(format!("{}: {error}", provider_name(*provider)))
-            }))
+            .children(self.scope_notes(Scope::Models, cx))
+            .children(
+                self.catalog_errors
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (provider, error))| {
+                        div()
+                            .id(("catalog-error", index))
+                            .role(gpui_kit::Role::Alert)
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child(format!("{}: {error}", provider_name(*provider)))
+                    }),
+            )
             .child(
                 div()
                     .id("model-list")
@@ -1292,9 +1519,6 @@ impl Render for ConnectionsView {
             .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Turn on the providers you use, then star models to list them in the composer's model menu."))
             .child(v_flex().rounded_lg().border_1().border_color(cx.theme().border).children(rows))
             .child(self.models_section(cx))
-            .when(self.busy && !self.signing_in, |view| view.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Connecting…")))
-            .when_some(self.message.as_ref(), |view, message| view.child(div().text_xs().child(message.clone())))
-            .when_some(self.error.as_ref(), |view, error| view.child(div().text_xs().text_color(cx.theme().danger).child(error.clone())))
             .child(div().text_size(metrics.text(11.)).text_color(cx.theme().muted_foreground).child("Credentials are saved in this Mac's Keychain. Connecting does not send a chat message."))
     }
 }
@@ -1444,7 +1668,7 @@ mod tests {
     }
 
     #[test]
-    fn account_changes_invalidate_cached_model_access_and_that_accounts_stars() {
+    fn account_changes_invalidate_cached_model_access_and_hide_that_accounts_stars() {
         let mut state = ConnectionState::default();
         state
             .statuses
@@ -1469,8 +1693,15 @@ mod tests {
             }
         );
         assert!(state.selection.is_none());
-        assert!(state.choices.favorites.is_empty());
+        assert_eq!(state.choices.favorites.len(), 1, "the star is kept");
+        assert!(state.menu_choices().favorites.is_empty());
+        assert!(state.model_rows("").0.is_empty());
         assert!(!state.catalogs.contains_key(&Provider::ChatGpt));
+
+        let invalidated = state.apply_status(Provider::ChatGpt, chatgpt_status("account-a"));
+
+        assert!(invalidated.choices);
+        assert_eq!(state.menu_choices().favorites.len(), 1);
     }
 
     #[test]
@@ -1504,8 +1735,64 @@ mod tests {
             }
         );
         assert_eq!(state.selection, Some(openai.clone()));
-        assert_eq!(state.choices.favorites, [openai]);
+        assert_eq!(state.choices.favorites, [anthropic.clone(), openai.clone()]);
+        assert_eq!(
+            state.menu_choices().favorites,
+            std::slice::from_ref(&openai)
+        );
         assert!(state.catalogs.is_empty());
+
+        let invalidated = state.apply_status(Provider::Anthropic, ConnectionStatus::ApiKeySaved);
+
+        assert!(invalidated.choices, "reconnecting brings the star back");
+        assert_eq!(state.menu_choices().favorites, [anthropic, openai]);
+    }
+
+    #[test]
+    fn the_default_model_is_a_usable_star_then_a_chat_first_catalog() {
+        let mut state = ConnectionState::default();
+        state
+            .statuses
+            .insert(Provider::OpenAi, ConnectionStatus::ApiKeySaved);
+        state.catalogs.insert(
+            Provider::OpenAi,
+            catalog(None, &["text-embedding", "gpt-x"]),
+        );
+
+        assert_eq!(
+            state.default_model(),
+            None,
+            "an OpenAI catalog waits for a choice"
+        );
+
+        state
+            .statuses
+            .insert(Provider::Anthropic, ConnectionStatus::ApiKeySaved);
+        state.catalogs.insert(
+            Provider::Anthropic,
+            catalog(None, &["claude-new", "claude-old"]),
+        );
+
+        assert_eq!(
+            state.default_model().map(|selection| selection.model),
+            Some("claude-new".to_owned())
+        );
+
+        let starred = ModelSelection {
+            provider: Provider::OpenAi,
+            model: "gpt-x".into(),
+            ..ModelSelection::default()
+        };
+        state.choices.toggle_favorite(&starred);
+
+        assert_eq!(state.default_model(), Some(starred));
+
+        state.choices.set_enabled(Provider::OpenAi, false);
+
+        assert_eq!(
+            state.default_model().map(|selection| selection.model),
+            Some("claude-new".to_owned())
+        );
     }
 
     #[test]
