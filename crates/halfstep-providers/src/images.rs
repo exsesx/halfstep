@@ -1,5 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use halfstep_core::{BackendError, ChatRequest, FailureKind, ImageInput, PDF_MIME_TYPE, Role};
+use halfstep_core::{
+    BackendError, ChatRequest, FailureKind, ImageInput, PDF_MIME_TYPE, Provider, Role,
+};
 use rig_core::message::{
     Document, DocumentData, DocumentMediaType, DocumentSourceKind, Image, ImageMediaType, MimeType,
     UserContent,
@@ -18,6 +20,63 @@ pub(crate) fn validate_roles(request: &ChatRequest) -> Result<(), BackendError> 
             FailureKind::InvalidRequest,
             "Image and PDF attachments are supported only on user messages.",
         ));
+    }
+
+    let images: Vec<_> = request
+        .messages
+        .iter()
+        .flat_map(|message| &message.images)
+        .filter(|image| !is_pdf(image))
+        .collect();
+    let claude = request.selection.provider == Provider::Anthropic
+        || (request.selection.provider == Provider::OpenRouter
+            && request.selection.model.starts_with("anthropic/"));
+    let max_count = if claude {
+        if crate::context_window(&request.selection).unwrap_or(128_000) <= 200_000 {
+            100
+        } else {
+            600
+        }
+    } else {
+        1500
+    };
+    if images.len() > max_count {
+        return Err(failure(
+            FailureKind::InvalidRequest,
+            format!(
+                "This request has too many images. Keep the conversation below {max_count} images or start a new chat."
+            ),
+        ));
+    }
+    for image in &images {
+        let (width, height) = halfstep_core::inspect_image(image).map_err(|_| {
+            failure(
+                FailureKind::InvalidRequest,
+                "This image attachment is invalid or too large. Resize it and attach it again.",
+            )
+        })?;
+        if claude {
+            let max_side = if images.len() > 20 { 3000 } else { 8000 };
+            if width > max_side || height > max_side {
+                return Err(failure(
+                    FailureKind::InvalidRequest,
+                    format!(
+                        "Claude accepts images up to {max_side} px per side for this request. Resize the images or start a new chat with fewer images."
+                    ),
+                ));
+            }
+        } else if matches!(
+            request.selection.provider,
+            Provider::OpenAi | Provider::ChatGpt
+        ) && (request.selection.model.starts_with("gpt-6")
+            || request.selection.model.starts_with("gpt-5.6"))
+            && u64::from(width.div_ceil(32)) * u64::from(height.div_ceil(32)) > 30_000
+        {
+            return Err(failure(
+                FailureKind::InvalidRequest,
+                "This image exceeds the model's 30,000-patch limit. Resize it and attach it again.",
+            ));
+        }
     }
 
     Ok(())
@@ -108,6 +167,76 @@ pub(crate) fn rig_image(image: &ImageInput) -> Result<Image, BackendError> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn claude_validates_dimensions_across_the_full_replayed_history() {
+        let mut request = crate::responses::tests::request();
+        request.selection.provider = Provider::Anthropic;
+        request.selection.model = "claude-fable-5-2".into();
+        let wide = ImageInput {
+            data: include_bytes!("../tests/fixtures/wide.png").to_vec(),
+            ..fixture()
+        };
+        request.messages[1].images.push(wide);
+        assert!(
+            validate_roles(&request)
+                .unwrap_err()
+                .message()
+                .contains("8000")
+        );
+
+        let large = ImageInput {
+            data: include_bytes!("../tests/fixtures/many-image.png").to_vec(),
+            ..fixture()
+        };
+        request.messages[1].images = vec![large; 20];
+        assert!(validate_roles(&request).is_ok());
+        request.messages[3].images.push(fixture());
+        assert!(
+            validate_roles(&request)
+                .unwrap_err()
+                .message()
+                .contains("3000")
+        );
+
+        request.selection.provider = Provider::OpenAi;
+        assert!(validate_roles(&request).is_ok());
+    }
+
+    #[test]
+    fn request_image_counts_and_openai_patch_limits_are_checked_before_encoding() {
+        let mut request = crate::responses::tests::request();
+        request.selection.provider = Provider::Anthropic;
+        request.selection.model = "claude-fable-5-2".into();
+        request.messages[1].images = vec![fixture(); 601];
+        assert!(
+            validate_roles(&request)
+                .unwrap_err()
+                .message()
+                .contains("600")
+        );
+
+        request.selection.provider = Provider::OpenAi;
+        request.messages[1].images = vec![fixture(); 1501];
+        assert!(
+            validate_roles(&request)
+                .unwrap_err()
+                .message()
+                .contains("1500")
+        );
+
+        request.selection.model = "gpt-6-astra".into();
+        request.messages[1].images = vec![ImageInput {
+            data: include_bytes!("../tests/fixtures/patch-limit.png").to_vec(),
+            ..fixture()
+        }];
+        assert!(
+            validate_roles(&request)
+                .unwrap_err()
+                .message()
+                .contains("30,000")
+        );
+    }
 
     pub(crate) fn fixture() -> ImageInput {
         ImageInput {
