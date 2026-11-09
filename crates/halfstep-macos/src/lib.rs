@@ -118,8 +118,8 @@ pub use startup::show_startup_error;
 pub use shell::{
     MenuBar, MenuBarAction, NativeShellError, PanelPresentation, PanelSize, PanelTextInput,
     WindowVisibility, configure_panel, fade_in_panel, make_panel_key, release_panel_key,
-    set_hidden_from_screen_sharing, set_panel_lowered_for_system_panel, set_panel_opacity,
-    set_panel_presentation, show_panel_without_activation,
+    set_expanded_panel_scale, set_hidden_from_screen_sharing, set_panel_lowered_for_system_panel,
+    set_panel_opacity, set_panel_presentation, show_panel_without_activation,
 };
 
 #[cfg(target_os = "macos")]

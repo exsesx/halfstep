@@ -248,6 +248,44 @@ pub fn set_hidden_from_screen_sharing(
     Ok(())
 }
 
+/// Sets the expanded panel's minimum to [`PanelSize::EXPANDED_MINIMUM`] times
+/// `scale`, so larger text still fits, and grows the panel when it is smaller.
+/// Does nothing while the panel is collapsed, whose size is fixed.
+///
+/// # Errors
+///
+/// Returns an error for a scale that is not finite and positive, off the main
+/// thread, or when the native window is unavailable.
+pub fn set_expanded_panel_scale(
+    handle: &impl HasWindowHandle,
+    scale: f64,
+) -> Result<(), NativeShellError> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(NativeShellError::InvalidPanelSize);
+    }
+
+    let window = native_window(handle)?;
+    if !window.styleMask().contains(NSWindowStyleMask::Resizable) {
+        return Ok(());
+    }
+
+    let minimum = NSSize::new(
+        PanelSize::EXPANDED_MINIMUM.width * scale.max(1.0),
+        PanelSize::EXPANDED_MINIMUM.height * scale.max(1.0),
+    );
+    window.setContentMinSize(minimum);
+
+    let content = window.contentRectForFrameRect(window.frame()).size;
+    if content.width < minimum.width || content.height < minimum.height {
+        window.setContentSize(NSSize::new(
+            content.width.max(minimum.width),
+            content.height.max(minimum.height),
+        ));
+    }
+
+    Ok(())
+}
+
 /// The level GPUI gives a pop-up window, `NSPopUpMenuWindowLevel`.
 const POP_UP_WINDOW_LEVEL: isize = 101;
 /// `NSNormalWindowLevel`, where open and save panels appear.

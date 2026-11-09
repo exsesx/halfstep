@@ -814,6 +814,7 @@ impl Halfstep {
                 return false;
             }
             self.panel_layout = layout;
+            self.scale_minimum_size(window, cx);
             // Native resizing occurs inside this window's update, so its reentrant
             // GPUI callback cannot update the borrowed window. Synchronize it here.
             window.bounds_changed(cx);
@@ -1099,6 +1100,15 @@ impl Halfstep {
         self.persist_settings(cx);
     }
 
+    /// Keeps the expanded panel's minimum size in step with the text size, which
+    /// scales every control in it.
+    fn scale_minimum_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let scale = f64::from(UiMetrics::read(cx).text_scale());
+        if let Err(error) = halfstep_macos::set_expanded_panel_scale(window, scale) {
+            self.shell_error = Some(error.to_string());
+        }
+    }
+
     fn refresh_accessibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match halfstep_macos::accessibility_preferences() {
             Ok(preferences) => {
@@ -1130,6 +1140,12 @@ impl Halfstep {
                         Ok(()) => window.bounds_changed(cx),
                         Err(error) => self.shell_error = Some(error.to_string()),
                     }
+                }
+                if !self.panel_layout.is_collapsed()
+                    && metrics.body_font_size != previous.body_font_size
+                {
+                    self.scale_minimum_size(window, cx);
+                    window.bounds_changed(cx);
                 }
                 if metrics.body_font_size != previous.body_font_size
                     || metrics.body_line_height != previous.body_line_height
