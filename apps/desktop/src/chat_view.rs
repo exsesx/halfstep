@@ -825,9 +825,11 @@ impl ChatView {
         }
 
         let added = self.message_views.len() - previous_count;
-        self.scroller.update(cx, |scroller, cx| {
-            scroller.splice(previous_count..previous_count, added, cx)
-        });
+        if added > 0 {
+            self.scroller.update(cx, |scroller, cx| {
+                scroller.splice(previous_count..previous_count, added, cx)
+            });
+        }
         self.update_summary(&snapshot);
         self.snapshot = Some(snapshot);
         self.context_usage.get_mut().take();
