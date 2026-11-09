@@ -248,6 +248,31 @@ pub fn set_hidden_from_screen_sharing(
     Ok(())
 }
 
+/// The level GPUI gives a pop-up window, `NSPopUpMenuWindowLevel`.
+const POP_UP_WINDOW_LEVEL: isize = 101;
+/// `NSNormalWindowLevel`, where open and save panels appear.
+const NORMAL_WINDOW_LEVEL: isize = 0;
+
+/// Lowers the panel to the normal window level while a system open or save panel
+/// is showing, since those open beneath a pop-up window; `false` raises it back.
+///
+/// # Errors
+///
+/// Returns an error off the main thread or when the native window is unavailable.
+pub fn set_panel_lowered_for_system_panel(
+    handle: &impl HasWindowHandle,
+    lowered: bool,
+) -> Result<(), NativeShellError> {
+    let window = native_window(handle)?;
+    window.setLevel(if lowered {
+        NORMAL_WINDOW_LEVEL
+    } else {
+        POP_UP_WINDOW_LEVEL
+    });
+
+    Ok(())
+}
+
 /// Applies the current screen-sharing choice to one of Halfstep's windows.
 pub(super) fn apply_screen_sharing_preference(window: &NSWindow) {
     let sharing = if HIDDEN_FROM_SCREEN_SHARING.load(Ordering::Relaxed) {

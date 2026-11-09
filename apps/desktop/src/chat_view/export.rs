@@ -155,13 +155,16 @@ impl ChatView {
         // behind the app in front.
         cx.activate(true);
         window.activate_window();
+        super::attachments::lower_for_system_panel(window, true);
         let picked = cx.prompt_for_new_path(&directory, Some(&file_name(&session.title, format)));
 
         cx.spawn_in(window, async move |view, cx| {
-            let Ok(Ok(Some(path))) = picked.await else {
-                return;
-            };
+            let picked = picked.await;
             let _ = view.update_in(cx, |this, window, cx| {
+                super::attachments::lower_for_system_panel(window, false);
+                let Ok(Ok(Some(path))) = picked else {
+                    return;
+                };
                 this.export(format, window, cx, move |_, text, _, cx| {
                     cx.spawn(async move |view, cx| {
                         let written = cx

@@ -434,6 +434,7 @@ impl ChatView {
         // would come up behind it.
         cx.activate(true);
         window.activate_window();
+        lower_for_system_panel(window, true);
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -441,10 +442,13 @@ impl ChatView {
             prompt: Some("Attach".into()),
         });
         cx.spawn_in(window, async move |view, cx| {
-            let Ok(Ok(Some(paths))) = picked.await else {
-                return;
-            };
-            let _ = view.update_in(cx, |this, window, cx| this.attach_paths(paths, window, cx));
+            let picked = picked.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                lower_for_system_panel(window, false);
+                if let Ok(Ok(Some(paths))) = picked {
+                    this.attach_paths(paths, window, cx);
+                }
+            });
         })
         .detach();
     }
@@ -910,6 +914,13 @@ impl ChatView {
         })
         .detach();
     }
+}
+
+/// Keeps a system open or save panel above the pop-up panel while it shows; see
+/// [`halfstep_macos::set_panel_lowered_for_system_panel`]. A failure only leaves
+/// the picker where macOS put it, so it is not reported.
+pub(super) fn lower_for_system_panel(window: &Window, lowered: bool) {
+    let _ = halfstep_macos::set_panel_lowered_for_system_panel(window, lowered);
 }
 
 #[cfg(test)]
