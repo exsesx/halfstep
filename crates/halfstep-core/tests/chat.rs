@@ -3095,3 +3095,55 @@ async fn a_whitespace_only_partial_is_retried_rather_than_continued() {
     );
     engine.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn editing_the_first_queued_input_retitles_from_the_new_text() {
+    let database = TestDb::new();
+    let (backend, requests) = backend();
+    let engine = ChatEngine::open_with_config(
+        &database.0,
+        backend,
+        &Handle::current(),
+        EngineConfig {
+            context_budget_bytes: Some(256),
+            ..EngineConfig::default()
+        },
+    )
+    .await
+    .expect("open");
+    let events = engine.subscribe().await.expect("subscribe");
+    let session = engine
+        .create_session(halfstep_core::DEFAULT_TITLE.to_owned())
+        .await
+        .expect("create");
+    let first = engine
+        .submit(
+            session.id,
+            format!("Original headline\n{}", "x".repeat(300)),
+            InputMode::Queue,
+            model(),
+        )
+        .await
+        .expect("accept an input too long to start");
+    wait_for(&events, |session| session.paused).await;
+
+    let edited = engine
+        .edit_pending(
+            session.id,
+            first.message_id,
+            format!("Edited headline\n{}", "y".repeat(300)),
+        )
+        .await
+        .expect("edit the queued input");
+    let withdrawn = engine
+        .remove_queued(session.id, first.message_id)
+        .await
+        .expect("withdraw it");
+
+    assert_eq!(edited.title, "Edited headline");
+    assert_eq!(withdrawn.title, halfstep_core::DEFAULT_TITLE);
+    let exported = engine.export_session(session.id).await.expect("export");
+    assert!(!exported.contains("headline"), "{exported}");
+    assert!(requests.try_recv().is_err(), "nothing was sent");
+    engine.shutdown().await.expect("shutdown");
+}

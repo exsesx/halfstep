@@ -40,10 +40,12 @@ pub(crate) enum JournalEvent {
     Dequeued {
         message_id: MessageId,
     },
-    /// A queued input's replacement text.
+    /// A queued input's replacement text, and the first-line title taken from it.
     Edited {
         message_id: MessageId,
         content: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
     },
     /// The pin's text is chosen from its source message, so it goes with it.
     Pinned {
@@ -118,7 +120,7 @@ pub(crate) const WITHDRAWN: &[Redaction] = &[
         kind: "edited",
         message_id: Some("$.message_id"),
         blank: &["$.content"],
-        remove: &[],
+        remove: &["$.title"],
     },
     Redaction {
         kind: "pinned",
@@ -210,6 +212,7 @@ mod tests {
             JournalEvent::Edited {
                 message_id: message.id,
                 content: SECRET.to_owned(),
+                title: Some(SECRET.to_owned()),
             },
             JournalEvent::Pinned {
                 record: WorkingState {

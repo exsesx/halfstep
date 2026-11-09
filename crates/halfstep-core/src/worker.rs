@@ -1300,24 +1300,32 @@ impl Worker {
             return Err(ChatError::NotQueued);
         }
 
-        let message = session
+        let index = session
             .messages
-            .iter_mut()
-            .find(|message| message.id == target)
+            .iter()
+            .position(|message| message.id == target)
             .ok_or(ChatError::Inconsistent("a queued input has no message"))?;
+        let message = &session.messages[index];
 
         if text.trim().is_empty() && message.images.is_empty() {
             return Err(ChatError::EmptyInput);
         }
 
         if message.content != text {
-            message.content.clone_from(&text);
+            let retitled = titled_from(&session, message).then(|| conversation_title(&text));
+
+            if let Some(title) = &retitled {
+                session.title.clone_from(title);
+            }
+
+            session.messages[index].content.clone_from(&text);
             session.updated_at_ms = now_ms();
             self.commit(
                 &session,
                 JournalEvent::Edited {
                     message_id: target,
                     content: text,
+                    title: retitled,
                 },
             )?;
         }
@@ -2222,16 +2230,16 @@ fn batch_len(session: &SessionSnapshot, batch: &Batch) -> usize {
     }
 }
 
-/// Whether the automatic first-line title of `session` came from `withdrawn`, the
+/// Whether the automatic first-line title of `session` came from `input`, the
 /// earliest input it was accepted with.
-fn titled_from(session: &SessionSnapshot, withdrawn: &Message) -> bool {
+fn titled_from(session: &SessionSnapshot, input: &Message) -> bool {
     !session.title_edited
-        && session.title == conversation_title(&withdrawn.content)
+        && session.title == conversation_title(&input.content)
         && session
             .messages
             .iter()
             .filter(|message| message.role == Role::User)
-            .all(|message| message.created_at_ms >= withdrawn.created_at_ms)
+            .all(|message| message.created_at_ms >= input.created_at_ms)
 }
 
 /// Steering puts `target` first in line: right after the inputs of the turn it
