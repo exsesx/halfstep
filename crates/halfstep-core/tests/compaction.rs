@@ -649,3 +649,72 @@ async fn a_lower_threshold_summarizes_sooner_from_the_next_request() {
     assert_eq!(usage.compact_at_tokens, 2_500);
     fixture.engine.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn a_second_summary_folds_in_the_first_and_replaces_it() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    fixture.fill().await;
+    fixture
+        .attempt()
+        .await
+        .reply("FIRST-SUMMARY of turns one to three")
+        .await;
+    fixture.attempt().await.reply(&turn_text("answer", 5)).await;
+    fixture.wait_for(|state| state.pending.is_empty()).await;
+
+    let mut turn = 6;
+    let second = loop {
+        assert!(turn < 20, "the context fills again within a few turns");
+        fixture
+            .send(&turn_text("question", turn), InputMode::Queue)
+            .await;
+        let attempt = fixture.attempt().await;
+
+        if attempt.summarizing() {
+            break attempt;
+        }
+
+        attempt.reply(&turn_text("answer", turn)).await;
+        fixture.wait_for(|state| state.pending.is_empty()).await;
+        turn += 1;
+    };
+
+    assert!(
+        second.sends("FIRST-SUMMARY"),
+        "the earlier summary is folded in"
+    );
+    assert!(
+        !second.sends("question-1 "),
+        "what it already covers is not resent"
+    );
+    second.reply("SECOND-SUMMARY of everything older").await;
+    let reply = fixture.attempt().await;
+    assert!(!reply.summarizing());
+    assert!(reply.sends("SECOND-SUMMARY"));
+    assert!(
+        !reply.sends("FIRST-SUMMARY"),
+        "only the latest summary is sent"
+    );
+    assert!(reply.sends(&format!("question-{turn}")));
+    reply.reply(&turn_text("answer", turn)).await;
+    let finished = fixture.wait_for(|state| state.pending.is_empty()).await;
+
+    assert_eq!(finished.compactions.len(), 2);
+    let through = |compaction: usize| {
+        finished
+            .runs
+            .iter()
+            .position(|run| run.id == finished.compactions[compaction].through_run)
+            .expect("the summary's run is kept")
+    };
+    assert!(through(1) > through(0), "the second covers later runs");
+    assert!(
+        finished.compactions[1]
+            .message_ids
+            .iter()
+            .all(|id| !finished.compactions[0].message_ids.contains(id)),
+        "each summary lists only the messages it newly folded in"
+    );
+    fixture.engine.shutdown().await.expect("shutdown");
+}

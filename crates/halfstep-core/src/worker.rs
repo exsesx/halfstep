@@ -2670,6 +2670,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deleting_a_streaming_conversation_ignores_its_late_updates() {
+        let engine = ChatEngine::open(":memory:", Arc::new(PendingBackend), &Handle::current())
+            .await
+            .expect("open in-memory fixture");
+        let events = engine.subscribe().await.expect("subscribe");
+        let selection = ModelSelection {
+            provider: Provider::OpenAi,
+            model: "fixture".to_owned(),
+            account_id: None,
+            display_name: None,
+        };
+        let deleted = engine
+            .create_session("Deleted".to_owned())
+            .await
+            .expect("create");
+        engine
+            .submit(
+                deleted.id,
+                "Question".to_owned(),
+                InputMode::Queue,
+                selection.clone(),
+            )
+            .await
+            .expect("submit");
+        let run_id = engine.session(deleted.id).await.expect("load").runs[0].id;
+        engine.delete_session(deleted.id).await.expect("delete");
+        while events.try_recv().is_ok() {}
+
+        for update in [
+            ProviderUpdate::Delta("late".to_owned()),
+            ProviderUpdate::Checkpoint,
+            ProviderUpdate::Complete,
+        ] {
+            engine
+                .inner
+                .commands
+                .send(Command::Provider(run_id, update))
+                .await
+                .expect("inject a late update");
+        }
+
+        assert!(matches!(
+            engine.session(deleted.id).await,
+            Err(ChatError::NotFound(_))
+        ));
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).all(|event| match event {
+                EngineEvent::SessionChanged(session) => session.id != deleted.id,
+                EngineEvent::SessionDeleted(_) => true,
+                EngineEvent::StorageFailed(_) => false,
+            }),
+            "late updates neither revive nor fail the deleted conversation"
+        );
+        let next = engine
+            .create_session("Next".to_owned())
+            .await
+            .expect("create");
+        engine
+            .submit(next.id, "Next".to_owned(), InputMode::Queue, selection)
+            .await
+            .expect("submit");
+        let running = engine.session(next.id).await.expect("load");
+        assert_eq!(running.runs[0].status, RunStatus::Running);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
     async fn stale_run_envelopes_are_ignored_after_steering() {
         let engine = ChatEngine::open(":memory:", Arc::new(PendingBackend), &Handle::current())
             .await
