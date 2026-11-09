@@ -41,10 +41,35 @@ mise run changelog:update
 
 The first command previews unreleased commits. The second regenerates `CHANGELOG.md` from Git history, including release tags. Both reject commits that do not follow the convention; merge commits are skipped and default `git revert` messages are read as `revert:`. Generated entries include maintenance changes, so setup and dependency changes remain visible. Review generated text before committing it. No Git hooks are installed or required.
 
-For a release, update the workspace version, run the checks, and review the development package. Run `mise run changelog:update -- --tag v0.1.0` with the intended version to write a release section before committing it and creating that tag. At a tagged commit, `mise run release-notes` writes `dist/RELEASE_NOTES.md` for that release. A full Git history and tags are required for accurate notes.
+For a release, update the workspace version, run the checks, and review the development package. Run `mise run changelog:update -- --tag v0.1.0` with the intended version to write a release section, then commit it. Before creating the tag, require a green `workflow_dispatch` run on that exact release commit, including packaging on macOS 26 and checks on macOS 15. If the commit changes, run the workflow again. The tag must be `v` followed by the workspace version; CI rejects a mismatch. At a tagged commit, `mise run release-notes` writes `dist/RELEASE_NOTES.md` for that release. A full Git history and tags are required for accurate notes.
+
+## Signing and notarization
+
+Packaging requires Xcode 26 and a numeric `major.minor.patch` version, with at most four, two, and two digits respectively. Prerelease and build-metadata suffixes are rejected because the same version is used for `CFBundleVersion`. Cargo's configured target directory is respected; packaging builds explicitly for `aarch64-apple-darwin`. Release packaging remaps home, registry, and checkout paths in Rust diagnostics without changing development builds.
+
+| Environment variable | Purpose |
+| --- | --- |
+| `HALFSTEP_CODESIGN_IDENTITY` | Certificate name or SHA-1 from `security find-identity -v -p codesigning`. Set `-` for ad-hoc signing. If unset, use the single distinct Apple Development identity, or fall back to ad-hoc. |
+| `HALFSTEP_REQUIRE_SIGNING_IDENTITY` | Set to `1` for distribution builds to refuse ad-hoc signing. Defaults to `0` for development. |
+| `HALFSTEP_NOTARY_PROFILE` | Optional existing `notarytool` keychain profile. When set, submit the signed app, wait for acceptance, and staple and validate the ticket before creating the final zip. Failures stop packaging. |
+
+Certificate builds enable the hardened runtime, request a secure timestamp, and include only the microphone audio-input entitlement. No JIT or library-validation exception is needed for the current native Rust/Metal renderer. Ad-hoc builds need no signing credentials and skip timestamping and notarization. A certificate signing operation may ask for Keychain access.
+
+For distribution, use a Developer ID Application identity and a previously configured notarization profile:
+
+```sh
+HALFSTEP_CODESIGN_IDENTITY='Developer ID Application: Your Name (TEAMID)' \
+HALFSTEP_REQUIRE_SIGNING_IDENTITY=1 \
+HALFSTEP_NOTARY_PROFILE='your-notary-profile' \
+mise run package
+```
+
+Without `HALFSTEP_NOTARY_PROFILE`, packaging skips notarization and labels the result for local testing. Configure the profile separately with `xcrun notarytool store-credentials`; do not put Apple credentials in the repository. The bundle includes `LICENSE` and `THIRD_PARTY_NOTICES.md`, but the latter still needs a complete dependency license audit before public distribution.
+
+Moving from the Apple Development certificate to Developer ID changes the app's designated requirement. Users must re-grant Screen Recording, Microphone, and Speech Recognition access once. Include this migration in that release's notes and verify the permission flows on a real Mac.
 
 ## CI and local validation
 
-The GitHub workflow runs the same checks on a macOS 26 Apple Silicon runner for pull requests, version tags, and manual runs (Run workflow in the Actions tab). Pushes to main do not start it, since macOS runner minutes are limited; `mise run check` is the local gate. Outside pull requests it then packages the development app with the image's Xcode 26 (Icon Composer assets need Xcode 26, and its actool crashed on a macOS 15 runner), and uploads a zip plus generated notes. Manual builds contain an unreleased preview; version tag builds contain that release's notes. The workflow does not publish GitHub releases or commit generated files.
+The GitHub workflow runs the same checks on a macOS 26 Apple Silicon runner for pull requests, version tags, and manual runs (Run workflow in the Actions tab). Pushes to main do not start it, since macOS runner minutes are limited; `mise run check` is the local gate. Tags and manual runs also check on macOS 15 without packaging. Packaging runs on macOS 26 for tags, manual runs, and pull requests changing `scripts/**`, `packaging/**`, or `.github/workflows/ci.yml`. It uses the image's Xcode 26 (Icon Composer assets need Xcode 26, and its actool crashed on a macOS 15 runner), then uploads an ad-hoc development zip plus generated notes. Manual and pull-request builds contain an unreleased preview; version tag builds contain that release's notes. CI artifacts are not signed distribution builds and require no certificate or notarization credentials. The workflow does not publish GitHub releases or commit generated files.
 
 An uploaded build is a development artifact. Validate screen capture permissions, the captured display, and the visible app behavior on a real Mac when changing those paths. Automated tests cannot establish that system permission dialogs or ScreenCaptureKit sessions behave correctly.
