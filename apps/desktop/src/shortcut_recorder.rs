@@ -52,6 +52,34 @@ const NAMED_KEYS: [(&str, &str); 26] = [
     ("`", "Backquote"),
 ];
 
+/// Shortcuts every app or macOS itself relies on, in global-hotkey's syntax. A
+/// global shortcut takes its keys from every app, so these would stop copying,
+/// quitting, switching apps, or taking screenshots everywhere.
+const RESERVED_SHORTCUTS: [&str; 22] = [
+    "Command+A",
+    "Command+C",
+    "Command+V",
+    "Command+X",
+    "Command+Z",
+    "Shift+Command+Z",
+    "Command+S",
+    "Command+F",
+    "Command+Q",
+    "Command+W",
+    "Command+H",
+    "Command+M",
+    "Command+Tab",
+    "Shift+Command+Tab",
+    "Command+Space",
+    "Option+Command+Space",
+    "Control+Space",
+    "Command+Backquote",
+    "Option+Command+Escape",
+    "Shift+Command+3",
+    "Shift+Command+4",
+    "Shift+Command+5",
+];
+
 /// GPUI reports Shift with a digit or symbol as the shifted character and no
 /// Shift; these are the US keys that type them.
 const SHIFTED_SYMBOLS: [(&str, &str); 21] = [
@@ -237,6 +265,13 @@ impl ShortcutRecorder {
                 self.notice = Some("That key can't be part of a global shortcut.".into());
                 cx.notify();
             }
+            Some(Press::Reserved) => {
+                self.notice = Some(
+                    "Other apps or macOS use that shortcut, so it would stop working there. Try another."
+                        .into(),
+                );
+                cx.notify();
+            }
         }
 
         true
@@ -365,6 +400,8 @@ enum Press {
     Shortcut(String),
     /// A key global-hotkey has no name for, such as a non-US character.
     Unsupported,
+    /// A combination other apps or macOS rely on; see [`RESERVED_SHORTCUTS`].
+    Reserved,
 }
 
 /// Classifies a keystroke; `None` for a lone modifier, which keeps recording.
@@ -384,7 +421,11 @@ fn press(keystroke: &Keystroke) -> Option<Press> {
         }
     }
 
-    Some(hotkey_text(keystroke).map_or(Press::Unsupported, Press::Shortcut))
+    Some(match hotkey_text(keystroke) {
+        Some(shortcut) if RESERVED_SHORTCUTS.contains(&shortcut.as_str()) => Press::Reserved,
+        Some(shortcut) => Press::Shortcut(shortcut),
+        None => Press::Unsupported,
+    })
 }
 
 /// Writes a keystroke in global-hotkey's syntax, modifiers in macOS order.
@@ -559,6 +600,33 @@ mod tests {
         assert_eq!(
             press(&question),
             Some(Press::Shortcut("Shift+Command+Slash".to_owned()))
+        );
+    }
+
+    #[test]
+    fn editing_and_system_shortcuts_are_refused() {
+        for reserved in [
+            "cmd-c",
+            "cmd-v",
+            "cmd-q",
+            "cmd-tab",
+            "cmd-space",
+            "cmd-`",
+            "cmd-shift-z",
+            "cmd-#",
+            "ctrl-space",
+            "cmd-alt-escape",
+        ] {
+            assert_eq!(recorded(reserved), Some(Press::Reserved), "{reserved}");
+        }
+
+        assert_eq!(
+            recorded("cmd-shift-c"),
+            Some(Press::Shortcut("Shift+Command+C".to_owned()))
+        );
+        assert_eq!(
+            recorded("ctrl-alt-space"),
+            Some(Press::Shortcut("Control+Option+Space".to_owned()))
         );
     }
 
