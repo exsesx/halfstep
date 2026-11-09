@@ -22,7 +22,9 @@ env:
 jobs:
   check:
     name: Check and package (Apple Silicon)
-    runs-on: macos-15
+    # Xcode 26's actool crashes compiling the Icon Composer .icon on a macOS 15 host,
+    # so packaging needs a macOS 26 image, whose default Xcode is 26.
+    runs-on: macos-26
     timeout-minutes: 60
 
     steps:
@@ -44,15 +46,8 @@ jobs:
       - name: Install the toolchain from rust-toolchain.toml
         run: rustup toolchain install
 
-      # The image defaults to Xcode 16, whose actool cannot compile the Icon Composer
-      # .icon; packaging needs Xcode 26 or later.
-      - name: Select the newest installed Xcode 26
-        if: github.event_name != 'pull_request'
-        run: |
-          xcode=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -n 1)
-          test -n "$xcode"
-          sudo xcode-select --switch "$xcode"
-          xcodebuild -version
+      - name: Show the selected Xcode
+        run: xcodebuild -version
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
