@@ -662,7 +662,13 @@ mod view_tests {
     }
 
     fn rendered(window_cx: &mut VisualTestContext, view: &Entity<ChatView>) -> String {
-        let text = view.read_with(window_cx, |chat, _| chat.message_views[1].text.clone());
+        let text = view.read_with(window_cx, |chat, _| {
+            chat.message_views[1]
+                .text
+                .get()
+                .cloned()
+                .expect("the reply was drawn")
+        });
 
         text.read_with(window_cx, |state, _| {
             state.rendered_text().as_str().to_owned()

@@ -135,7 +135,9 @@ struct MessageView {
     held: Option<reveal::HeldBlock>,
     /// What `text` holds: `content` without attached text or the parentheses around citations.
     displayed: String,
-    text: Entity<TextViewState>,
+    /// Made when the row is first drawn, since the transcript draws only the rows in
+    /// view and each state parses its text and keeps tasks of its own.
+    text: OnceCell<Entity<TextViewState>>,
     code_blocks: CodeBlocks,
     /// When the message was added while the conversation was open, so its row
     /// settles in once; history opened with the conversation shows at once.
@@ -165,7 +167,7 @@ impl MessageView {
             content: content.to_owned(),
             revealing: false,
             held: None,
-            text: cx.new(|cx| TextViewState::markdown(&displayed, cx)),
+            text: OnceCell::new(),
             displayed,
             code_blocks: CodeBlocks::new(|_| {}),
             appeared: None,
@@ -174,16 +176,25 @@ impl MessageView {
         }
     }
 
+    /// The message's text state, made now if the row was never drawn.
+    fn text(&self, cx: &mut App) -> &Entity<TextViewState> {
+        self.text
+            .get_or_init(|| cx.new(|cx| TextViewState::markdown(&self.displayed, cx)))
+    }
+
     /// Shows `content`, a prefix of the message when `more` text is to come.
     fn show(&mut self, content: &str, more: bool, cx: &mut App) {
         let displayed = displayed(self.role, content, more);
         let previous = std::mem::take(&mut self.displayed);
-        self.text
-            .update(cx, |state, cx| match displayed.strip_prefix(&previous) {
+
+        if let Some(text) = self.text.get() {
+            text.update(cx, |state, cx| match displayed.strip_prefix(&previous) {
                 Some("") => {}
                 Some(suffix) => state.push_str(suffix, cx),
                 None => state.set_text(&displayed, cx),
             });
+        }
+
         self.displayed = displayed.into_owned();
         self.content = content.to_owned();
     }
@@ -1807,7 +1818,7 @@ impl ChatView {
                 || writing
                     && held.is_none()
                     && self.message_views[index]
-                        .text
+                        .text(cx)
                         .read(cx)
                         .rendered_text()
                         .is_empty());
@@ -1846,7 +1857,7 @@ impl ChatView {
         let line_height = px(metrics.body_line_height);
 
         let text = (!parts.typed.is_empty()).then(|| {
-            TextView::new(&self.message_views[index].text)
+            TextView::new(self.message_views[index].text(cx))
                 .plugin(self.message_views[index].code_blocks.clone())
                 .when_some(citations, |text, citations| text.plugin(citations))
                 .selectable(true)
