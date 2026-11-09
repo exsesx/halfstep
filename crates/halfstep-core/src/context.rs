@@ -1,6 +1,7 @@
 //! Builds requests from retained history, and measures them for the usage readout.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use crate::compaction::{self, Exchange};
 use crate::store::Store;
@@ -33,10 +34,11 @@ const INSTRUCTIONS_PREAMBLE: &str =
 const CHAT_CONTEXT_PREAMBLE: &str =
     "What the user said this conversation is for. Keep it in mind in every reply:\n\n";
 
-/// One request message before its image bytes are loaded.
+/// One request message before its image bytes are loaded. History text is borrowed,
+/// so measuring a request copies none of it.
 struct Draft<'session> {
     role: Role,
-    content: String,
+    content: Cow<'session, str>,
     /// The history message this draft sends, which owns any images.
     source: Option<&'session Message>,
 }
@@ -76,7 +78,7 @@ pub(crate) fn plan<'session>(
 
         drafts.push(Draft {
             role: Role::System,
-            content: format!("{preamble}{text}"),
+            content: Cow::Owned(format!("{preamble}{text}")),
             source: None,
         });
 
@@ -113,7 +115,7 @@ pub(crate) fn plan<'session>(
 
         drafts.push(Draft {
             role: Role::System,
-            content: instructions,
+            content: Cow::Owned(instructions),
             source: None,
         });
     }
@@ -133,7 +135,7 @@ pub(crate) fn plan<'session>(
         summary = Some((compaction.summary.as_str(), message.content.len()));
         drafts.push(Draft {
             role: message.role,
-            content: message.content,
+            content: Cow::Owned(message.content),
             source: None,
         });
 
@@ -144,11 +146,15 @@ pub(crate) fn plan<'session>(
         first
     });
 
+    let messages: HashMap<MessageId, &Message> = session
+        .messages
+        .iter()
+        .map(|message| (message.id, message))
+        .collect();
     let sendable = |id: MessageId| {
-        session
-            .messages
-            .iter()
-            .find(|message| message.id == id)
+        messages
+            .get(&id)
+            .copied()
             .filter(|message| !message.content.trim().is_empty() || !message.images.is_empty())
     };
     // Only an attempt that left text is continued; an empty one is simply retried.
@@ -181,8 +187,8 @@ pub(crate) fn plan<'session>(
         };
         let mut send = |message: &'session Message, note: Option<&str>| {
             let content = match note {
-                Some(note) => format!("{}\n\n{note}", message.content),
-                None => message.content.clone(),
+                Some(note) => Cow::Owned(format!("{}\n\n{note}", message.content)),
+                None => Cow::Borrowed(message.content.as_str()),
             };
             exchange.messages.push(message);
             exchange.request_bytes += content.len() + image_load(message);
@@ -221,7 +227,7 @@ pub(crate) fn plan<'session>(
         {
             drafts.push(Draft {
                 role: message.role,
-                content: message.content.clone(),
+                content: Cow::Borrowed(message.content.as_str()),
                 source: Some(message),
             });
         }
@@ -230,7 +236,7 @@ pub(crate) fn plan<'session>(
     if resumed_partial {
         drafts.push(Draft {
             role: Role::System,
-            content: RESUMED_NOTE.to_owned(),
+            content: Cow::Borrowed(RESUMED_NOTE),
             source: None,
         });
     }
@@ -329,7 +335,7 @@ impl<'session> Plan<'session> {
                 .collect::<Result<Vec<_>, _>>()?;
             messages.push(ContextMessage {
                 role: draft.role,
-                content: draft.content,
+                content: draft.content.into_owned(),
                 images,
             });
         }
@@ -509,7 +515,7 @@ mod tests {
         let contents = layered
             .drafts
             .iter()
-            .map(|draft| draft.content.as_str())
+            .map(|draft| &*draft.content)
             .collect::<Vec<_>>();
         assert_eq!(
             contents[0],
