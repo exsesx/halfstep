@@ -63,7 +63,9 @@
 //! pause: with Queue the unfinished batch retries first and the new input follows,
 //! and with Steer both are answered together. Stop with nothing running and nothing
 //! waiting changes nothing, and withdrawing the last waiting input clears the pause
-//! and its error. Only
+//! and its error. A reply that cannot start, because its record cannot be written or
+//! a queued file is missing, pauses the queue with that failure until Resume; only
+//! storage errors are also reported as [`EngineEvent::StorageFailed`]. Only
 //! [`StreamEvent::Completed`] ends a run successfully: an error or EOF without it fails
 //! the run and keeps the partial text. Every internal update carries its [`RunId`], and
 //! updates for a run that is no longer current are ignored.

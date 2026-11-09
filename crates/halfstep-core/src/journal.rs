@@ -58,6 +58,11 @@ pub(crate) enum JournalEvent {
         error: String,
         failure: Failure,
     },
+    /// A reply could not start, so the queue paused.
+    StartFailed {
+        error: String,
+        failure: Failure,
+    },
     RunStarted {
         run: Run,
     },
@@ -214,6 +219,10 @@ mod tests {
                 error: String::new(),
                 failure,
             },
+            JournalEvent::StartFailed {
+                error: String::new(),
+                failure,
+            },
             JournalEvent::CompactionStarted {
                 through_run: run_id,
                 source_bytes: 0,
@@ -246,6 +255,7 @@ mod tests {
                     | JournalEvent::Unpinned { .. }
                     | JournalEvent::ChatContextSet { .. }
                     | JournalEvent::ContextBlocked { .. }
+                    | JournalEvent::StartFailed { .. }
                     | JournalEvent::RunStarted { .. }
                     | JournalEvent::RunFinished { .. }
                     | JournalEvent::CompactionStarted { .. }

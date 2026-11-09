@@ -1458,7 +1458,46 @@ impl Worker {
         }
     }
 
+    /// Starts the next run, or pauses with the failure when it cannot start, so the
+    /// queue waits for Resume instead of idling with nothing running.
     fn start(&mut self, id: SessionId, batch: Batch) -> Result<(), ChatError> {
+        let result = self.try_start(id, batch);
+
+        if let Err(error) = &result {
+            self.start_failed(id, error);
+        }
+
+        result
+    }
+
+    fn start_failed(&mut self, id: SessionId, error: &ChatError) {
+        // A conversation deleted or unreadable meanwhile has no queue to pause.
+        let Ok(mut session) = self.load(id) else {
+            return;
+        };
+
+        if session.pending.is_empty() {
+            return;
+        }
+
+        let failure = Failure::local(FailureKind::Interrupted);
+        failure.emit_diagnostic();
+        let message = format!("The reply could not start ({error}). Resume to try again.");
+        session.paused = true;
+        session.last_error = Some(message.clone());
+        session.last_failure = Some(failure);
+        session.updated_at_ms = now_ms();
+        // A refused write keeps the paused state in memory; `error` is reported already.
+        let _ = self.commit_or_keep(
+            session,
+            JournalEvent::StartFailed {
+                error: message,
+                failure,
+            },
+        );
+    }
+
+    fn try_start(&mut self, id: SessionId, batch: Batch) -> Result<(), ChatError> {
         if self.active.is_some() {
             return Ok(());
         }
@@ -1801,7 +1840,7 @@ impl Worker {
             ProviderUpdate::Complete => {
                 let id = active.session.id;
                 self.finish(RunStatus::Complete, None)?;
-                self.title_first_reply(id)?;
+                self.title_first_reply(id);
                 self.start(id, Batch::Next)?;
             }
             ProviderUpdate::Failed(error) => self.finish(RunStatus::Failed, Some(error))?,
@@ -1898,8 +1937,12 @@ impl Worker {
     }
 
     /// Asks for a model-written title once the conversation's first reply finishes.
-    fn title_first_reply(&mut self, id: SessionId) -> Result<(), ChatError> {
-        let session = self.load(id)?;
+    ///
+    /// A title is a nicety, so a conversation that cannot be loaded just keeps its own.
+    fn title_first_reply(&mut self, id: SessionId) {
+        let Ok(session) = self.load(id) else {
+            return;
+        };
         let finished = session
             .runs
             .iter()
@@ -1909,8 +1952,6 @@ impl Worker {
         if finished == 1 && !session.title_edited {
             self.start_title(&session, None);
         }
-
-        Ok(())
     }
 
     /// Starts a title request for `session`, or has `waiting` join the one running.
@@ -2033,11 +2074,19 @@ impl Worker {
     }
 
     /// Stops a run whose output can no longer be saved, keeping its reply in memory.
+    ///
+    /// Other errors, such as an image missing from a run that could not start, are
+    /// already shown as the conversation's failure.
     fn storage_failed(&mut self, error: ChatError) {
         // A failed write here was kept as unsaved state; `error` already reports it.
         let _ = self.finish(RunStatus::Interrupted, None);
 
-        self.publish(EngineEvent::StorageFailed(error.to_string()));
+        if matches!(
+            error,
+            ChatError::Storage(_) | ChatError::Io(_) | ChatError::Serialization(_)
+        ) {
+            self.publish(EngineEvent::StorageFailed(error.to_string()));
+        }
     }
 
     /// Queues `event` for every subscriber, dropping only the unread events it makes

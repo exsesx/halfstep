@@ -7,8 +7,8 @@ use std::time::Duration;
 use async_channel::{Receiver, Sender};
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatError, ChatRequest, ChatStream,
-    EngineConfig, EngineEvent, FailureKind, InputMode, MessageId, ModelSelection, Provider, Role,
-    RunStatus, SessionId, SessionSnapshot, StreamEvent,
+    EngineConfig, EngineEvent, FailureKind, ImageInput, InputMode, MessageId, ModelSelection,
+    Provider, Role, RunStatus, SessionId, SessionSnapshot, StreamEvent,
 };
 use rusqlite::Connection;
 use tokio::runtime::Handle;
@@ -176,6 +176,19 @@ impl Fixture {
         let attempt = tokio::time::timeout(Duration::from_millis(200), self.requests.recv()).await;
 
         assert!(attempt.is_err(), "{why}");
+    }
+
+    /// Every storage failure reported so far, reading all unread events.
+    async fn storage_failures(&self) -> usize {
+        let mut failures = 0;
+
+        while let Ok(Ok(event)) =
+            tokio::time::timeout(Duration::from_millis(200), self.events.recv()).await
+        {
+            failures += usize::from(matches!(event, EngineEvent::StorageFailed(_)));
+        }
+
+        failures
     }
 
     async fn wait_for(
@@ -472,5 +485,82 @@ async fn moving_a_hold_frees_the_earlier_row_and_a_stale_release_keeps_the_new_o
         .await
         .expect("release the edited row");
     assert_eq!(fixture.attempt().await.last_user(), "Second");
+    fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_queued_input_whose_file_is_missing_pauses_without_a_storage_failure() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    let session = fixture.create().await;
+    fixture.send(session, "Running", InputMode::Queue).await;
+    let running_attempt = fixture.attempt().await;
+    fixture
+        .engine
+        .submit_with_images(
+            session,
+            "With a file".to_owned(),
+            InputMode::Queue,
+            model(),
+            vec![ImageInput {
+                mime_type: halfstep_core::PDF_MIME_TYPE.to_owned(),
+                data: b"%PDF-1.7 fixture".to_vec(),
+                name: None,
+                pages: Some(1),
+            }],
+        )
+        .await
+        .expect("queue a file");
+    database
+        .connect()
+        .execute("DELETE FROM images", [])
+        .expect("lose the file");
+
+    running_attempt.complete("Answer").await;
+
+    let paused = fixture
+        .wait_for(session, |state| state.last_error.is_some())
+        .await;
+    assert!(paused.paused);
+    assert_eq!(paused.pending.len(), 1, "the input stays queued for Resume");
+    assert!(
+        paused
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("could not start"))
+    );
+    assert_eq!(fixture.storage_failures().await, 0);
+    fixture.assert_no_attempt("nothing started").await;
+    fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_run_that_cannot_be_recorded_pauses_and_resumes_once_storage_returns() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    let session = fixture.create().await;
+    database
+        .connect()
+        .execute_batch(
+            "CREATE TRIGGER refuse_runs BEFORE INSERT ON events
+             WHEN json_extract(NEW.payload, '$.kind') = 'run_started'
+             BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+        )
+        .expect("refuse run records");
+
+    fixture.send(session, "Question", InputMode::Queue).await;
+
+    let paused = fixture
+        .wait_for(session, |state| state.last_error.is_some())
+        .await;
+    assert!(paused.paused && paused.runs.is_empty());
+    assert_eq!(fixture.storage_failures().await, 1);
+    fixture.assert_no_attempt("no run was recorded").await;
+    database
+        .connect()
+        .execute_batch("DROP TRIGGER refuse_runs;")
+        .expect("storage returns");
+    fixture.engine.resume(session).await.expect("resume");
+    assert_eq!(fixture.attempt().await.last_user(), "Question");
     fixture.engine.shutdown().await.expect("shutdown");
 }
