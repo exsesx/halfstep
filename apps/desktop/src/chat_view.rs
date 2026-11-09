@@ -89,6 +89,8 @@ pub(crate) struct ChatHeader {
 
 pub(crate) enum ChatEvent {
     OpenConnections,
+    /// Settings' Shortcuts tab, to set the shortcut that opens Halfstep.
+    OpenShortcuts,
     /// A model chosen from the composer's menu, without opening Connections.
     ModelPicked(ModelSelection),
     /// Fast mode was turned on or off for a model from the composer.
@@ -195,6 +197,8 @@ struct CachedUsage {
 pub(crate) struct ChatView {
     input: Entity<TextareaState>,
     send_mode: SendMode,
+    /// Whether no global shortcut opens Halfstep yet, so the empty state offers one.
+    needs_toggle_shortcut: bool,
     selection: Option<ModelSelection>,
     model_choices: ModelChoices,
     /// Models whose replies run in the provider's faster, pricier mode.
@@ -305,6 +309,7 @@ impl ChatView {
         let mut view = Self {
             input,
             send_mode: settings.send_mode,
+            needs_toggle_shortcut: settings.toggle_shortcut.is_none(),
             selection: settings.model_selection.clone(),
             model_choices: ModelChoices {
                 favorites: settings.favorite_models.clone(),
@@ -464,6 +469,11 @@ impl ChatView {
                 }
             }
         }));
+    }
+
+    pub(crate) fn set_needs_toggle_shortcut(&mut self, needed: bool, cx: &mut Context<Self>) {
+        self.needs_toggle_shortcut = needed;
+        cx.notify();
     }
 
     pub(crate) fn set_send_mode(&mut self, mode: SendMode, cx: &mut Context<Self>) {
@@ -2000,19 +2010,34 @@ impl ChatView {
                                     "Your conversations stay on this Mac until you delete them.",
                                 ),
                         )
-                        .when(self.selection.is_none(), |this| {
-                            this.child(
-                                div().mt_2().child(
-                                    Button::new("connect-account")
-                                        .outline()
-                                        .with_size(metrics.control_size())
-                                        .label("Connect an account")
-                                        .on_click(cx.listener(|_, _, _, cx| {
-                                            cx.emit(ChatEvent::OpenConnections)
-                                        })),
-                                ),
-                            )
-                        }),
+                        .child(
+                            h_flex()
+                                .mt_2()
+                                .flex_wrap()
+                                .gap(metrics.spacing(8.))
+                                .when(self.selection.is_none(), |this| {
+                                    this.child(
+                                        Button::new("connect-account")
+                                            .outline()
+                                            .with_size(metrics.control_size())
+                                            .label("Connect an account")
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.emit(ChatEvent::OpenConnections)
+                                            })),
+                                    )
+                                })
+                                .when(self.needs_toggle_shortcut, |this| {
+                                    this.child(
+                                        Button::new("set-toggle-shortcut")
+                                            .outline()
+                                            .with_size(metrics.control_size())
+                                            .label("Set a shortcut to open Halfstep")
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.emit(ChatEvent::OpenShortcuts)
+                                            })),
+                                    )
+                                }),
+                        ),
                 )
             })
             .into_any_element()
@@ -2943,6 +2968,7 @@ mod alignment_tests {
         ChatView {
             input,
             send_mode: SendMode::Enter,
+            needs_toggle_shortcut: false,
             selection: Some(ModelSelection {
                 model: "gpt-6.1-sol".to_owned(),
                 ..ModelSelection::default()

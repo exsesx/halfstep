@@ -441,6 +441,9 @@ impl Halfstep {
         });
         cx.subscribe_in(&chat, window, |this, _, event, window, cx| match event {
             ChatEvent::OpenConnections => this.open_connections(window, cx),
+            ChatEvent::OpenShortcuts => {
+                this.open_settings(Some(SettingsTab::Shortcuts), window, cx)
+            }
             ChatEvent::ModelPicked(selection) => {
                 this.settings.model_selection = Some(selection.clone());
                 this.connections_view.update(cx, |view, cx| {
@@ -999,6 +1002,9 @@ impl Halfstep {
 
                 return;
             }
+            let needed = settings.toggle_shortcut.is_none();
+            self.chat
+                .update(cx, |chat, cx| chat.set_needs_toggle_shortcut(needed, cx));
         }
 
         if settings.ask_screen_shortcut != self.settings.ask_screen_shortcut {
