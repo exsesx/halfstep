@@ -2,8 +2,9 @@
 //!
 //! The selected composer mode is the primary action and the other mode sits on the
 //! alternate chord. Both only matter while a reply runs or messages wait; otherwise
-//! every send chord simply sends. The mode is chosen in Settings; the hint always
-//! names both, so the alternate chord stays discoverable.
+//! every send chord simply sends. The mode is chosen in Settings; while a reply
+//! runs the hint names both, so the alternate chord stays discoverable, and
+//! otherwise it names only sending.
 
 use crate::settings::{ComposerMode, SendMode};
 
@@ -125,15 +126,28 @@ pub(crate) fn role_action(
     }
 }
 
-/// The key hint under the composer: the selected mode, the other mode, and a new
-/// line, always in that order and whether or not a reply is running.
-pub(crate) fn hint(send: SendMode, selected: ComposerMode) -> Vec<HintItem> {
+/// The key hint under the composer. While a reply runs: the selected mode, the
+/// other mode, and a new line, in that order. Otherwise sending and a new line.
+pub(crate) fn hint(send: SendMode, selected: ComposerMode, state: ReplyState) -> Vec<HintItem> {
     let keystroke_for = |role| {
         Chord::ALL
             .into_iter()
             .find(|chord| chord_role(send, *chord) == role)
             .map_or("", Chord::keystroke)
     };
+
+    if state == ReplyState::Idle {
+        return vec![
+            HintItem {
+                keystroke: keystroke_for(ChordRole::Primary),
+                label: "send",
+            },
+            HintItem {
+                keystroke: keystroke_for(ChordRole::Newline),
+                label: "new line",
+            },
+        ];
+    }
 
     vec![
         HintItem {
@@ -286,8 +300,16 @@ mod tests {
     }
 
     #[test]
-    fn hints_follow_the_selected_mode_in_every_state() {
-        let text = |send, mode| hint_text(&hint(send, mode));
+    fn an_idle_hint_names_only_sending_and_a_new_line() {
+        let text = |send| hint_text(&hint(send, ComposerMode::Steer, ReplyState::Idle));
+
+        assert_eq!(text(SendMode::Enter), "⏎ send · ⇧⏎ new line");
+        assert_eq!(text(SendMode::CommandEnter), "⌘⏎ send · ⏎ new line");
+    }
+
+    #[test]
+    fn hints_follow_the_selected_mode_while_a_reply_runs() {
+        let text = |send, mode| hint_text(&hint(send, mode, ReplyState::Working));
 
         assert_eq!(
             text(SendMode::Enter, ComposerMode::Steer),
@@ -310,7 +332,11 @@ mod tests {
         let item = |keystroke, label| HintItem { keystroke, label };
 
         assert_eq!(
-            hint(SendMode::CommandEnter, ComposerMode::Steer),
+            hint(
+                SendMode::CommandEnter,
+                ComposerMode::Steer,
+                ReplyState::Working
+            ),
             vec![
                 item("cmd-enter", "steer"),
                 item("cmd-shift-enter", "queue"),
@@ -318,7 +344,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            hint(SendMode::Enter, ComposerMode::Queue),
+            hint(SendMode::Enter, ComposerMode::Queue, ReplyState::Working),
             vec![
                 item("enter", "queue"),
                 item("cmd-enter", "steer"),

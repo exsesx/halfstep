@@ -1952,7 +1952,7 @@ impl ChatView {
                 cx,
             )
         });
-        let mut hint_items = composer_keys::hint(self.send_mode, self.composer_mode);
+        let mut hint_items = composer_keys::hint(self.send_mode, self.composer_mode, reply_state);
         let keys = hint_tooltip(&hint_items, cx);
         self.suggestion_hint(&mut hint_items, cx);
         let ghost = self.render_suggestion(cx);
@@ -2154,8 +2154,9 @@ impl ChatView {
                                             icon_button(
                                                 "stop",
                                                 assets::IconName::Square,
-                                                "Stop response (⌘.)",
+                                                "Stop reply",
                                             )
+                                            .shortcut("cmd-.")
                                             .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
                                         )
                                     })
