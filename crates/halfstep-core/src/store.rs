@@ -246,6 +246,11 @@ impl Store {
         }
 
         let transaction = self.connection.transaction()?;
+
+        if let Some((superseded, message)) = event.supersedes() {
+            redact(&transaction, session.id, superseded, message, "superseded")?;
+        }
+
         write_snapshot(&transaction, session, event)?;
 
         for (descriptor, image) in descriptors.iter().zip(images) {

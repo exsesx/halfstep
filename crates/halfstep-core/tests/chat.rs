@@ -3135,6 +3135,9 @@ async fn editing_the_first_queued_input_retitles_from_the_new_text() {
         )
         .await
         .expect("edit the queued input");
+    let after_edit = engine.export_session(session.id).await.expect("export");
+    assert!(!after_edit.contains("Original"), "{after_edit}");
+    assert!(after_edit.contains("Edited headline"));
     let withdrawn = engine
         .remove_queued(session.id, first.message_id)
         .await

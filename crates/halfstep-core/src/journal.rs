@@ -22,7 +22,7 @@ pub(crate) enum JournalEvent {
         requires_resume: bool,
     },
     /// The text and images live in `message`; `title` is the first-line title taken
-    /// from it. See [`WITHDRAWN`].
+    /// from it. See [`WITHDRAWN`] and [`EDITED`].
     Accepted {
         message: Message,
         mode: InputMode,
@@ -54,6 +54,7 @@ pub(crate) enum JournalEvent {
     Unpinned {
         source_message_id: MessageId,
     },
+    /// The latest chat context; see [`CHAT_CONTEXT_REPLACED`].
     ChatContextSet {
         chat_context: Option<String>,
     },
@@ -94,6 +95,18 @@ pub(crate) enum JournalEvent {
     },
 }
 
+impl JournalEvent {
+    /// Earlier records whose text this one replaces, and the input they are about.
+    /// Committing this record clears them, so an export keeps only the latest text.
+    pub(crate) fn supersedes(&self) -> Option<(&'static [Redaction], Option<MessageId>)> {
+        match self {
+            Self::Edited { message_id, .. } => Some((EDITED, Some(*message_id))),
+            Self::ChatContextSet { .. } => Some((CHAT_CONTEXT_REPLACED, None)),
+            _ => None,
+        }
+    }
+}
+
 /// Fields of earlier journal records to clear, and which records hold them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Redaction {
@@ -129,6 +142,31 @@ pub(crate) const WITHDRAWN: &[Redaction] = &[
         remove: &[],
     },
 ];
+
+/// The copies of a queued input's text, and of a title taken from it, that editing
+/// the input replaces. Its images stay.
+pub(crate) const EDITED: &[Redaction] = &[
+    Redaction {
+        kind: "accepted",
+        message_id: Some("$.message.id"),
+        blank: &["$.message.content"],
+        remove: &["$.title"],
+    },
+    Redaction {
+        kind: "edited",
+        message_id: Some("$.message_id"),
+        blank: &["$.content"],
+        remove: &["$.title"],
+    },
+];
+
+/// Earlier chat context, which each change replaces whole.
+pub(crate) const CHAT_CONTEXT_REPLACED: &[Redaction] = &[Redaction {
+    kind: "chat_context_set",
+    message_id: None,
+    blank: &[],
+    remove: &["$.chat_context"],
+}];
 
 /// Streamed assistant text journaled at a checkpoint, without rewriting the snapshot.
 #[derive(Serialize, Deserialize)]
@@ -224,7 +262,9 @@ mod tests {
             JournalEvent::Unpinned {
                 source_message_id: message.id,
             },
-            JournalEvent::ChatContextSet { chat_context: None },
+            JournalEvent::ChatContextSet {
+                chat_context: Some("Unrelated".to_owned()),
+            },
             JournalEvent::ContextBlocked {
                 error: String::new(),
                 failure,
@@ -301,7 +341,12 @@ mod tests {
             let value = serde_json::to_value(&event).expect("encode");
             let kind = kind(&event);
 
-            for redaction in WITHDRAWN.iter().filter(|redaction| redaction.kind == kind) {
+            for redaction in WITHDRAWN
+                .iter()
+                .chain(EDITED)
+                .chain(CHAT_CONTEXT_REPLACED)
+                .filter(|redaction| redaction.kind == kind)
+            {
                 if let Some(path) = redaction.message_id {
                     assert_eq!(
                         value.pointer(&pointer(path)),
@@ -368,5 +413,46 @@ mod tests {
 
         let export = store.export(session.id).expect("export");
         assert!(!export.contains(SECRET), "{export}");
+    }
+
+    #[test]
+    fn replaced_text_leaves_only_the_latest_copy() {
+        let mut store = Store::open(Path::new(":memory:")).expect("in-memory store");
+        let mut message = input();
+        message.images.clear();
+        let mut session = SessionSnapshot::new("Journal".to_owned(), 0);
+        let mut latest = message.clone();
+        latest.content = "latest-edit".to_owned();
+        session.messages.push(latest);
+        session.chat_context = Some("latest-context".to_owned());
+        let edit = |content: &str| JournalEvent::Edited {
+            message_id: message.id,
+            content: content.to_owned(),
+            title: None,
+        };
+        let context = |text: &str| JournalEvent::ChatContextSet {
+            chat_context: Some(text.to_owned()),
+        };
+
+        for event in [
+            JournalEvent::Accepted {
+                message: message.clone(),
+                mode: InputMode::Queue,
+                selection: selection(),
+                title: Some(SECRET.to_owned()),
+            },
+            edit("first-replaced-edit"),
+            edit("latest-edit"),
+            context("first-replaced-context"),
+            context("latest-context"),
+        ] {
+            store.commit(&session, &event).expect("journal");
+        }
+
+        let export = store.export(session.id).expect("export");
+        assert!(!export.contains(SECRET), "{export}");
+        assert!(!export.contains("first-replaced"), "{export}");
+        assert!(export.contains("latest-edit"));
+        assert!(export.contains("latest-context"));
     }
 }
