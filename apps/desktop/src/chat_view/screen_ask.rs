@@ -39,6 +39,7 @@ impl ChatView {
             return false;
         };
         let session_id = session.id;
+        let paused = self.reply_paused_by(session_id);
 
         self.screen = Screen::Conversation;
         self.capturing = true;
@@ -97,9 +98,11 @@ impl ChatView {
             let _ = view.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Ok(_) => this
-                        .scroller
-                        .update(cx, |scroller, cx| scroller.scroll_to_end(cx)),
+                    Ok(_) => {
+                        this.note_paused_reply(paused, cx);
+                        this.scroller
+                            .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+                    }
                     Err(error) => this.error = Some(error.to_string()),
                 }
                 cx.notify();

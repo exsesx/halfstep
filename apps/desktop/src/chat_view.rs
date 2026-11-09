@@ -250,6 +250,9 @@ pub(crate) struct ChatView {
     /// The conversation's saved error once dismissed, hidden until it changes.
     dismissed_error: Option<String>,
     notice: Option<String>,
+    /// The conversation whose reply is running, as engine events report it, with its
+    /// title. One reply runs at a time, so a send elsewhere pauses this one.
+    replying: Option<(SessionId, String)>,
     /// Clears an informational notice once it has been read; see [`Self::show_notice`].
     notice_task: Option<Task<()>>,
     capturing: bool,
@@ -338,6 +341,7 @@ impl ChatView {
             error: None,
             dismissed_error: None,
             notice: None,
+            replying: None,
             notice_task: None,
             capturing: false,
             capture_task: None,
@@ -631,6 +635,7 @@ impl ChatView {
         match event {
             EngineEvent::SessionChanged(snapshot) => {
                 self.update_summary(&snapshot);
+                self.track_reply(&snapshot);
                 if self
                     .snapshot
                     .as_ref()
@@ -1009,6 +1014,7 @@ impl ChatView {
                 .map(|draft| (draft.name.as_str(), draft.text.as_str())),
             typed,
         );
+        let paused = self.reply_paused_by(session_id);
         self.busy = true;
         self.error = None;
         self.notice = None;
@@ -1021,6 +1027,7 @@ impl ChatView {
                 this.busy = false;
                 match result {
                     Ok(_) => {
+                        this.note_paused_reply(paused, cx);
                         this.pending_images.clear();
                         this.pending_texts.clear();
                         if this.input.read(cx).value().as_ref() == text {
@@ -1030,6 +1037,67 @@ impl ChatView {
                         this.scroller
                             .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
                     }
+                    Err(error) => this.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn track_reply(&mut self, snapshot: &SessionSnapshot) {
+        let running = snapshot.compacting
+            || snapshot
+                .runs
+                .iter()
+                .any(|run| run.status == RunStatus::Running);
+
+        if running {
+            self.replying = Some((snapshot.id, snapshot.title.clone()));
+        } else if self
+            .replying
+            .as_ref()
+            .is_some_and(|(id, _)| *id == snapshot.id)
+        {
+            self.replying = None;
+        }
+    }
+
+    /// The title of the conversation whose reply a send to `id` pauses, if another
+    /// one is replying.
+    fn reply_paused_by(&self, id: SessionId) -> Option<String> {
+        self.replying
+            .as_ref()
+            .filter(|(replying, _)| *replying != id)
+            .map(|(_, title)| title.clone())
+    }
+
+    /// Says which conversation's reply a send just paused, since it happened out
+    /// of sight.
+    fn note_paused_reply(&mut self, title: Option<String>, cx: &mut Context<Self>) {
+        if let Some(title) = title {
+            self.show_notice(
+                format!("Paused the reply in “{title}”. Resume it there."),
+                cx,
+            );
+        }
+    }
+
+    /// [`Self::session_command`] for a command that starts a reply here, which
+    /// pauses one running in another conversation.
+    fn replying_command(
+        &mut self,
+        id: SessionId,
+        operation: impl Future<Output = Result<SessionSnapshot, ChatError>> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let paused = self.reply_paused_by(id);
+        self.error = None;
+        cx.spawn(async move |view, cx| {
+            let result = operation.await;
+            let _ = view.update(cx, |this, cx| {
+                match result {
+                    Ok(_) => this.note_paused_reply(paused, cx),
                     Err(error) => this.error = Some(error.to_string()),
                 }
                 cx.notify();
@@ -1078,7 +1146,8 @@ impl ChatView {
             return;
         };
         let id = session.id;
-        self.session_command(
+        self.replying_command(
+            id,
             async move { engine.resume_with_selection(id, selection).await },
             cx,
         );
@@ -1089,7 +1158,7 @@ impl ChatView {
             return;
         };
         let id = session.id;
-        self.session_command(async move { engine.steer_now(id, message).await }, cx);
+        self.replying_command(id, async move { engine.steer_now(id, message).await }, cx);
     }
 
     fn remove_queued(&mut self, message: MessageId, window: &mut Window, cx: &mut Context<Self>) {
@@ -1202,21 +1271,11 @@ impl ChatView {
             return;
         }
         self.cancel_queued_edit(cx);
-        let previous = self
-            .snapshot
-            .as_ref()
-            .filter(|session| has_unfinished_work(session))
-            .map(|session| session.id);
         self.busy = true;
+        // A reply keeps running in the conversation left behind; only sending here
+        // pauses it.
         cx.spawn_in(window, async move |view, cx| {
-            let result = async {
-                if let Some(previous) = previous.filter(|previous| *previous != id) {
-                    engine.stop(previous).await?;
-                }
-
-                engine.session(id).await
-            }
-            .await;
+            let result = engine.session(id).await;
             let _ = view.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
@@ -2920,6 +2979,7 @@ mod alignment_tests {
             error: None,
             dismissed_error: None,
             notice: None,
+            replying: None,
             notice_task: None,
             capturing: false,
             capture_task: None,
@@ -3739,6 +3799,43 @@ mod alignment_tests {
         assert!(
             view.read_with(&window_cx, |chat, _| chat.queued_edit.is_some()),
             "a changed edit is saved, not discarded"
+        );
+    }
+
+    #[gpui::test]
+    fn a_send_names_the_other_conversation_whose_reply_it_pauses(cx: &mut TestAppContext) {
+        let (window_cx, view) = open_queue_fixture(cx);
+        let mut elsewhere = pending_tray::tests::queued_session();
+        elsewhere.id =
+            serde_json::from_value(serde_json::json!("00000000-0000-0000-0000-0000000000ff"))
+                .expect("session id");
+        elsewhere.title = "Trip plans".to_owned();
+        pending_tray::tests::start_run(&mut elsewhere, 2);
+        let here = view.read_with(&window_cx, |chat, _| {
+            chat.snapshot.as_ref().expect("fixture session").id
+        });
+
+        view.update(&mut window_cx.clone(), |chat, _| {
+            chat.track_reply(&elsewhere)
+        });
+
+        view.read_with(&window_cx, |chat, _| {
+            assert_eq!(chat.reply_paused_by(here), Some("Trip plans".to_owned()));
+            assert_eq!(
+                chat.reply_paused_by(elsewhere.id),
+                None,
+                "sending there steers"
+            );
+        });
+
+        elsewhere.runs.last_mut().expect("run").status = RunStatus::Stopped;
+        view.update(&mut window_cx.clone(), |chat, _| {
+            chat.track_reply(&elsewhere)
+        });
+
+        assert_eq!(
+            view.read_with(&window_cx, |chat, _| chat.reply_paused_by(here)),
+            None
         );
     }
 
