@@ -100,13 +100,7 @@ pub(crate) struct CatalogCache {
 struct SavedCatalog {
     provider: Provider,
     account_id: Option<String>,
-    models: Vec<SavedModel>,
-}
-
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
-struct SavedModel {
-    id: String,
-    name: String,
+    models: Vec<AvailableModel>,
 }
 
 impl CatalogCache {
@@ -129,15 +123,7 @@ impl CatalogCache {
         saved
             .into_iter()
             .map(|catalog| {
-                let models = catalog
-                    .models
-                    .into_iter()
-                    .map(|model| AvailableModel {
-                        metadata: Default::default(),
-                        id: model.id,
-                        name: model.name,
-                    })
-                    .collect();
+                let models = catalog.models;
 
                 (
                     catalog.provider,
@@ -160,14 +146,7 @@ impl CatalogCache {
                 Some(SavedCatalog {
                     provider,
                     account_id: catalog.account_id.clone(),
-                    models: catalog
-                        .models
-                        .iter()
-                        .map(|model| SavedModel {
-                            id: model.id.clone(),
-                            name: model.name.clone(),
-                        })
-                        .collect(),
+                    models: catalog.models.clone(),
                 })
             })
             .collect();
@@ -368,16 +347,25 @@ impl ConnectionsView {
         })
         .detach();
 
+        let catalogs = catalog_cache
+            .as_ref()
+            .map(CatalogCache::load)
+            .unwrap_or_default();
+        for (provider, catalog) in &catalogs {
+            connections.restore_catalog(
+                *provider,
+                catalog.account_id.clone(),
+                catalog.models.clone(),
+            );
+        }
+
         Self {
             connections,
             runtime,
             state: ConnectionState {
                 selection: initial_selection.filter(|selection| !selection.model.is_empty()),
                 choices,
-                catalogs: catalog_cache
-                    .as_ref()
-                    .map(CatalogCache::load)
-                    .unwrap_or_default(),
+                catalogs,
                 ..ConnectionState::default()
             },
             catalog_cache,
@@ -1377,6 +1365,28 @@ mod tests {
 
         assert_eq!(loaded, catalogs);
         fs::remove_dir_all(cache.file.path().parent().unwrap()).expect("test cleanup");
+    }
+
+    #[test]
+    fn legacy_catalogs_load_and_live_limits_survive_save() {
+        let cache = test_cache();
+        fs::create_dir_all(cache.file.path().parent().unwrap()).unwrap();
+        let old = serde_json::json!([{
+            "provider": Provider::Anthropic,
+            "account_id": null,
+            "models": [{"id": "claude-fable-5-2", "name": "Fable 5.2"}]
+        }]);
+        fs::write(cache.file.path(), serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let mut catalogs = cache.load();
+        let metadata = &mut catalogs.get_mut(&Provider::Anthropic).unwrap().models[0].metadata;
+        assert_eq!(*metadata, halfstep_providers::ModelMetadata::default());
+        metadata.context_window = Some(1_000_000);
+        metadata.max_output_tokens = Some(128_000);
+        cache.save(&catalogs).unwrap();
+
+        assert_eq!(cache.load(), catalogs);
+        fs::remove_dir_all(cache.file.path().parent().unwrap()).unwrap();
     }
 
     #[test]
