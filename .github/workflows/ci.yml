@@ -25,11 +25,11 @@ jobs:
     # Xcode 26's actool crashes compiling the Icon Composer .icon on a macOS 15 host,
     # so packaging needs a macOS 26 image, whose default Xcode is 26.
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     steps:
       - name: Check out source and release tags
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # Pull requests test the branch tip: the default merge commit message is not a
         # Conventional Commit, and the changelog step rejects it.
         with:
@@ -38,7 +38,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up mise
-        uses: jdx/mise-action@v5
+        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
         with:
           version: 2026.10.25
           install_args: --include-task-tools
@@ -46,11 +46,36 @@ jobs:
       - name: Install the toolchain from rust-toolchain.toml
         run: rustup toolchain install
 
+      - name: Verify the release tag matches the workspace version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          package_id=$(cargo pkgid --locked -p halfstep)
+          test "$GITHUB_REF_NAME" = "v${package_id##*@}"
+
+      - name: Select packaging changes
+        id: packaging
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          package=true
+
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            package=false
+            if ! git --no-pager diff --quiet "$PR_BASE_SHA...$PR_HEAD_SHA" -- scripts/ packaging/ .github/workflows/ci.yml; then
+              package=true
+            fi
+          fi
+
+          echo "package=$package" >> "$GITHUB_OUTPUT"
+
       - name: Show the selected Xcode
         run: xcodebuild -version
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Validate developer tasks
         run: mise tasks validate
@@ -58,9 +83,10 @@ jobs:
       - name: Check formatting, Clippy, tests, and docs
         run: mise run check
 
-      # Pull requests stop after the checks; tags and manual runs package.
       - name: Build the development app bundle
-        if: github.event_name != 'pull_request'
+        if: steps.packaging.outputs.package == 'true'
+        env:
+          HALFSTEP_CODESIGN_IDENTITY: '-'
         run: mise run package
 
       - name: Generate changelog preview or tagged release notes
@@ -75,8 +101,8 @@ jobs:
           fi
 
       - name: Upload development build and release notes
-        if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v7
+        if: steps.packaging.outputs.package == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: halfstep-macos-arm64-${{ github.sha }}
           path: |
@@ -84,3 +110,29 @@ jobs:
             dist/RELEASE_NOTES.md
           if-no-files-found: error
           retention-days: 14
+
+  check-macos-15:
+    name: Check minimum macOS (Apple Silicon)
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        with:
+          version: 2026.10.25
+
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check formatting, Clippy, tests, and docs
+        run: mise run check
