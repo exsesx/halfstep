@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use rusqlite::types::Type;
@@ -94,9 +96,17 @@ const SCHEMA_V8: &str = "ALTER TABLE sessions ADD COLUMN compacting INTEGER NOT 
 const SCHEMA_V9: &str = "DELETE FROM events WHERE json_extract(payload, '$.kind') = 'output_delta'
      AND sequence <= (SELECT projected_sequence FROM sessions WHERE id = events.session_id);";
 
+/// Snapshots kept decoded after a load or commit, enough for switching between a few
+/// conversations without decoding a long transcript on every command.
+const CACHED_SESSIONS: usize = 4;
+
 pub(crate) struct Store {
     connection: Connection,
     path: PathBuf,
+    /// Recently used snapshots exactly as stored with their output replayed, most
+    /// recent last. The worker is the only writer, so every commit refreshes its
+    /// entry, and journaling more output or deleting the conversation evicts it.
+    cache: RefCell<VecDeque<SessionSnapshot>>,
 }
 
 /// Exports one conversation over its own read-only connection, so a large export does
@@ -189,6 +199,7 @@ impl Store {
         Ok(Self {
             connection,
             path: path.to_owned(),
+            cache: RefCell::default(),
         })
     }
 
@@ -200,7 +211,35 @@ impl Store {
     }
 
     pub(crate) fn load(&self, id: SessionId) -> Result<SessionSnapshot, ChatError> {
-        load(&self.connection, id)
+        let mut cache = self.cache.borrow_mut();
+
+        if let Some(index) = cache.iter().position(|session| session.id == id) {
+            let session = cache.remove(index).expect("the position is in range");
+            cache.push_back(session.clone());
+
+            return Ok(session);
+        }
+
+        drop(cache);
+        let session = load(&self.connection, id)?;
+        self.remember(session.clone());
+
+        Ok(session)
+    }
+
+    fn remember(&self, session: SessionSnapshot) {
+        let mut cache = self.cache.borrow_mut();
+        cache.retain(|cached| cached.id != session.id);
+
+        if cache.len() == CACHED_SESSIONS {
+            cache.pop_front();
+        }
+
+        cache.push_back(session);
+    }
+
+    fn forget(&self, id: SessionId) {
+        self.cache.borrow_mut().retain(|cached| cached.id != id);
     }
 
     pub(crate) fn list(&self) -> Result<Vec<SessionSummary>, ChatError> {
@@ -281,6 +320,7 @@ impl Store {
         }
 
         transaction.commit()?;
+        self.remember(session.clone());
 
         Ok(())
     }
@@ -316,6 +356,7 @@ impl Store {
         }
 
         transaction.commit()?;
+        self.remember(session.clone());
 
         Ok(())
     }
@@ -335,6 +376,7 @@ impl Store {
             run_id,
             text: text.into(),
         })?;
+        self.forget(session_id);
         self.connection.execute(
             "INSERT INTO events (session_id, payload) VALUES (?1, ?2)",
             params![session_id.to_string(), payload],
@@ -344,6 +386,7 @@ impl Store {
     }
 
     pub(crate) fn delete(&mut self, id: SessionId) -> Result<(), ChatError> {
+        self.forget(id);
         let removed = self
             .connection
             .execute("DELETE FROM sessions WHERE id = ?1", [id.to_string()])?;
