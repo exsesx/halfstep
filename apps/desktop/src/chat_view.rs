@@ -42,7 +42,7 @@ use halfstep_providers::Connections;
 use tokio::runtime::Handle;
 
 use crate::{
-    AcceptSuggestion, DismissSuggestion, SendAlternate, SendMessage, Stop,
+    AcceptSuggestion, DismissSuggestion, Hide, SendAlternate, SendMessage, Stop,
     appearance::UiMetrics,
     code_blocks::CodeBlocks,
     composer_keys::{self, ChordRole, ComposerAction, HintItem, ReplyState},
@@ -1136,7 +1136,7 @@ impl ChatView {
         })
     }
 
-    fn new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(engine) = self.engine.clone() else {
             return;
         };
@@ -1298,6 +1298,31 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Opens Conversations, or goes back from them.
+    pub(crate) fn toggle_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+
+        if matches!(self.screen, Screen::History | Screen::ConfirmDelete(_)) {
+            self.back_to_conversation(window, cx);
+        } else {
+            self.show_history(window, cx);
+        }
+    }
+
+    /// Escape in the conversation cancels one thing at a time: the suggestion,
+    /// then dictation, then collapses the panel.
+    fn escape_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.visible_suggestion(cx).is_some() {
+            self.dismiss_suggestion(cx);
+        } else if self.dictation.state.read(cx).status().is_active() {
+            self.stop_dictation(cx);
+        } else {
+            window.dispatch_action(Box::new(Hide), cx);
+        }
+    }
+
     /// The conversation's part of the panel header, which shares one row with the
     /// logo and the window buttons: the screen's title, a way back from the other
     /// screens, and the conversation's buttons.
@@ -1330,15 +1355,10 @@ impl ChatView {
                         "Conversations"
                     },
                 )
+                .shortcut("cmd-y")
                 .selected(in_history)
                 .disabled(self.busy)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if in_history {
-                        this.back_to_conversation(window, cx);
-                    } else {
-                        this.show_history(window, cx);
-                    }
-                })),
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_history(window, cx))),
             )
             .child(
                 icon_button(
@@ -1346,6 +1366,7 @@ impl ChatView {
                     assets::IconName::SquarePen,
                     "New conversation",
                 )
+                .shortcut("cmd-n")
                 .disabled(self.busy)
                 .on_click(cx.listener(|this, _, window, cx| this.new_conversation(window, cx))),
             )
@@ -2461,6 +2482,17 @@ impl Render for ChatView {
                         Screen::History | Screen::Context => this.back_to_conversation(window, cx),
                     }
                     cx.stop_propagation();
+                }),
+            )
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if matches!(this.screen, Screen::Conversation)
+                        && event.keystroke.key == "escape"
+                        && !event.keystroke.modifiers.modified()
+                    {
+                        this.escape_conversation(window, cx);
+                        cx.stop_propagation();
+                    }
                 }),
             )
             .on_action(cx.listener(|this, _: &AcceptSuggestion, window, cx| {

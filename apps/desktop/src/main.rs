@@ -178,6 +178,8 @@ actions!(
         Hide,
         Show,
         ShowSettings,
+        NewConversation,
+        ToggleConversations,
         SendMessage,
         SendAlternate,
         Stop,
@@ -1410,6 +1412,7 @@ impl Halfstep {
                 assets::IconName::MessageSquare,
                 "Back to conversation",
             )
+            .shortcut("cmd-,")
             .on_click(cx.listener(|this, _, window, cx| this.close_settings(window, cx)))
             .into_any_element()
         } else {
@@ -2801,9 +2804,38 @@ impl Render for Halfstep {
                 cx.listener(|this, _: &Stop, _, cx| this.chat.update(cx, |chat, cx| chat.stop(cx))),
             )
             .on_action(cx.listener(|this, _: &Hide, window, cx| this.collapse(window, cx)))
+            // The menu bar item and the app menu always open Settings; in the panel,
+            // the same shortcut goes back.
             .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
-                this.open_settings(None, window, cx)
+                if this.settings_open && !this.panel_layout.is_collapsed() {
+                    this.close_settings(window, cx);
+                } else {
+                    this.open_settings(None, window, cx);
+                }
             }))
+            .on_action(cx.listener(|this, _: &NewConversation, window, cx| {
+                this.close_settings(window, cx);
+                this.chat
+                    .update(cx, |chat, cx| chat.new_conversation(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ToggleConversations, window, cx| {
+                this.close_settings(window, cx);
+                this.chat
+                    .update(cx, |chat, cx| chat.toggle_history(window, cx));
+            }))
+            // Escape leaves Settings, as it leaves Conversations; a field or recorder
+            // that uses Escape handles it first.
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if this.settings_open
+                        && event.keystroke.key == "escape"
+                        && !event.keystroke.modifiers.modified()
+                    {
+                        this.close_settings(window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .child(tooltips::overlay(window, cx))
             .when(self.panel_layout.is_collapsed(), |this| {
                 this.child(self.render_pill(cx))
@@ -3019,6 +3051,8 @@ fn main() {
             KeyBinding::new("cmd-h", Hide, None),
             KeyBinding::new("cmd-,", ShowSettings, None),
             KeyBinding::new("cmd-.", Stop, Some("Halfstep")),
+            KeyBinding::new("cmd-n", NewConversation, Some("Halfstep")),
+            KeyBinding::new("cmd-y", ToggleConversations, Some("Halfstep")),
         ]);
         cx.bind_keys(composer_bindings());
         cx.on_action(|_: &Quit, cx| {

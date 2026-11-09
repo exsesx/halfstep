@@ -513,6 +513,32 @@ mod tests {
     }
 
     #[gpui::test]
+    fn escape_collapses_the_panel_only_once_the_suggestion_is_gone(cx: &mut TestAppContext) {
+        let collapsed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (mut window_cx, view) = open(cx);
+        let counter = collapsed.clone();
+        window_cx.update(|_, cx| {
+            cx.on_action(move |_: &crate::Hide, _| counter.set(counter.get() + 1));
+        });
+        suggest(&mut window_cx, &view, "Thanks, that works");
+        focus_composer(&mut window_cx, &view);
+
+        window_cx.simulate_keystrokes("escape");
+        draw(&mut window_cx);
+
+        assert_eq!(
+            collapsed.get(),
+            0,
+            "the first Escape dismisses the suggestion"
+        );
+
+        window_cx.simulate_keystrokes("escape");
+        draw(&mut window_cx);
+
+        assert_eq!(collapsed.get(), 1);
+    }
+
+    #[gpui::test]
     fn without_a_suggestion_tab_stays_with_the_editor(cx: &mut TestAppContext) {
         let (mut window_cx, view) = open(cx);
         focus_composer(&mut window_cx, &view);
