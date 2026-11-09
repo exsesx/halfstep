@@ -2687,8 +2687,10 @@ fn conversation_web_link(link: &str) -> Option<Url> {
     }
 
     let url = Url::parse(link).ok()?;
+    // "https://bank.com@evil.tld" reads as one site and opens another.
+    let has_userinfo = !url.username().is_empty() || url.password().is_some();
 
-    matches!(url.scheme(), "http" | "https")
+    (matches!(url.scheme(), "http" | "https") && !has_userinfo)
         .then_some(url)
         .filter(Url::has_host)
 }
@@ -4069,6 +4071,9 @@ mod tests {
             "https://example.com/\u{2003}",
             "https://example.com\\path",
             "http%3A//example.com",
+            "https://bank.example@evil.example/login",
+            "https://user:pass@example.com/",
+            "https://:pass@example.com/",
         ] {
             assert!(
                 conversation_web_link(link).is_none(),
