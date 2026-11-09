@@ -58,7 +58,11 @@
 //!
 //! Stop and provider failure leave the unfinished inputs queued and the conversation
 //! paused. Resume retries the same batch; when the earlier attempt left text, the
-//! request includes it with a labeled continuation note. Only
+//! request includes it with a labeled continuation note. A new input also ends the
+//! pause: with Queue the unfinished batch retries first and the new input follows,
+//! and with Steer both are answered together. Stop with nothing running and nothing
+//! waiting changes nothing, and withdrawing the last waiting input clears the pause
+//! and its error. Only
 //! [`StreamEvent::Completed`] ends a run successfully: an error or EOF without it fails
 //! the run and keeps the partial text. Every internal update carries its [`RunId`], and
 //! updates for a run that is no longer current are ignored.

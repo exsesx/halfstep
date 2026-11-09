@@ -7,8 +7,8 @@ use async_channel::{Receiver, Sender};
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatError, ChatRequest, ChatStream,
     EngineConfig, EngineEvent, FailureKind, InputMode, MAX_INSTRUCTIONS_BYTES, MessageStatus,
-    ModelSelection, Provider, Role, RunStatus, SessionId, SessionSnapshot, StreamEvent,
-    WorkingState, WorkingStateKind,
+    ModelSelection, Provider, RequestPurpose, Role, RunStatus, SessionId, SessionSnapshot,
+    StreamEvent, WorkingState, WorkingStateKind,
 };
 use tokio::runtime::Handle;
 
@@ -1094,10 +1094,6 @@ async fn registered_account_binding_survives_queued_restart() {
         .create_session("Bound account".to_owned())
         .await
         .expect("create");
-    engine
-        .stop(session.id)
-        .await
-        .expect("pause before accepting queue");
     let selection = ModelSelection {
         provider: Provider::ChatGpt,
         model: "account-model".to_owned(),
@@ -1113,6 +1109,7 @@ async fn registered_account_binding_survives_queued_restart() {
         )
         .await
         .expect("commit bound queued request");
+    assert_eq!(next_attempt(&requests).await.request.selection, selection);
     engine.shutdown().await.expect("shutdown first worker");
 
     let reopened = ChatEngine::open(&database.0, backend, &Handle::current())
@@ -1177,7 +1174,6 @@ async fn summaries_count_messages_whatever_the_title_says() {
         .create_session("New conversation".to_owned())
         .await
         .expect("create written");
-    engine.stop(written.id).await.expect("pause the queue");
     engine
         .submit(written.id, "Hello".to_owned(), InputMode::Queue, model())
         .await
@@ -1197,7 +1193,11 @@ async fn summaries_count_messages_whatever_the_title_says() {
     };
 
     assert_eq!(listed(written.id).title, "New conversation");
-    assert_eq!(listed(written.id).message_count, 1);
+    assert_eq!(
+        listed(written.id).message_count,
+        2,
+        "the input and the reply it started"
+    );
     assert_eq!(listed(untouched.id).message_count, 0);
 }
 
@@ -1216,10 +1216,6 @@ async fn first_accepted_input_titles_default_sessions_with_a_unicode_character_b
             .create_session(original_title.to_owned())
             .await
             .expect("create");
-        engine
-            .stop(session.id)
-            .await
-            .expect("pause to isolate acceptance transaction");
         engine
             .submit(session.id, text.clone(), InputMode::Queue, model())
             .await
@@ -1267,10 +1263,13 @@ async fn first_accepted_input_titles_default_sessions_with_a_unicode_character_b
         );
     }
 
-    assert!(
-        requests.try_recv().is_err(),
-        "title generation requires no provider work"
-    );
+    while let Ok(attempt) = requests.try_recv() {
+        assert_eq!(
+            attempt.request.purpose,
+            RequestPurpose::Reply,
+            "title generation requires no provider work"
+        );
+    }
     engine.shutdown().await.expect("shutdown");
 }
 
@@ -1677,10 +1676,6 @@ async fn pin_updates_and_unpin_removes_legacy_duplicates_while_retired_correctio
     let other_pin = with_other_pin.working_state[1].clone();
 
     engine
-        .stop(session.id)
-        .await
-        .expect("pause before queueing");
-    engine
         .submit(
             session.id,
             "Queued follow-up".into(),
@@ -1689,6 +1684,8 @@ async fn pin_updates_and_unpin_removes_legacy_duplicates_while_retired_correctio
         )
         .await
         .expect("queue follow-up");
+    next_attempt(&requests).await;
+    engine.stop(session.id).await.expect("pause the follow-up");
     let before = engine
         .session(session.id)
         .await
@@ -2760,15 +2757,12 @@ async fn messages_taken_from_the_tray_after_a_failure_read_above_their_reply() {
     let failed = wait_for(&events, |session| session.paused).await;
     assert_eq!(shown(&failed), vec![user("First"), reply("")]);
 
-    // Queue while paused adds to the tray and stays paused.
+    // Queueing while paused continues the queue: the failed batch retries first,
+    // and its message is already above it.
     engine
         .submit(session.id, "hey 4".to_owned(), InputMode::Queue, model())
         .await
         .expect("queue while paused");
-    assert_no_attempt(&requests, "queueing does not resume a paused conversation").await;
-
-    // Resume retries the failed batch; its message is already above it.
-    engine.resume(session.id).await.expect("resume");
     let retry = next_attempt(&requests).await;
     assert!(
         transcript(&retry)

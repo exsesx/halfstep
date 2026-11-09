@@ -1005,9 +1005,11 @@ impl Worker {
                 }
                 None => {}
             }
-
-            session.paused = false;
         }
+
+        // New input continues a stopped or failed queue: in order with Queue, joined
+        // with the unfinished turn with Steer.
+        session.paused = false;
         session.pending.push(pending);
 
         let accepted = AcceptedInput {
@@ -1052,6 +1054,12 @@ impl Worker {
         }
 
         let mut session = self.load(id)?;
+
+        // Nothing waits to be stopped, or it is stopped already.
+        if session.paused || session.pending.is_empty() {
+            return Ok(());
+        }
+
         session.paused = true;
         self.commit(&session, JournalEvent::Paused)
     }
@@ -1189,6 +1197,12 @@ impl Worker {
                 .is_some_and(|active| active.session.id == id && active.compacting());
         if summary_unneeded {
             session.compacting = false;
+        }
+        // With nothing left waiting, there is nothing to pause or to have failed.
+        if session.pending.is_empty() {
+            session.paused = false;
+            session.last_error = None;
+            session.last_failure = None;
         }
         // No title in the event: it can come from another queued input, and the
         // journal would keep it after that input is withdrawn too.

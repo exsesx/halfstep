@@ -1,0 +1,357 @@
+//! Pausing, stopping, holding, and starting the queue across conversations.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_channel::{Receiver, Sender};
+use halfstep_core::{
+    Backend, BackendError, BackendFuture, ChatEngine, ChatRequest, ChatStream, EngineConfig,
+    EngineEvent, FailureKind, InputMode, MessageId, ModelSelection, Provider, Role, RunStatus,
+    SessionId, SessionSnapshot, StreamEvent,
+};
+use rusqlite::Connection;
+use tokio::runtime::Handle;
+
+struct TestDb(PathBuf);
+
+impl TestDb {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(format!("halfstep-queue-{}.sqlite", uuid::Uuid::new_v4())))
+    }
+
+    fn connect(&self) -> Connection {
+        Connection::open(&self.0).expect("open fixture database directly")
+    }
+
+    fn journal_kinds(&self, id: SessionId) -> Vec<String> {
+        let connection = self.connect();
+        let mut statement = connection
+            .prepare("SELECT payload FROM events WHERE session_id = ?1 ORDER BY sequence")
+            .expect("prepare journal query");
+
+        statement
+            .query_map([id.to_string()], |row| row.get::<_, String>(0))
+            .expect("query journal")
+            .map(|payload| {
+                let payload: serde_json::Value =
+                    serde_json::from_str(&payload.expect("read payload")).expect("JSON");
+
+                payload["kind"].as_str().expect("event kind").to_owned()
+            })
+            .collect()
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+    }
+}
+
+struct Attempt {
+    request: ChatRequest,
+    output: Sender<Result<StreamEvent, BackendError>>,
+}
+
+impl Attempt {
+    fn last_user(&self) -> &str {
+        self.request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map_or("", |message| message.content.as_str())
+    }
+
+    async fn delta(&self, text: &str) {
+        let _ = self
+            .output
+            .send(Ok(StreamEvent::TextDelta(text.to_owned())))
+            .await;
+    }
+
+    async fn complete(&self, text: &str) {
+        self.delta(text).await;
+        let _ = self
+            .output
+            .send(Ok(StreamEvent::Completed {
+                finish_reason: Some("stop".to_owned()),
+            }))
+            .await;
+    }
+
+    async fn fail(&self) {
+        let _ = self
+            .output
+            .send(Err(BackendError::new(
+                FailureKind::ModelUnavailable,
+                "model is unavailable",
+            )))
+            .await;
+    }
+}
+
+struct TestBackend {
+    requests: Sender<Attempt>,
+}
+
+impl Backend for TestBackend {
+    fn stream(&self, request: ChatRequest) -> BackendFuture<'_> {
+        Box::pin(async move {
+            let (output, receiver) = async_channel::bounded(8);
+            self.requests
+                .send(Attempt { request, output })
+                .await
+                .map_err(|_| BackendError::new(FailureKind::Interrupted, "test closed"))?;
+            let stream = futures_util::stream::unfold(receiver, |receiver| async move {
+                receiver.recv().await.ok().map(|event| (event, receiver))
+            });
+
+            Ok(Box::pin(stream) as ChatStream)
+        })
+    }
+}
+
+struct Fixture {
+    engine: ChatEngine,
+    requests: Receiver<Attempt>,
+    events: Receiver<EngineEvent>,
+}
+
+impl Fixture {
+    async fn open(database: &TestDb) -> Self {
+        Self::open_with(database, EngineConfig::default()).await
+    }
+
+    async fn open_with(database: &TestDb, config: EngineConfig) -> Self {
+        let (requests, receiver) = async_channel::bounded(8);
+        let engine = ChatEngine::open_with_config(
+            &database.0,
+            Arc::new(TestBackend { requests }),
+            &Handle::current(),
+            config,
+        )
+        .await
+        .expect("open fixture storage");
+        let events = engine.subscribe().await.expect("subscribe");
+
+        Self {
+            engine,
+            requests: receiver,
+            events,
+        }
+    }
+
+    async fn create(&self) -> SessionId {
+        self.engine
+            .create_session("Queue".to_owned())
+            .await
+            .expect("create session")
+            .id
+    }
+
+    async fn send(&self, session: SessionId, text: &str, mode: InputMode) -> MessageId {
+        self.engine
+            .submit(session, text.to_owned(), mode, model())
+            .await
+            .expect("accept input")
+            .message_id
+    }
+
+    async fn load(&self, session: SessionId) -> SessionSnapshot {
+        self.engine.session(session).await.expect("load session")
+    }
+
+    async fn attempt(&self) -> Attempt {
+        tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
+            .await
+            .expect("provider attempt is scheduled")
+            .expect("test backend stays open")
+    }
+
+    async fn wait_for(
+        &self,
+        session: SessionId,
+        condition: impl Fn(&SessionSnapshot) -> bool,
+    ) -> SessionSnapshot {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let EngineEvent::SessionChanged(changed) =
+                    self.events.recv().await.expect("worker stays open")
+                    && changed.id == session
+                    && condition(&changed)
+                {
+                    return changed;
+                }
+            }
+        })
+        .await
+        .expect("expected transition occurs")
+    }
+
+    /// Sends `text` and lets its reply finish.
+    async fn exchange(&self, session: SessionId, text: &str) {
+        self.send(session, text, InputMode::Queue).await;
+        self.attempt().await.complete("Answer").await;
+        self.wait_for(session, |state| state.pending.is_empty())
+            .await;
+    }
+}
+
+fn model() -> ModelSelection {
+    ModelSelection {
+        provider: Provider::OpenAi,
+        model: "fixture-model".to_owned(),
+        account_id: None,
+        display_name: None,
+    }
+}
+
+#[tokio::test]
+async fn a_queued_send_on_a_stopped_conversation_runs_its_queue_in_order() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    let session = fixture.create().await;
+    fixture.send(session, "Stopped", InputMode::Queue).await;
+    fixture.attempt().await;
+    let stopped = fixture.engine.stop(session).await.expect("stop");
+    assert!(stopped.paused);
+
+    fixture.send(session, "Later", InputMode::Queue).await;
+
+    assert!(!fixture.load(session).await.paused);
+    let retried = fixture.attempt().await;
+    assert_eq!(
+        retried.last_user(),
+        "Stopped",
+        "the stopped input goes first"
+    );
+    retried.complete("Stopped answer").await;
+    let later = fixture.attempt().await;
+    assert_eq!(later.last_user(), "Later");
+    later.complete("Later answer").await;
+    let finished = fixture
+        .wait_for(session, |state| state.pending.is_empty())
+        .await;
+    assert!(!finished.paused);
+    fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_queued_send_after_a_failure_starts_and_clears_the_error() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    let session = fixture.create().await;
+    fixture.send(session, "Failed", InputMode::Queue).await;
+    fixture.attempt().await.fail().await;
+    let failed = fixture
+        .wait_for(session, |state| state.last_error.is_some())
+        .await;
+    assert!(failed.paused);
+
+    fixture
+        .send(session, "Ask about screen", InputMode::Queue)
+        .await;
+
+    let accepted = fixture.load(session).await;
+    assert!(!accepted.paused);
+    assert_eq!(accepted.last_error, None);
+    assert_eq!(accepted.last_failure, None);
+    assert_eq!(fixture.attempt().await.last_user(), "Failed");
+    fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn withdrawing_a_blocked_input_leaves_an_idle_unpaused_conversation() {
+    let database = TestDb::new();
+    let fixture = Fixture::open_with(
+        &database,
+        EngineConfig {
+            context_budget_bytes: Some(1024),
+            ..EngineConfig::default()
+        },
+    )
+    .await;
+    let session = fixture.create().await;
+    let blocked = fixture
+        .send(session, &"x".repeat(4 * 1024), InputMode::Queue)
+        .await;
+    let paused = fixture
+        .wait_for(session, |state| state.last_error.is_some())
+        .await;
+    assert!(paused.paused);
+
+    let withdrawn = fixture
+        .engine
+        .remove_queued(session, blocked)
+        .await
+        .expect("withdraw");
+
+    assert!(withdrawn.pending.is_empty());
+    assert!(!withdrawn.paused);
+    assert_eq!(withdrawn.last_error, None);
+    assert_eq!(withdrawn.last_failure, None);
+    fixture.send(session, "Short", InputMode::Queue).await;
+    assert_eq!(fixture.attempt().await.last_user(), "Short");
+    fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn stop_after_the_reply_finished_changes_nothing() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    let session = fixture.create().await;
+    fixture.exchange(session, "Question").await;
+    let journal = database.journal_kinds(session);
+
+    let stopped = fixture.engine.stop(session).await.expect("stop");
+
+    assert!(!stopped.paused);
+    assert_eq!(stopped.runs[0].status, RunStatus::Complete);
+    assert_eq!(
+        database.journal_kinds(session),
+        journal,
+        "nothing journaled"
+    );
+    fixture.send(session, "Next", InputMode::Queue).await;
+    assert_eq!(fixture.attempt().await.last_user(), "Next");
+    fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn stop_racing_a_completion_leaves_the_finished_reply_alone() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    let session = fixture.create().await;
+    fixture.send(session, "Question", InputMode::Queue).await;
+    let attempt = fixture.attempt().await;
+
+    attempt.complete("Answer").await;
+    let stopped = fixture.engine.stop(session).await.expect("stop");
+
+    let settled = fixture.load(session).await;
+    assert_eq!(settled, stopped);
+    match settled.runs[0].status {
+        RunStatus::Complete => {
+            assert!(!settled.paused, "a finished reply leaves nothing to pause");
+            assert!(settled.pending.is_empty());
+        }
+        RunStatus::Stopped => {
+            assert!(settled.paused, "stopped before the completion arrived");
+            assert_eq!(settled.pending.len(), 1);
+        }
+        status => panic!("unexpected run status {status:?}"),
+    }
+    assert_eq!(
+        database
+            .journal_kinds(session)
+            .iter()
+            .filter(|kind| *kind == "paused")
+            .count(),
+        0
+    );
+    fixture.engine.shutdown().await.expect("shutdown");
+}
