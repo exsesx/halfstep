@@ -243,32 +243,15 @@ pub(crate) struct ChatView {
     message_views: Vec<MessageView>,
     /// The transcript's rows: one per message, hidden ones drawn empty.
     scroller: Entity<MessageScrollerState>,
-    /// The outline tick under the pointer, which grows while hovered.
-    outline_hover: Option<usize>,
-    /// The outline rail's one tab stop.
-    outline_focus: FocusHandle,
-    /// The outline tick the arrow keys last chose; forgotten when the rail loses focus.
-    outline_cursor: Option<usize>,
+    outline: outline::Outline,
     /// The transcript row under the pointer, whose actions show.
     message_hover: Option<usize>,
-    /// The Conversations list's search, kept so reopening starts empty and focused.
-    history_search: Entity<gpui_kit::component::command::CommandState>,
-    /// The Conversations search field, which filters `history_search`.
-    history_query: Entity<gpui_kit::component::input::InputState>,
-    /// The rename dialog's field, and the conversation it renames.
-    rename_input: Entity<gpui_kit::component::input::InputState>,
-    renaming: Option<SessionId>,
-    /// A conversation whose title is being written again.
-    retitling: Option<SessionId>,
-    /// A brief confirmation, such as "Copied", and its counter, which keys its
-    /// entrance and lets only the latest one hide itself.
-    toast: Option<export::Toast>,
-    toast_task: Option<Task<()>>,
+    history: history::History,
+    /// A brief confirmation, such as "Copied", and the task that hides it.
+    toasts: export::Toasts,
     /// Whether times use the 24-hour clock, as the system shows them; read again
     /// each time the window becomes active, since the setting is changed elsewhere.
     clock_24h: bool,
-    /// Which transcript rows were last drawn in view, for the outline.
-    visible_rows: outline::SharedRows,
     events_task: Option<Task<()>>,
     /// Releases streamed text on `reveal::TICK`; only alive while text is held back.
     reveal_task: Option<Task<()>>,
@@ -283,10 +266,7 @@ pub(crate) struct ChatView {
     replying: Option<(SessionId, String)>,
     /// Clears an informational notice once it has been read; see [`Self::show_notice`].
     notice_task: Option<Task<()>>,
-    capturing: bool,
-    /// When the capture under way started; see [`Self::capture_in_flight`].
-    capture_started: Option<Instant>,
-    capture_task: Option<Task<()>>,
+    capture: screen_ask::Capture,
     screen_permission: ScreenPermission,
     pending_images: Vec<PendingImage>,
     /// Long pasted or dropped text, sent ahead of what is typed.
@@ -331,7 +311,7 @@ impl ChatView {
             cx.new(|cx| TextareaState::new(window, cx).placeholder(suggestion::PLACEHOLDER));
         let dictation = Dictation::new(cx.new(SpeechState::new), &input, window, cx);
         let scroller = Self::new_scroller(0, cx);
-        let (history_search, history_query, rename_input) = history::new_state(window, cx);
+        let history = history::new_state(window, cx);
         let mut view = Self {
             input,
             send_mode: settings.send_mode,
@@ -352,19 +332,11 @@ impl ChatView {
             sessions: Vec::new(),
             message_views: Vec::new(),
             scroller,
-            outline_hover: None,
-            outline_focus: cx.focus_handle().tab_stop(true),
-            outline_cursor: None,
+            outline: outline::Outline::new(cx),
             message_hover: None,
-            history_search,
-            history_query,
-            rename_input,
-            renaming: None,
-            retitling: None,
-            toast: None,
-            toast_task: None,
+            history,
+            toasts: export::Toasts::default(),
             clock_24h: halfstep_macos::uses_24_hour_clock(),
-            visible_rows: outline::SharedRows::default(),
             events_task: None,
             reveal_task: None,
             screen: Screen::Conversation,
@@ -374,9 +346,7 @@ impl ChatView {
             notice: None,
             replying: None,
             notice_task: None,
-            capturing: false,
-            capture_started: None,
-            capture_task: None,
+            capture: screen_ask::Capture::default(),
             screen_permission: ScreenPermission::default(),
             pending_images: Vec::new(),
             pending_texts: Vec::new(),
@@ -415,8 +385,8 @@ impl ChatView {
             }
         })
         .detach();
-        cx.on_blur(&view.outline_focus, window, |this, _, cx| {
-            this.outline_cursor = None;
+        cx.on_blur(&view.outline.focus, window, |this, _, cx| {
+            this.outline.cursor = None;
             cx.notify();
         })
         .detach();
@@ -722,10 +692,10 @@ impl ChatView {
             .is_none_or(|current| current.id != snapshot.id);
         if switched {
             self.message_views.clear();
-            self.outline_hover = None;
-            self.outline_cursor = None;
+            self.outline.hover = None;
+            self.outline.cursor = None;
             self.message_hover = None;
-            self.visible_rows.borrow_mut().forget_overflow();
+            self.outline.rows.borrow_mut().forget_overflow();
             self.scroller
                 .update(cx, |scroller, cx| scroller.reset(0, cx));
         }
@@ -1100,7 +1070,7 @@ impl ChatView {
             ComposerAction::Queue => InputMode::Queue,
             ComposerAction::Steer => InputMode::Steer,
         };
-        if self.busy || self.capturing {
+        if self.busy || self.capture.running {
             return;
         }
         let text = self.input.read(cx).value().to_string();
@@ -1458,9 +1428,10 @@ impl ChatView {
     /// Whether a capture is under way and still within the time a capture takes.
     /// One running longer is treated as stuck, so a new capture can replace it.
     fn capture_in_flight(&self) -> bool {
-        self.capturing
+        self.capture.running
             && self
-                .capture_started
+                .capture
+                .started
                 .is_some_and(|started| started.elapsed() < CAPTURE_STUCK_AFTER)
     }
 
@@ -1473,8 +1444,8 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> impl Future<Output = Result<halfstep_macos::CapturedImage, halfstep_macos::CaptureError>> + use<>
     {
-        self.capturing = true;
-        self.capture_started = Some(Instant::now());
+        self.capture.running = true;
+        self.capture.started = Some(Instant::now());
 
         let (sender, receiver) = async_channel::bounded(1);
         let captured = sender.clone();
@@ -1510,7 +1481,7 @@ impl ChatView {
             self.notice = Some("Capturing this display once…".to_owned());
         }
         let capture = self.begin_capture(display_id, cx);
-        self.capture_task = Some(cx.spawn(async move |view, cx| {
+        self.capture.task = Some(cx.spawn(async move |view, cx| {
             let result = capture.await;
             let thumbnail = match &result {
                 Ok(capture) => {
@@ -1521,7 +1492,7 @@ impl ChatView {
                 Err(_) => None,
             };
             let _ = view.update(cx, |this, cx| {
-                this.capturing = false;
+                this.capture.running = false;
                 this.notice = None;
                 match result {
                     Ok(capture) => {
@@ -2068,7 +2039,7 @@ impl ChatView {
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 this.hover_message(index, *hovered, cx)
             }))
-            .child(outline::track_row(self.visible_rows.clone(), index))
+            .child(outline::track_row(self.outline.rows.clone(), index))
             .children(day_marker)
             .child(
                 MessageRow::new()
@@ -2113,7 +2084,7 @@ impl ChatView {
             .w_full()
             .relative()
             .overflow_hidden()
-            .child(outline::track_viewport(self.visible_rows.clone()))
+            .child(outline::track_viewport(self.outline.rows.clone()))
             .when(has_messages, |this| {
                 this.child(
                     MessageScroller::new(
@@ -2148,7 +2119,7 @@ impl ChatView {
             })
             .children(self.render_outline(window, cx))
             .child(outline::settle_rows(
-                self.visible_rows.clone(),
+                self.outline.rows.clone(),
                 self.scroller.clone(),
                 cx.weak_entity(),
             ))
@@ -2412,7 +2383,7 @@ impl ChatView {
                                             "Attach images, PDFs or text files",
                                         )
                                         // Text files attach past the image limit.
-                                        .disabled(self.busy || self.capturing)
+                                        .disabled(self.busy || self.capture.running)
                                         .on_click(
                                             cx.listener(|this, _, window, cx| {
                                                 this.choose_images(window, cx)
@@ -2478,7 +2449,7 @@ impl ChatView {
                                         )
                                         .disabled(
                                             self.busy
-                                                || self.capturing
+                                                || self.capture.running
                                                 || self.engine.is_none()
                                                 || !self.has_draft(cx),
                                         )
@@ -2736,7 +2707,7 @@ impl Render for ChatView {
         self.sync_suggestion(window, cx);
         let error = self.visible_error().map(|error| ui_kit::sentence(&error));
 
-        let toast = self.toast.clone().map(|toast| {
+        let toast = self.toasts.shown.clone().map(|toast| {
             let pill = h_flex()
                 .id(("toast-pill", toast.key))
                 .debug_selector(|| "toast".to_owned())
@@ -2783,10 +2754,11 @@ impl Render for ChatView {
                     match this.screen {
                         Screen::Conversation => return,
                         Screen::ConfirmDelete(_) => this.show_history(window, cx),
-                        Screen::History if !this.history_query.read(cx).value().is_empty() => {
-                            this.history_query
+                        Screen::History if !this.history.query.read(cx).value().is_empty() => {
+                            this.history
+                                .query
                                 .update(cx, |query, cx| query.set_value("", window, cx));
-                            this.history_search.update(cx, |list, cx| {
+                            this.history.search.update(cx, |list, cx| {
                                 list.set_query("", window, cx);
                                 list.set_selected_index(None, window, cx);
                             });
@@ -3327,7 +3299,7 @@ mod alignment_tests {
             .collect::<Vec<_>>();
         let input = cx.new(|cx| TextareaState::new(window, cx));
         let dictation = Dictation::new(cx.new(SpeechState::new), &input, window, cx);
-        let (history_search, history_query, rename_input) = history::new_state(window, cx);
+        let history = history::new_state(window, cx);
 
         ChatView {
             input,
@@ -3348,19 +3320,11 @@ mod alignment_tests {
             context_usage: RefCell::default(),
             sessions: Vec::new(),
             scroller: ChatView::new_scroller(message_views.len(), cx),
-            outline_hover: None,
-            outline_focus: cx.focus_handle().tab_stop(true),
-            outline_cursor: None,
+            outline: outline::Outline::new(cx),
             message_hover: None,
-            history_search,
-            history_query,
-            rename_input,
-            renaming: None,
-            retitling: None,
-            toast: None,
-            toast_task: None,
+            history,
+            toasts: export::Toasts::default(),
             clock_24h: true,
-            visible_rows: outline::SharedRows::default(),
             message_views,
             events_task: None,
             reveal_task: None,
@@ -3371,9 +3335,7 @@ mod alignment_tests {
             notice: None,
             replying: None,
             notice_task: None,
-            capturing: false,
-            capture_started: None,
-            capture_task: None,
+            capture: screen_ask::Capture::default(),
             screen_permission: ScreenPermission::default(),
             pending_images: Vec::new(),
             pending_texts: Vec::new(),

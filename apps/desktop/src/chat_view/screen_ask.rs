@@ -1,4 +1,6 @@
-use gpui_kit::Context;
+use std::time::Instant;
+
+use gpui_kit::{Context, Task};
 use halfstep_core::{ImageInput, InputMode};
 use halfstep_macos::CaptureError;
 
@@ -11,6 +13,15 @@ const BUSY_TOAST: &str = "Finishing the last request. Try again in a moment.";
 const NO_MODEL_ERROR: &str =
     "Connect a provider and choose a model in Settings before asking about the screen.";
 const CAPTURING_TOAST: &str = "Still capturing the screen. Try again in a moment.";
+
+/// The screen capture under way, for the draft or for asking about the screen.
+#[derive(Default)]
+pub(super) struct Capture {
+    pub running: bool,
+    /// When the capture under way started; see [`ChatView::capture_in_flight`].
+    pub started: Option<Instant>,
+    pub task: Option<Task<()>>,
+}
 
 impl ChatView {
     /// Captures one display and sends it to the open conversation with a generic prompt.
@@ -52,10 +63,10 @@ impl ChatView {
         let capture = self.begin_capture(display_id, cx);
         cx.notify();
 
-        self.capture_task = Some(cx.spawn(async move |view, cx| {
+        self.capture.task = Some(cx.spawn(async move |view, cx| {
             let capture = capture.await;
             let image = view.update(cx, |this, cx| {
-                this.capturing = false;
+                this.capture.running = false;
                 this.notice = None;
                 cx.notify();
 
@@ -199,9 +210,9 @@ mod tests {
 
         assert!(!started);
         view.read_with(&window_cx, |chat, _| {
-            assert!(!chat.capturing);
+            assert!(!chat.capture.running);
             assert_eq!(
-                chat.toast.as_ref().map(|toast| toast.text.as_ref()),
+                chat.toasts.shown.as_ref().map(|toast| toast.text.as_ref()),
                 Some(BUSY_TOAST)
             );
         });

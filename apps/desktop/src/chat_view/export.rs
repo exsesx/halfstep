@@ -204,6 +204,13 @@ pub(super) struct Toast {
     pub leaving: bool,
 }
 
+/// The toast shown, if any, and the task that hides it.
+#[derive(Default)]
+pub(super) struct Toasts {
+    pub shown: Option<Toast>,
+    pub task: Option<gpui_kit::Task<()>>,
+}
+
 impl ChatView {
     /// Shows `text` at the bottom left for as long as it takes to read, then lets
     /// it sink away.
@@ -213,22 +220,26 @@ impl ChatView {
         kind: ToastKind,
         cx: &mut Context<Self>,
     ) {
-        let key = self.toast.as_ref().map_or(0, |toast| toast.key + 1);
+        let key = self.toasts.shown.as_ref().map_or(0, |toast| toast.key + 1);
         let shown_for = super::reading_time(text);
-        self.toast = Some(Toast {
+        self.toasts.shown = Some(Toast {
             text: text.into(),
             kind,
             key,
             leaving: false,
         });
-        self.toast_task = Some(cx.spawn(async move |view, cx| {
-            let latest =
-                |this: &ChatView| this.toast.as_ref().is_some_and(|toast| toast.key == key);
+        self.toasts.task = Some(cx.spawn(async move |view, cx| {
+            let latest = |this: &ChatView| {
+                this.toasts
+                    .shown
+                    .as_ref()
+                    .is_some_and(|toast| toast.key == key)
+            };
 
             cx.background_executor().timer(shown_for).await;
             let _ = view.update(cx, |this, cx| {
                 if latest(this) {
-                    if let Some(toast) = this.toast.as_mut() {
+                    if let Some(toast) = this.toasts.shown.as_mut() {
                         toast.leaving = true;
                     }
                     cx.notify();
@@ -238,7 +249,7 @@ impl ChatView {
             cx.background_executor().timer(crate::ui_kit::LEAVE).await;
             let _ = view.update(cx, |this, cx| {
                 if latest(this) {
-                    this.toast = None;
+                    this.toasts.shown = None;
                     cx.notify();
                 }
             });

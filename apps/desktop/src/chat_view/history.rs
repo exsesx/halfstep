@@ -70,13 +70,14 @@ impl ChatView {
         self.cancel_queued_edit(cx);
         self.stop_dictation(cx);
         self.screen = Screen::History;
-        self.history_query
+        self.history
+            .query
             .update(cx, |query, cx| query.set_value("", window, cx));
-        self.history_search.update(cx, |search, cx| {
+        self.history.search.update(cx, |search, cx| {
             search.set_query("", window, cx);
             search.set_selected_index(None, window, cx);
         });
-        window.focus(&self.history_query.focus_handle(cx), cx);
+        window.focus(&self.history.query.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -94,7 +95,7 @@ impl ChatView {
         }
         cx.stop_propagation();
 
-        let list = self.history_search.clone();
+        let list = self.history.search.clone();
         let highlighted = list.read(cx).selected_index().is_some();
         list.update(cx, |list, cx| list.focus(window, cx));
         match key {
@@ -117,10 +118,11 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.renaming = Some(id);
-        self.rename_input
+        self.history.renaming = Some(id);
+        self.history
+            .rename_input
             .update(cx, |input, cx| input.set_value(title, window, cx));
-        let input = self.rename_input.clone();
+        let input = self.history.rename_input.clone();
         let owner = cx.weak_entity();
         window.open_dialog(cx, move |dialog, window, cx| {
             let metrics = UiMetrics::read(cx);
@@ -163,15 +165,15 @@ impl ChatView {
         });
         // Once, not in the builder: Kit rebuilds the dialog every frame, and focusing
         // there would pull Tab focus back from the buttons.
-        let input = self.rename_input.focus_handle(cx);
+        let input = self.history.rename_input.focus_handle(cx);
         window.focus(&input, cx);
     }
 
     fn finish_rename(&mut self, cx: &mut Context<Self>) {
-        let (Some(id), Some(engine)) = (self.renaming.take(), self.engine.clone()) else {
+        let (Some(id), Some(engine)) = (self.history.renaming.take(), self.engine.clone()) else {
             return;
         };
-        let title = self.rename_input.read(cx).value().to_string();
+        let title = self.history.rename_input.read(cx).value().to_string();
         cx.spawn(async move |view, cx| {
             let result = engine.rename_session(id, title).await;
             let sessions = engine.list_sessions().await;
@@ -205,13 +207,13 @@ impl ChatView {
         let Some(engine) = self.engine.clone() else {
             return;
         };
-        self.retitling = Some(id);
+        self.history.retitling = Some(id);
         cx.notify();
         cx.spawn(async move |view, cx| {
             let result = engine.regenerate_title(id).await;
             let sessions = engine.list_sessions().await;
             let _ = view.update(cx, |this, cx| {
-                this.retitling = None;
+                this.history.retitling = None;
                 this.apply_title_change(id, result, sessions, cx);
             });
         })
@@ -222,7 +224,7 @@ impl ChatView {
         let metrics = UiMetrics::read(cx);
         let search_ring = ui_kit::keyboard_focused(
             "history-search-focus",
-            &self.history_query.focus_handle(cx),
+            &self.history.query.focus_handle(cx),
             window,
             cx,
         );
@@ -244,7 +246,7 @@ impl ChatView {
 
         // The list's own search field is a bare line; this one is framed like
         // every other field, and filters the list as it changes.
-        let mut command = Command::new(&self.history_search)
+        let mut command = Command::new(&self.history.search)
             .searchable(false)
             .bordered(false)
             .max_h(gpui_kit::relative(1.))
@@ -295,7 +297,7 @@ impl ChatView {
                 let session = (*session).clone();
                 let id = session.id;
                 let open = current == Some(id);
-                let retitling = self.retitling == Some(id);
+                let retitling = self.history.retitling == Some(id);
                 let time = timestamps::clock_time(
                     halfstep_macos::local_time(session.updated_at_ms),
                     clock_24h,
@@ -398,7 +400,7 @@ impl ChatView {
             command = command.group(CommandGroup::new().label(group.label.clone()).items(items));
         }
 
-        let list = self.history_search.clone();
+        let list = self.history.search.clone();
 
         v_flex()
             .id("conversation-history")
@@ -416,7 +418,7 @@ impl ChatView {
                         cx.listener(|this, event, window, cx| this.search_key(event, window, cx)),
                     )
                     .child(
-                        Input::new(&self.history_query)
+                        Input::new(&self.history.query)
                             .with_size(metrics.control_size())
                             .focus_bordered(search_ring)
                             .cleanable(true)
@@ -450,16 +452,26 @@ impl ChatView {
 /// The list, its search field and the rename dialog's field, created with the
 /// view. Typing in the search filters the list; Return in the rename field
 /// renames, as the dialog's button does.
-pub(super) fn new_state(
-    window: &mut Window,
-    cx: &mut Context<ChatView>,
-) -> (Entity<CommandState>, Entity<InputState>, Entity<InputState>) {
+/// The Conversations screen's fields, and the rename dialog's.
+pub(super) struct History {
+    /// The list's search, kept so reopening starts empty and focused.
+    pub search: Entity<CommandState>,
+    /// The search field, which filters `search`.
+    pub query: Entity<InputState>,
+    /// The rename dialog's field, and the conversation it renames.
+    pub rename_input: Entity<InputState>,
+    pub renaming: Option<SessionId>,
+    /// A conversation whose title is being written again.
+    pub retitling: Option<SessionId>,
+}
+
+pub(super) fn new_state(window: &mut Window, cx: &mut Context<ChatView>) -> History {
     let search = cx.new(|cx| CommandState::new(window, cx));
     let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search conversations"));
     cx.subscribe_in(&query, window, |this, query, event, window, cx| {
         if let InputEvent::Change = event {
             let text = query.read(cx).value();
-            this.history_search.update(cx, |list, cx| {
+            this.history.search.update(cx, |list, cx| {
                 list.set_query(text.clone(), window, cx);
                 if text.is_empty() {
                     list.set_selected_index(None, window, cx);
@@ -477,7 +489,13 @@ pub(super) fn new_state(
     })
     .detach();
 
-    (search, query, rename)
+    History {
+        search,
+        query,
+        rename_input: rename,
+        renaming: None,
+        retitling: None,
+    }
 }
 
 #[cfg(test)]

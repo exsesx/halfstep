@@ -14,9 +14,9 @@ use gpui_kit::component::{
     message_scroller::MessageScrollerState, v_flex,
 };
 use gpui_kit::{
-    Anchor, Animation, AnimationExt, AnyElement, Bounds, Context, ElementId, Entity, FontWeight,
-    KeyDownEvent, MouseButton, Orientation, Pixels, Role, SharedString, WeakEntity, Window, canvas,
-    div, prelude::*, px,
+    Anchor, Animation, AnimationExt, AnyElement, App, Bounds, Context, ElementId, Entity,
+    FocusHandle, FontWeight, KeyDownEvent, MouseButton, Orientation, Pixels, Role, SharedString,
+    WeakEntity, Window, canvas, div, prelude::*, px,
 };
 use halfstep_core::{Message, Role as MessageRole, SessionSnapshot, split_message};
 
@@ -242,6 +242,29 @@ pub(super) fn transcript_trailing(metrics: UiMetrics) -> Pixels {
 
 pub(super) type SharedRows = Rc<RefCell<VisibleRows>>;
 
+/// The outline rail's state between frames.
+pub(super) struct Outline {
+    /// The tick under the pointer, which grows while hovered.
+    pub hover: Option<usize>,
+    /// The rail's one tab stop.
+    pub focus: FocusHandle,
+    /// The tick the arrow keys last chose; forgotten when the rail loses focus.
+    pub cursor: Option<usize>,
+    /// Which transcript rows were last drawn in view.
+    pub rows: SharedRows,
+}
+
+impl Outline {
+    pub(super) fn new(cx: &mut App) -> Self {
+        Self {
+            hover: None,
+            focus: cx.focus_handle().tab_stop(true),
+            cursor: None,
+            rows: SharedRows::default(),
+        }
+    }
+}
+
 /// Laid under the transcript, before its rows: starts the frame's record.
 pub(super) fn track_viewport(rows: SharedRows) -> impl IntoElement {
     canvas(
@@ -370,7 +393,7 @@ impl ChatView {
             .unwrap_or_default();
         let scrolls = transcript_scrolls(self.scroller.read(cx));
         let in_view = {
-            let mut rows = self.visible_rows.borrow_mut();
+            let mut rows = self.outline.rows.borrow_mut();
             if turns.len() < MIN_TURNS {
                 rows.rail = Rail::Hidden;
                 return None;
@@ -394,11 +417,12 @@ impl ChatView {
         let long = metrics.spacing(16.);
         let idle = cx.theme().muted_foreground.opacity(0.45);
         let lit = cx.theme().foreground;
-        let hovered = self.outline_hover;
-        let focused = ui_kit::keyboard_focused("outline-focus", &self.outline_focus, window, cx);
+        let hovered = self.outline.hover;
+        let focused = ui_kit::keyboard_focused("outline-focus", &self.outline.focus, window, cx);
         // Until an arrow key moves it, the keyboard starts from the turn in view.
         let cursor = self
-            .outline_cursor
+            .outline
+            .cursor
             .unwrap_or_else(|| in_view.iter().position(|lit| *lit).unwrap_or(0))
             .min(turns.len() - 1);
         let indices = turns.iter().map(|turn| turn.index).collect::<Vec<_>>();
@@ -506,7 +530,7 @@ impl ChatView {
             v_flex()
                 .id("conversation-outline")
                 .debug_selector(|| "conversation-outline".to_owned())
-                .track_focus(&self.outline_focus)
+                .track_focus(&self.outline.focus)
                 .role(Role::Toolbar)
                 .aria_label("Conversation outline")
                 .aria_orientation(Orientation::Vertical)
@@ -539,9 +563,9 @@ impl ChatView {
 
     fn hover_outline_tick(&mut self, position: usize, hovered: bool, cx: &mut Context<Self>) {
         if hovered {
-            self.outline_hover = Some(position);
-        } else if self.outline_hover == Some(position) {
-            self.outline_hover = None;
+            self.outline.hover = Some(position);
+        } else if self.outline.hover == Some(position) {
+            self.outline.hover = None;
         }
         cx.notify();
     }
@@ -560,7 +584,7 @@ impl ChatView {
         }
 
         let last = indices.len().saturating_sub(1);
-        let current = self.outline_cursor.unwrap_or(cursor).min(last);
+        let current = self.outline.cursor.unwrap_or(cursor).min(last);
         let target = match event.keystroke.key.as_str() {
             "up" => current.saturating_sub(1),
             "down" => (current + 1).min(last),
@@ -577,7 +601,7 @@ impl ChatView {
             _ => return,
         };
 
-        self.outline_cursor = Some(target);
+        self.outline.cursor = Some(target);
         cx.stop_propagation();
         cx.notify();
     }
@@ -871,7 +895,7 @@ mod tests {
         view.read_with(window_cx, |chat, cx| {
             let scrolls = transcript_scrolls(chat.scroller.read(cx));
 
-            chat.visible_rows.borrow().wants_frame(scrolls)
+            chat.outline.rows.borrow().wants_frame(scrolls)
         })
     }
 
@@ -910,7 +934,7 @@ mod tests {
         let (mut window_cx, view) = open(long_conversation(6), 600., cx);
         let drawn = |window_cx: &VisualTestContext| {
             view.read_with(window_cx, |chat, _| {
-                chat.visible_rows.borrow().drawn.clone()
+                chat.outline.rows.borrow().drawn.clone()
             })
         };
 
@@ -945,7 +969,7 @@ mod tests {
         init(cx);
         let (mut window_cx, view) = open(long_conversation(6), 600., cx);
         let rail_focused = |window_cx: &mut VisualTestContext| {
-            window_cx.update(|window, cx| view.read(cx).outline_focus.is_focused(window))
+            window_cx.update(|window, cx| view.read(cx).outline.focus.is_focused(window))
         };
 
         let mut stops = 0;
@@ -959,7 +983,7 @@ mod tests {
         window_cx.simulate_keystrokes("end up up");
         draw(&mut window_cx);
         view.read_with(&window_cx, |chat, _| {
-            assert_eq!(chat.outline_cursor, Some(3));
+            assert_eq!(chat.outline.cursor, Some(3));
         });
 
         window_cx.simulate_keystrokes("home down enter");

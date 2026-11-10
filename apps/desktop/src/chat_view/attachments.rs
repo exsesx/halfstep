@@ -427,7 +427,7 @@ impl ChatView {
 
     /// Opens the system file picker for images and text files.
     pub(super) fn choose_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.capturing {
+        if self.busy || self.capture.running {
             return;
         }
 
