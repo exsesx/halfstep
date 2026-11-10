@@ -3312,13 +3312,9 @@ mod alignment_tests {
     };
 
     pub(super) fn fixture(window: &mut Window, cx: &mut Context<ChatView>) -> ChatView {
-        let session: SessionSnapshot = serde_json::from_value(serde_json::json!({
+        let session: SessionSnapshot = crate::test_support::snapshot(serde_json::json!({
             "id": "00000000-0000-0000-0000-000000000001",
             "title": "Alignment fixture",
-            "created_at_ms": 0,
-            "updated_at_ms": 0,
-            "paused": false,
-            "last_error": null,
             "messages": [{
                 "id": "00000000-0000-0000-0000-000000000002",
                 "role": "Assistant",
@@ -3327,9 +3323,7 @@ mod alignment_tests {
                 "created_at_ms": 0,
                 "run_id": null
             }],
-            "pending": [], "runs": [], "working_state": []
-        }))
-        .expect("valid saved conversation fixture");
+        }));
 
         fixture_with(session, window, cx)
     }
@@ -3417,21 +3411,15 @@ mod alignment_tests {
                 "run_id": null
             })
         };
-        let session: SessionSnapshot = serde_json::from_value(serde_json::json!({
+        let session: SessionSnapshot = crate::test_support::snapshot(serde_json::json!({
             "id": "00000000-0000-0000-0000-000000000001",
             "title": "Dated fixture",
-            "created_at_ms": 0,
-            "updated_at_ms": 0,
-            "paused": false,
-            "last_error": null,
             "messages": [
                 message(2, "User", 10 * day),
                 message(3, "Assistant", 10 * day + 60_000),
                 message(4, "User", 12 * day),
             ],
-            "pending": [], "runs": [], "working_state": []
-        }))
-        .expect("valid saved conversation fixture");
+        }));
         let (window, _) = cx
             .update(|cx| {
                 cx.set_global(UiMetrics::default());
@@ -3588,7 +3576,7 @@ mod alignment_tests {
     #[gpui::test]
     fn a_stopped_reply_leads_its_footer_with_the_status(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let session: SessionSnapshot = serde_json::from_value(serde_json::json!({
+        let session: SessionSnapshot = crate::test_support::snapshot(serde_json::json!({
             "id": "00000000-0000-0000-0000-000000000001",
             "title": "Stopped fixture",
             "created_at_ms": 0, "updated_at_ms": 0, "paused": false, "last_error": null,
@@ -3598,9 +3586,7 @@ mod alignment_tests {
                 {"id": "00000000-0000-0000-0000-000000000003", "role": "Assistant", "content": "Hey!",
                  "status": "Interrupted", "created_at_ms": 0, "run_id": null}
             ],
-            "pending": [], "runs": [], "working_state": []
-        }))
-        .expect("valid stopped conversation fixture");
+        }));
         let (window, _) = cx
             .update(|cx| {
                 cx.set_global(UiMetrics::default());
@@ -3642,13 +3628,9 @@ mod alignment_tests {
     #[gpui::test]
     fn a_sent_message_with_code_gets_a_wide_bubble(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let session: SessionSnapshot = serde_json::from_value(serde_json::json!({
+        let session: SessionSnapshot = crate::test_support::snapshot(serde_json::json!({
             "id": "00000000-0000-0000-0000-000000000001",
             "title": "Code bubble fixture",
-            "created_at_ms": 0,
-            "updated_at_ms": 0,
-            "paused": false,
-            "last_error": null,
             "messages": [{
                 "id": "00000000-0000-0000-0000-000000000002",
                 "role": "User",
@@ -3657,9 +3639,7 @@ mod alignment_tests {
                 "created_at_ms": 0,
                 "run_id": null
             }],
-            "pending": [], "runs": [], "working_state": []
-        }))
-        .expect("valid saved conversation fixture");
+        }));
         let (window, _) = cx
             .update(|cx| {
                 cx.set_global(UiMetrics::default());

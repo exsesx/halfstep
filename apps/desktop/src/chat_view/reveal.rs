@@ -536,13 +536,9 @@ mod view_tests {
 
     /// A question and a reply that has just started streaming.
     fn streaming_session() -> SessionSnapshot {
-        serde_json::from_value(serde_json::json!({
+        crate::test_support::snapshot(serde_json::json!({
             "id": "00000000-0000-0000-0000-000000000001",
             "title": "Streaming fixture",
-            "created_at_ms": 0,
-            "updated_at_ms": 0,
-            "paused": false,
-            "last_error": null,
             "messages": [
                 {
                     "id": "00000000-0000-0000-0000-000000000002",
@@ -561,9 +557,7 @@ mod view_tests {
                     "run_id": RUN
                 }
             ],
-            "pending": [], "runs": [], "working_state": []
         }))
-        .expect("valid streaming fixture")
     }
 
     pub(super) fn open(

@@ -218,17 +218,12 @@ mod tests {
     use super::*;
 
     fn session(messages: serde_json::Value, runs: serde_json::Value) -> SessionSnapshot {
-        serde_json::from_value(serde_json::json!({
+        crate::test_support::snapshot(serde_json::json!({
             "id": "00000000-0000-0000-0000-000000000001",
             "title": "Info",
-            "created_at_ms": 0,
-            "updated_at_ms": 0,
-            "paused": false,
-            "last_error": null,
             "messages": messages,
-            "pending": [], "runs": runs, "working_state": []
+            "runs": runs
         }))
-        .expect("valid conversation fixture")
     }
 
     #[test]

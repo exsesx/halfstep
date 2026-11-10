@@ -14,6 +14,8 @@ mod panel_errors;
 mod settings;
 mod settings_view;
 mod shortcut_recorder;
+#[cfg(test)]
+mod test_support;
 mod text_preview;
 mod tooltips;
 mod ui_kit;

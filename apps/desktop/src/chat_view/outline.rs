@@ -670,17 +670,11 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        serde_json::from_value(serde_json::json!({
+        crate::test_support::snapshot(serde_json::json!({
             "id": "00000000-0000-0000-0000-100000000000",
             "title": "Outline fixture",
-            "created_at_ms": 0,
-            "updated_at_ms": 0,
-            "paused": false,
-            "last_error": null,
             "messages": messages,
-            "pending": [], "runs": [], "working_state": []
         }))
-        .expect("valid outline fixture")
     }
 
     /// `count` turns, each with a reply long enough that a few fill the window.

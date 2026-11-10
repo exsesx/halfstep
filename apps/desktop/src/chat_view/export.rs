@@ -265,13 +265,9 @@ mod tests {
 
     #[test]
     fn markdown_lists_the_transcript_with_authors_and_rules() {
-        let session: SessionSnapshot = serde_json::from_value(serde_json::json!({
+        let session: SessionSnapshot = crate::test_support::snapshot(serde_json::json!({
             "id": "00000000-0000-0000-0000-000000000001",
             "title": "Glossary",
-            "created_at_ms": 0,
-            "updated_at_ms": 0,
-            "paused": false,
-            "last_error": null,
             "messages": [
                 {
                     "id": "00000000-0000-0000-0000-000000000002",
@@ -290,9 +286,7 @@ mod tests {
                     "run_id": null
                 }
             ],
-            "pending": [], "runs": [], "working_state": []
-        }))
-        .expect("valid conversation fixture");
+        }));
 
         let text = markdown(&session, true);
 

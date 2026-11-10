@@ -542,13 +542,9 @@ pub(super) mod tests {
             })
         };
 
-        serde_json::from_value(serde_json::json!({
+        crate::test_support::snapshot(serde_json::json!({
             "id": "00000000-0000-0000-0000-000000000009",
             "title": "Queue fixture",
-            "created_at_ms": 0,
-            "updated_at_ms": 0,
-            "paused": false,
-            "last_error": null,
             "messages": [
                 message(1, "User", "Running question", "Complete"),
                 message(2, "Assistant", "Partial", "Streaming"),
@@ -572,9 +568,7 @@ pub(super) mod tests {
                     "resumed_partial": false
                 }
             }],
-            "working_state": []
         }))
-        .expect("valid queue fixture")
     }
 
     /// Starts a run for `input`, as the engine does when its turn comes.

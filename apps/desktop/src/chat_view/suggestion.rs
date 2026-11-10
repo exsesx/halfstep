@@ -350,13 +350,9 @@ mod tests {
 
     /// A conversation whose last reply finished in a completed run.
     fn finished_conversation() -> SessionSnapshot {
-        serde_json::from_value(serde_json::json!({
+        crate::test_support::snapshot(serde_json::json!({
             "id": "00000000-0000-0000-0000-000000000001",
             "title": "Suggestion fixture",
-            "created_at_ms": 0,
-            "updated_at_ms": 0,
-            "paused": false,
-            "last_error": null,
             "messages": [
                 {
                     "id": "00000000-0000-0000-0000-000000000002",
@@ -375,7 +371,6 @@ mod tests {
                     "run_id": "00000000-0000-0000-0000-000000000004"
                 }
             ],
-            "pending": [],
             "runs": [{
                 "id": "00000000-0000-0000-0000-000000000004",
                 "input_id": "00000000-0000-0000-0000-000000000002",
@@ -391,9 +386,7 @@ mod tests {
                     "resumed_partial": false
                 }
             }],
-            "working_state": []
         }))
-        .expect("valid finished conversation fixture")
     }
 
     fn open(cx: &mut TestAppContext) -> (VisualTestContext, gpui_kit::Entity<ChatView>) {
