@@ -2,6 +2,179 @@
 
 Generated from [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.2.0 (2026-11-10)
+
+### Documentation
+
+- Require release validation before tagging (3c51179)
+
+- Clarify privacy boundaries and retained local data (d51302a)
+
+- Match privacy notes to merged behavior and add new-model support to 0.2 (28bb655)
+
+- Make 0.2 the current release and move unbuilt items to 0.3 (6b78ec5)
+
+- **desktop:** Drop two chat view doc lines left from removed functions (d033e20)
+
+### Features
+
+- **providers:** Load model limits and support new model families (0cf4264)
+
+- **desktop:** Add Escape, Cmd-N, Cmd-Y and Cmd-, panel shortcuts (327ffc9)
+
+- **desktop:** Offer to set the open shortcut from the empty conversation (f4bba5f)
+
+### Fixes
+
+- **desktop:** Show startup failures and retry the instance lock (0237318)
+
+- **desktop:** Bound committed shutdown and sanitize quit diagnostics (4849249)
+
+- **desktop:** Expand the panel on native reopen events (25ced99)
+
+- **providers:** Preserve long-running streams and classify failures (b247e44)
+
+- **providers:** Persist live model metadata with desktop catalogs (a2e984a)
+
+- **providers:** Bound renewal and discard spent OAuth sessions (6ecbea1)
+
+- **providers:** Validate image limits before sending requests (2ab6fdb)
+
+- **core:** Let new input end a pause and keep stop from pausing idle work (7a51bcc)
+
+- **core:** Stop another conversation's run only for valid work here (a91afe0)
+
+- **core:** Treat whitespace-only replies as empty (3263a1c)
+
+- **core:** Refuse attachments that one request can never carry (70db071)
+
+- **Breaking:** **core:** Restart dispatch when a hold moves and key its release (0108b38). `ChatEngine::hold_pending` takes a `MessageId` instead
+  of `Option<MessageId>`; release with `ChatEngine::release_pending`.
+
+- **core:** Pause the queue when a reply cannot start (8a6a6a6)
+
+- **core:** Drop pins of a withdrawn input and blank them in the journal (13538c5)
+
+- **core:** Retitle when the queued input a title came from is edited (8620041)
+
+- **core:** Keep only the latest text of edits and chat context in the journal (91a5e93)
+
+- **core:** Match title results to the request that asked for them (24b770f)
+
+- **desktop:** Fetch favicons only for sites the provider reported (a4ef0bd)
+
+- **providers:** Keep common private network names from the icon service (ba475cb)
+
+- **desktop:** Drop site icons that declare more than 256 px (8f04609)
+
+- **desktop:** Refuse conversation links that carry user info (302a47a)
+
+- **desktop:** Keep provider status in its row and stars across sign-out (6a5d5d6)
+
+- **desktop:** Show steer and queue keys only while a reply runs (063a720)
+
+- **desktop:** Let toasts inform without a check and notices be dismissed (3193e58)
+
+- **desktop:** Announce panel errors as alerts and the permission banner as status (2f6917b)
+
+- **desktop:** Offer reset only when a restart or retry did not help (048a6ac)
+
+- **desktop:** Keep queued-message edits and removed text (8e900dd)
+
+- **desktop:** Keep replies running when viewing another conversation (5ab8f6b)
+
+- **desktop:** Use one name for providers and replies across the panel (6608093)
+
+- **desktop:** Keep the dictation button when access is denied (439bf15)
+
+- **desktop:** Capture the panel's display and bound capture time (234a928)
+
+- **desktop:** Refuse global shortcuts that editing or macOS rely on (717c322)
+
+- **desktop:** Keep file pickers above the panel (0e53e08)
+
+- **desktop:** Scale the panel's minimum size with the text size (2a74d34)
+
+- **desktop:** Show the scrollbar without the outline rail and widen the ring target (a735810)
+
+- **desktop:** Explain a missing model without opening Settings on screen asks (e1bcaa4)
+
+- **desktop:** Forget code block views whose blocks moved (aa00fd2)
+
+- **core:** Join a queued send to the stopped turn instead of re-running it (ba21e67)
+
+### Maintenance
+
+- Package on a macOS 26 runner so actool can compile the .icon (6f419a7)
+
+- Harden macOS bundle signing and packaging (de07e9f)
+
+- Validate packaging before release tags (6f56ecb)
+
+- Bump the minor version for breaking changes before 1.0 (1c178a3)
+
+### Performance
+
+- **core:** Count request messages instead of listing their IDs (280de70)
+
+- **core:** Store snapshots apart from the conversation list columns (2e93f86)
+
+- **core:** Delete output deltas once a snapshot absorbs them (93e9c6c)
+
+- **core:** Export over a separate read connection (2e96b8d)
+
+- **core:** Keep recently used snapshots decoded in the worker (310881f)
+
+- **core:** Plan requests without copying history text (212802b)
+
+- **desktop:** Skip empty transcript splices (6c56bf9)
+
+- **desktop:** Cap the outline rail's ticks and reuse row visibility (7cc28dc)
+
+- **macos:** Read local times in one calendar call and remember them (772a5b9)
+
+- **core:** Publish streamed reply text instead of whole snapshots (6f3f77e)
+
+- **desktop:** Make a message's text state when its row is first drawn (a045479)
+
+- **desktop:** Release decoded images and give draft cards thumbnails (529cf0a)
+
+### Refactoring
+
+- **core:** Type journal events and share queue predicates (0416840)
+
+- **core:** Give finishing a run one outcome and fix stale docs (f782431)
+
+- **core:** Give providers and selections their own identity helpers (285eb6c)
+
+- **core:** Configure the engine's app settings in one command (12fb881)
+
+- **desktop:** Run both quit paths through one shutdown helper (e98ea3b)
+
+- **desktop:** Keep panel errors as typed values in one list (b126525)
+
+- **desktop:** Move the Settings screen into its own view (9fad66d)
+
+- **desktop:** Group the chat view's outline, history, toast and capture state (6a5939d)
+
+- **desktop:** Share the chat view's engine command boilerplate (3c473aa)
+
+- **desktop:** Split a transcript row into bubble and action helpers (bac9780)
+
+- **desktop:** Use the kit's one ease-out curve for tooltips (13e6dc0)
+
+### Tests
+
+- **core:** Cover deleting a streaming conversation and a second summary (3b15439)
+
+- **core:** Measure a long conversation through the store and worker (1d4e97b)
+
+- **desktop:** Pin the settings file format byte for byte (6de8904)
+
+- **desktop:** Gather main and chat view test modules at the end (85f0552)
+
+- **desktop:** Build conversation fixtures from one shared envelope (d8f8a36)
+
 ## 0.1.0 (2026-11-09)
 
 ### Documentation
