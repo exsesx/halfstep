@@ -493,15 +493,7 @@ impl ChatView {
         };
         let settings = self.engine_settings();
 
-        cx.spawn(async move |view, cx| {
-            if let Err(error) = engine.configure(settings).await {
-                let _ = view.update(cx, |this, cx| {
-                    this.error = Some(error.to_string());
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.report_failure(async move { engine.configure(settings).await }, cx);
     }
 
     /// Summarizes earlier messages once a request fills `percent` of the model's context.
@@ -1085,10 +1077,9 @@ impl ChatView {
 
             return;
         };
-        let (Some(engine), Some(session)) = (self.engine.clone(), self.snapshot.as_ref()) else {
+        let Some((engine, session_id)) = self.open_session() else {
             return;
         };
-        let session_id = session.id;
         let images = self
             .pending_images
             .iter()
@@ -1199,6 +1190,15 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.error = None;
+        self.report_failure(operation, cx);
+    }
+
+    /// Runs `operation` and shows its error, if it fails, under the composer.
+    fn report_failure<T: 'static>(
+        &mut self,
+        operation: impl Future<Output = Result<T, ChatError>> + 'static,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |view, cx| {
             if let Err(error) = operation.await {
                 let _ = view.update(cx, |this, cx| {
@@ -1210,12 +1210,16 @@ impl ChatView {
         .detach();
     }
 
+    /// The engine and the open conversation, once both are ready.
+    fn open_session(&self) -> Option<(ChatEngine, SessionId)> {
+        Some((self.engine.clone()?, self.snapshot.as_ref()?.id))
+    }
+
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
-        let (Some(engine), Some(session)) = (self.engine.clone(), self.snapshot.as_ref()) else {
+        let Some((engine, id)) = self.open_session() else {
             return;
         };
-        let id = session.id;
-        if !has_unfinished_work(session) {
+        if !self.snapshot.as_ref().is_some_and(has_unfinished_work) {
             return;
         }
         self.session_command(async move { engine.stop(id).await }, cx);
@@ -1229,10 +1233,9 @@ impl ChatView {
 
             return;
         };
-        let (Some(engine), Some(session)) = (self.engine.clone(), self.snapshot.as_ref()) else {
+        let Some((engine, id)) = self.open_session() else {
             return;
         };
-        let id = session.id;
         self.replying_command(
             id,
             async move { engine.resume_with_selection(id, selection).await },
@@ -1241,10 +1244,9 @@ impl ChatView {
     }
 
     fn steer_now(&mut self, message: MessageId, cx: &mut Context<Self>) {
-        let (Some(engine), Some(session)) = (self.engine.clone(), self.snapshot.as_ref()) else {
+        let Some((engine, id)) = self.open_session() else {
             return;
         };
-        let id = session.id;
         self.replying_command(id, async move { engine.steer_now(id, message).await }, cx);
     }
 
@@ -1287,10 +1289,9 @@ impl ChatView {
 
     /// Unpins every source of one pinned text, so duplicates leave together.
     fn unpin(&mut self, sources: Vec<MessageId>, cx: &mut Context<Self>) {
-        let (Some(engine), Some(session)) = (self.engine.clone(), self.snapshot.as_ref()) else {
+        let Some((engine, id)) = self.open_session() else {
             return;
         };
-        let id = session.id;
         self.session_command(
             async move {
                 let mut latest = engine.session(id).await?;

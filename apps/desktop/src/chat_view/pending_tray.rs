@@ -186,15 +186,10 @@ impl ChatView {
         };
 
         if let Some(engine) = self.engine.clone() {
-            cx.spawn(async move |view, cx| {
-                if let Err(error) = engine.release_pending(edit.session, edit.message).await {
-                    let _ = view.update(cx, |this, cx| {
-                        this.error = Some(error.to_string());
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
+            self.report_failure(
+                async move { engine.release_pending(edit.session, edit.message).await },
+                cx,
+            );
         }
         cx.notify();
     }

@@ -49,10 +49,9 @@ impl ChatView {
 
             return false;
         };
-        let (Some(engine), Some(session)) = (self.engine.clone(), self.snapshot.as_ref()) else {
+        let Some((engine, session_id)) = self.open_session() else {
             return false;
         };
-        let session_id = session.id;
         let paused = self.reply_paused_by(session_id);
 
         self.screen = Screen::Conversation;
