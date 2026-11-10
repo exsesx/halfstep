@@ -1,3 +1,4 @@
+mod about;
 mod app_assets;
 mod appearance;
 mod chat_view;
@@ -389,8 +390,9 @@ impl Halfstep {
             async {}
         })
         .detach();
-        let settings_view =
-            cx.new(|cx| SettingsView::new(&settings, connections_view.clone(), window, cx));
+        let data_dir = settings_store.as_ref().and_then(SettingsStore::data_dir);
+        let settings_view = cx
+            .new(|cx| SettingsView::new(&settings, connections_view.clone(), data_dir, window, cx));
         cx.subscribe_in(&settings_view, window, |this, _, event, window, cx| {
             this.handle_settings_event(event, window, cx);
         })

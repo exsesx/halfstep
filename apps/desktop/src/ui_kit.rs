@@ -16,9 +16,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Animation, AnimationExt, AnyElement, App, ClickEvent, ClipboardItem, ElementId, FocusHandle,
-    FontWeight, Half, Hsla, Keystroke, Pixels, SharedString, Transformation, Window, assets, div,
-    hsla, prelude::*, px, relative, size,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, ClipboardItem, ElementId, Entity,
+    FocusHandle, FontWeight, Half, Hsla, Keystroke, Pixels, SharedString, Transformation, Window,
+    assets, div, hsla, prelude::*, px, relative, size,
 };
 
 use crate::{
@@ -323,22 +323,7 @@ impl RenderOnce for CopyButton {
             )
             .accessibility_label(label)
             .when_some(self.focus, |button, focus| button.track_focus(&focus))
-            .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(text(cx)));
-                let reset_state = click_state.downgrade();
-                let reset = cx.spawn(async move |cx| {
-                    cx.background_executor().timer(COPIED_FOR).await;
-                    let _ = reset_state.update(cx, |state, cx| {
-                        state.copied = false;
-                        cx.notify();
-                    });
-                });
-                click_state.update(cx, |state, cx| {
-                    state.copied = true;
-                    state.reset = Some(reset);
-                    cx.notify();
-                });
-            }),
+            .on_click(move |_, _, cx| copy(&click_state, text(cx), cx)),
             UiMetrics::read(cx),
         );
 
@@ -350,6 +335,56 @@ impl RenderOnce for CopyButton {
                 });
             },
         )
+    }
+}
+
+/// Writes `text` to the clipboard and shows `state` as copied for [`COPIED_FOR`].
+fn copy(state: &Entity<CopyState>, text: String, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    let reset_state = state.downgrade();
+    let reset = cx.spawn(async move |cx| {
+        cx.background_executor().timer(COPIED_FOR).await;
+        let _ = reset_state.update(cx, |state, cx| {
+            state.copied = false;
+            cx.notify();
+        });
+    });
+    state.update(cx, |state, cx| {
+        state.copied = true;
+        state.reset = Some(reset);
+        cx.notify();
+    });
+}
+
+/// A settings row's Copy button: an outline button at the control size that
+/// copies `text` and reads "Copied" for [`COPIED_FOR`], like [`copy_button`].
+pub(crate) fn copy_text_button(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+) -> CopyTextButton {
+    CopyTextButton {
+        id: id.into(),
+        text: text.into(),
+    }
+}
+
+#[derive(IntoElement)]
+pub(crate) struct CopyTextButton {
+    id: ElementId,
+    text: SharedString,
+}
+
+impl RenderOnce for CopyTextButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(self.id.clone(), cx, |_, _| CopyState::default());
+        let copied = state.read(cx).copied;
+        let text = self.text;
+
+        Button::new(self.id)
+            .outline()
+            .with_size(UiMetrics::read(cx).control_size())
+            .label(if copied { "Copied" } else { "Copy" })
+            .on_click(move |_, _, cx| copy(&state, text.to_string(), cx))
     }
 }
 

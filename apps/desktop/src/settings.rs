@@ -1,4 +1,8 @@
-use std::{env, fs, io, path::PathBuf, sync::Arc};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use halfstep_core::{
     DEFAULT_COMPACT_AT_PERCENT, InputMode, MAX_COMPACT_AT_PERCENT, MAX_INSTRUCTIONS_BYTES,
@@ -196,6 +200,11 @@ pub(crate) struct LoadedSettings {
 }
 
 impl SettingsStore {
+    /// The folder that holds the settings file and Halfstep's other data.
+    pub fn data_dir(&self) -> Option<PathBuf> {
+        self.file.path().parent().map(Path::to_path_buf)
+    }
+
     pub fn history_path(&self) -> PathBuf {
         self.file.path().with_file_name("conversations.sqlite3")
     }

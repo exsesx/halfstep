@@ -1,6 +1,8 @@
 //! The Settings screen: its tabs, their controls, and the fields that keep state
 //! between frames. The panel applies and saves what the controls change.
 
+use std::path::PathBuf;
+
 use gpui_kit::Focusable as _;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Selectable, Sizable,
@@ -21,6 +23,7 @@ use halfstep_core::{DEFAULT_COMPACT_AT_PERCENT, MAX_COMPACT_AT_PERCENT, MIN_COMP
 use halfstep_macos::{MenuBar, NativeShellError};
 
 use crate::{
+    about::{self, AboutInfo},
     appearance::UiMetrics,
     composer_keys,
     connections_view::ConnectionsView,
@@ -106,15 +109,17 @@ pub(crate) enum SettingsTab {
     Shortcuts,
     Providers,
     Advanced,
+    About,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::General,
         Self::Chat,
         Self::Shortcuts,
         Self::Providers,
         Self::Advanced,
+        Self::About,
     ];
 
     fn label(self) -> &'static str {
@@ -124,6 +129,7 @@ impl SettingsTab {
             Self::Shortcuts => "Shortcuts",
             Self::Providers => "Providers",
             Self::Advanced => "Advanced",
+            Self::About => "About",
         }
     }
 
@@ -172,14 +178,17 @@ pub(crate) struct SettingsView {
     tab_enter: ui_kit::EnterFrom,
     /// The tab bar's scroll, read to show its overflow menu only when tabs overflow.
     tabs_scroll: ScrollHandle,
+    about: AboutInfo,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
 impl SettingsView {
+    /// `data_dir` is the folder holding the settings file, which About can reveal.
     pub(crate) fn new(
         settings: &Settings,
         connections_view: Entity<ConnectionsView>,
+        data_dir: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -259,6 +268,7 @@ impl SettingsView {
             tab: SettingsTab::General,
             tab_enter: ui_kit::EnterFrom::Below,
             tabs_scroll: ScrollHandle::new(),
+            about: AboutInfo::current(data_dir),
         };
         view.sync_shortcut_recorders(settings, cx);
 
@@ -862,6 +872,7 @@ impl Render for SettingsView {
             SettingsTab::Shortcuts => self.render_shortcuts(cx),
             SettingsTab::Providers => Vec::new(),
             SettingsTab::Advanced => self.render_advanced(cx),
+            SettingsTab::About => about::about_sections(&self.about, cx),
         };
         let body = if tab == SettingsTab::Providers {
             // Connections lays out and scrolls its own content.
@@ -881,16 +892,7 @@ impl Render for SettingsView {
                         .pt(metrics.spacing(8.))
                         .pb(metrics.spacing(20.))
                         .gap(metrics.spacing(20.))
-                        .children(sections)
-                        .child(
-                            div()
-                                .text_size(metrics.text(11.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!(
-                                    "Halfstep {} · Settings save automatically on this Mac.",
-                                    short_version()
-                                )),
-                        ),
+                        .children(sections),
                 )
                 .into_any_element()
         };
@@ -912,17 +914,6 @@ impl Render for SettingsView {
                 body,
                 cx,
             ))
-    }
-}
-
-/// The version as the Settings footer names it, major and minor only.
-fn short_version() -> String {
-    let version = env!("CARGO_PKG_VERSION");
-    let mut parts = version.split('.');
-
-    match (parts.next(), parts.next()) {
-        (Some(major), Some(minor)) => format!("{major}.{minor}"),
-        _ => version.to_owned(),
     }
 }
 
@@ -1238,7 +1229,28 @@ mod screen_sharing_layout_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{opacity_after_key, stepped_compact_at};
+    use super::{SettingsTab, opacity_after_key, stepped_compact_at};
+
+    #[test]
+    fn tabs_run_in_order_with_about_last() {
+        let labels = SettingsTab::ALL.map(SettingsTab::label);
+
+        assert_eq!(
+            labels,
+            [
+                "General",
+                "Chat",
+                "Shortcuts",
+                "Providers",
+                "Advanced",
+                "About"
+            ]
+        );
+
+        for (index, tab) in SettingsTab::ALL.into_iter().enumerate() {
+            assert_eq!(tab.index(), index, "{tab:?}");
+        }
+    }
 
     #[test]
     fn summarizing_threshold_steps_by_five_within_its_range() {
