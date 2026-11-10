@@ -38,6 +38,7 @@ plan, not a promise. Items move between releases, and some will be dropped.
 - Inline charts and boxes in replies.
 - Conversation actions (rename, regenerate title, delete) reachable without a
   right-click.
+- Rename a conversation by asking for it in chat.
 
 ## Later
 
