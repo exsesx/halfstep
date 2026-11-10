@@ -110,6 +110,7 @@ const SHIFTED_SYMBOLS: [(&str, &str); 21] = [
 const LAST_FUNCTION_KEY: u8 = 20;
 
 /// What a recorder reports to its owner.
+#[derive(Clone)]
 pub(crate) enum ShortcutRecorderEvent {
     /// Recording started or stopped.
     RecordingChanged,
