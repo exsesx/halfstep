@@ -75,6 +75,15 @@ print(separator.join(flags), end="")
 PY
 )
 export CARGO_ENCODED_RUSTFLAGS
+# Settings > About names the commit a packaged build came from.
+if commit=$(git rev-parse --short HEAD 2>/dev/null); then
+    if [ -n "$(git status --porcelain)" ]; then
+        commit="$commit-dirty"
+    fi
+    export HALFSTEP_COMMIT="$commit"
+else
+    unset HALFSTEP_COMMIT
+fi
 # An explicit target also keeps these release-only flags off host build tools.
 cargo build --locked --release --target aarch64-apple-darwin -p halfstep
 
