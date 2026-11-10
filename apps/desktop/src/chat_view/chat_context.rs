@@ -39,10 +39,10 @@ impl ChatContextEditor {
                 .auto_grow(3, 10)
                 .placeholder(PLACEHOLDER)
         });
-        let events = cx.subscribe_in(&input, window, |this, _, event, _, cx| {
-            if let InputEvent::Blur = event {
-                this.save_chat_context(cx);
-            }
+        let events = cx.subscribe_in(&input, window, |this, _, event, _, cx| match event {
+            InputEvent::Blur => this.save_chat_context(cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
         });
 
         Self {
@@ -254,11 +254,16 @@ impl ChatView {
             cx,
         );
         let metrics = UiMetrics::read(cx);
+        let size = self.chat_context.input.read(cx).value().trim().len();
 
         crate::ui_kit::setting_row(
             "Chat context",
             "Every reply in this conversation sees this. Changes apply from the next reply.",
-            None,
+            Some(crate::ui_kit::size_counter(
+                size,
+                MAX_INSTRUCTIONS_BYTES,
+                cx,
+            )),
             cx,
         )
         .child(crate::ui_kit::framed_field(

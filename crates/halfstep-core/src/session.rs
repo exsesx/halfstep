@@ -360,7 +360,7 @@ pub const MAX_COMPACT_AT_PERCENT: u8 = 95;
 
 /// Most UTF-8 bytes accepted for the standing instructions or for one conversation's
 /// chat context, about 2,700 estimated tokens each. Summarizing cannot shrink either.
-pub const MAX_INSTRUCTIONS_BYTES: usize = 8 * 1024;
+pub const MAX_INSTRUCTIONS_BYTES: usize = 32 * 1024;
 
 /// How full the next request's context is, measured like the request itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -19,7 +19,10 @@ use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Render, ScrollHandle,
     Window, assets, div, prelude::*, px,
 };
-use halfstep_core::{DEFAULT_COMPACT_AT_PERCENT, MAX_COMPACT_AT_PERCENT, MIN_COMPACT_AT_PERCENT};
+use halfstep_core::{
+    DEFAULT_COMPACT_AT_PERCENT, MAX_COMPACT_AT_PERCENT, MAX_INSTRUCTIONS_BYTES,
+    MIN_COMPACT_AT_PERCENT,
+};
 use halfstep_macos::{MenuBar, NativeShellError};
 
 use crate::{
@@ -248,11 +251,15 @@ impl SettingsView {
 
             state
         });
-        cx.subscribe_in(&instructions_input, window, |_, _, event, _, cx| {
-            if let InputEvent::Blur = event {
-                cx.emit(SettingsEvent::CommitInstructions);
-            }
-        })
+        cx.subscribe_in(
+            &instructions_input,
+            window,
+            |_, _, event, _, cx| match event {
+                InputEvent::Blur => cx.emit(SettingsEvent::CommitInstructions),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        )
         .detach();
 
         let view = Self {
@@ -671,7 +678,11 @@ impl SettingsView {
                 [setting_row(
                     "Instructions for every reply",
                     "Sent with every reply in every conversation, and with suggestions. Saved when you leave the field.",
-                    None,
+                    Some(ui_kit::size_counter(
+                        self.instructions(cx).len(),
+                        MAX_INSTRUCTIONS_BYTES,
+                        cx,
+                    )),
                     cx,
                 )
                 .child(ui_kit::framed_field(

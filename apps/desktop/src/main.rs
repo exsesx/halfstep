@@ -1987,7 +1987,7 @@ mod tests {
         let context = too_long_to_quit(false, Some("Trip")).expect("context blocks quit");
 
         assert!(
-            instructions.starts_with("Instructions are over 8 KB"),
+            instructions.starts_with("Instructions are over 32 KB"),
             "{instructions}"
         );
         assert!(context.contains("“Trip”"), "{context}");

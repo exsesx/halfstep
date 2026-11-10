@@ -44,7 +44,7 @@ actions, and sending a message are explicit actions. A request contains the
 executed conversation history and protected working context needed for the reply.
 Your **Instructions** (Settings) are sent at the start of every reply in every
 conversation, and a conversation's **chat context** (its context view) at the start
-of every reply in that conversation; each is at most 8 KB. JSON exports include
+of every reply in that conversation; each is at most 32 KB. JSON exports include
 the chat context, not the instructions; Markdown exports hold the transcript only.
 Use the context view to inspect the stored request manifest. Switching providers
 is explicit; failures never silently fall back to a paid API.

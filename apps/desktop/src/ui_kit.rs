@@ -660,6 +660,34 @@ pub(crate) fn settings_section(
         .into_any_element()
 }
 
+/// How much of a text field's `limit` its `bytes` use, as "1.2 / 32 KB". It always
+/// shows, so the row never shifts, and turns to the danger color once over.
+pub(crate) fn size_counter(bytes: usize, limit: usize, cx: &App) -> AnyElement {
+    let over = bytes > limit;
+    let label = size_counter_label(bytes, limit);
+
+    div()
+        .flex_shrink_0()
+        .text_xs()
+        .text_color(if over {
+            cx.theme().danger
+        } else {
+            cx.theme().muted_foreground
+        })
+        .child(label)
+        .into_any_element()
+}
+
+fn size_counter_label(bytes: usize, limit: usize) -> String {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a few hundred kilobytes at most, shown to one decimal"
+    )]
+    let used = bytes as f64 / 1024.;
+
+    format!("{used:.1} / {} KB", limit / 1024)
+}
+
 /// One settings row: a sentence-case label and its description on the left, the
 /// control on the right. The label keeps a readable minimum width and wraps its
 /// description; when the panel is too narrow for both, the control moves under the
@@ -828,8 +856,15 @@ pub(crate) fn sentence(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::text_label;
+    use super::{size_counter_label, text_label};
     use gpui_kit::Keystroke;
+
+    #[test]
+    fn the_size_counter_reads_in_kilobytes_to_one_decimal() {
+        assert_eq!(size_counter_label(0, 32 * 1024), "0.0 / 32 KB");
+        assert_eq!(size_counter_label(1229, 32 * 1024), "1.2 / 32 KB");
+        assert_eq!(size_counter_label(33 * 1024, 32 * 1024), "33.0 / 32 KB");
+    }
 
     /// gpui 0.3.10 allowed a break before "?", leaving it alone on the next line;
     /// 0.3.11 wraps by Unicode line-break rules (UAX #14).

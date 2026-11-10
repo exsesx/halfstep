@@ -149,7 +149,7 @@ mod tests {
     fn the_size_limit_message_names_kilobytes() {
         assert_eq!(
             PanelError::InstructionsTooLong.message(),
-            "Instructions are limited to 8 KB and were not saved."
+            "Instructions are limited to 32 KB and were not saved."
         );
     }
 }
