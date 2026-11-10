@@ -39,6 +39,7 @@ plan, not a promise. Items move between releases, and some will be dropped.
 - Conversation actions (rename, regenerate title, delete) reachable without a
   right-click.
 - Rename a conversation by asking for it in chat.
+- An option to hide the menu bar item, for a cleaner menu bar when you open Halfstep by shortcut.
 
 ## Later
 
