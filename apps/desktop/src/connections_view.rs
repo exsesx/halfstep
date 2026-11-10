@@ -90,18 +90,20 @@ impl Activity {
     }
 
     /// What the row shows while the action runs. Signing in has its own prompt,
-    /// and checking shows in every status line instead.
+    /// checking shows in every status line instead, and loading models shows as the
+    /// disabled refresh button, so the models list does not shift.
     fn label(self) -> Option<&'static str> {
         match self {
-            Self::Checking | Self::SigningIn => None,
+            Self::Checking | Self::SigningIn | Self::LoadingModels => None,
             Self::SavingKey(_) | Self::Acknowledging => Some("Saving…"),
             Self::SwitchingAccount => Some("Switching account…"),
-            Self::LoadingModels => Some("Loading models…"),
             Self::Disconnecting(Provider::ChatGpt) => Some("Signing out…"),
             Self::Disconnecting(_) => Some("Removing key…"),
         }
     }
 }
+
+const MODELS_HINT: &str = "Star the models you want in the composer's model menu.";
 
 fn model_selection(
     provider: Provider,
@@ -797,7 +799,7 @@ impl ConnectionsView {
                 let message = if count == 0 && this.catalog_errors.is_empty() {
                     "No models were returned. Check account access and try again."
                 } else {
-                    "Star the models you want in the composer's model menu."
+                    MODELS_HINT
                 };
                 this.message = Some((Scope::Models, message.into()));
             },
@@ -1045,6 +1047,10 @@ impl ConnectionsView {
                     .into_any_element(),
             );
         }
+
+        // The models list always has one line above it, so loading does not move it.
+        let message = message
+            .or_else(|| (scope == Scope::Models && error.is_none()).then(|| MODELS_HINT.into()));
 
         if let Some(message) = message {
             notes.push(
