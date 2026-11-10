@@ -1174,7 +1174,7 @@ impl Halfstep {
     /// the unsaved text; with it, Halfstep saves what it can and closes regardless.
     fn quit(&mut self, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
         let too_long = (!discard).then(|| self.edit_too_long_to_save(cx)).flatten();
-        // Quitting from the menu bar, Settings or with Command-Q does not blur the field. While
+        // Quitting from the menu bar or Settings does not blur the field. While
         // an edit is too long to save, Instructions wait, so the limit row does not
         // replace another error; they are committed on the next blur or Quit.
         if too_long.is_none() {
@@ -1836,7 +1836,6 @@ fn main() {
     app.run(move |cx| {
         gpui_kit::init(cx);
         cx.bind_keys([
-            KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-h", Hide, None),
             KeyBinding::new("cmd-,", ShowSettings, None),
             KeyBinding::new("cmd-.", Stop, Some("Halfstep")),
