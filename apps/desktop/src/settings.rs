@@ -405,6 +405,49 @@ mod tests {
     }
 
     #[test]
+    fn the_saved_file_format_is_unchanged() {
+        let saved = r#"{
+  "appearance": "dark",
+  "density": "compact",
+  "send_mode": "command_enter",
+  "composer_mode": "queue",
+  "opacity": 90,
+  "toggle_shortcut": "F8",
+  "ask_screen_shortcut": null,
+  "model_selection": {
+    "provider": "Anthropic",
+    "model": "claude-test",
+    "display_name": "Claude Test",
+    "account_id": null
+  },
+  "favorite_models": [
+    {
+      "provider": "ChatGpt",
+      "model": "gpt-test",
+      "account_id": "account-a"
+    }
+  ],
+  "disabled_providers": [
+    "OpenRouter"
+  ],
+  "fast_models": [],
+  "key_labels": "text",
+  "suggest_next_message": true,
+  "suggestion_model": "chat",
+  "web_search": true,
+  "compact_at_percent": 80,
+  "instructions": "Use metric units.",
+  "hide_from_screen_sharing": false,
+  "standard_pointer": true
+}"#;
+
+        let settings: Settings = serde_json::from_str(saved).expect("saved settings parse");
+        let written = serde_json::to_string_pretty(&settings).expect("settings serialize");
+
+        assert_eq!(written, saved);
+    }
+
+    #[test]
     fn settings_saved_with_the_retired_dock_option_still_load() {
         let mut store = test_store();
         store.save(&Settings::default()).expect("create settings");
