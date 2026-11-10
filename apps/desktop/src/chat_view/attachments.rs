@@ -17,8 +17,9 @@ use gpui_kit::component::{
     notification::Notification,
 };
 use gpui_kit::{
-    AnyElement, ClipboardEntry, ClipboardItem, Context, Div, Image, ImageFormat, MouseButton,
-    PathPromptOptions, Pixels, SharedString, Size, Window, assets, div, prelude::*, px, rems, size,
+    AnyElement, App, ClipboardEntry, ClipboardItem, Context, Div, Image, ImageFormat, MouseButton,
+    PathPromptOptions, Pixels, RenderImage, SharedString, Size, Window, assets, div, prelude::*,
+    px, rems, size,
 };
 use halfstep_core::{
     AttachedText, ImageAttachment, ImageId, ImageInput, MAX_IMAGES_PER_MESSAGE,
@@ -28,7 +29,7 @@ use halfstep_macos::CapturedImage;
 
 use super::{
     ChatView,
-    image_intake::{self, ImageIntake, Intake, Rejection, TextIntake},
+    image_intake::{self, ImageIntake, Intake, Rejection, TextIntake, Thumbnail},
 };
 use crate::{appearance::UiMetrics, settings::Density, text_preview, tooltips::tooltip};
 
@@ -202,20 +203,19 @@ pub(super) struct PendingImage {
     pub input: ImageInput,
     key: u64,
     label: String,
-    /// The picture the card shows: the image, or a PDF's first page. A PDF that could
-    /// not be drawn has none and shows a file icon.
-    preview: Option<Arc<Image>>,
+    /// The card's picture: the image made small, or a PDF's first page. A PDF that
+    /// could not be drawn has none and shows a file icon. Released by
+    /// [`release_drafts`].
+    thumbnail: Option<Arc<RenderImage>>,
     width: usize,
     height: usize,
 }
 
 impl PendingImage {
-    pub fn from_capture(capture: CapturedImage) -> Self {
+    /// A screenshot, with its card picture made off the main thread.
+    pub fn from_capture(capture: CapturedImage, thumbnail: Option<Thumbnail>) -> Self {
         Self {
-            preview: Some(Arc::new(Image::from_bytes(
-                ImageFormat::Jpeg,
-                capture.jpeg.clone(),
-            ))),
+            thumbnail: thumbnail.and_then(card_picture),
             input: ImageInput {
                 mime_type: "image/jpeg".into(),
                 data: capture.jpeg,
@@ -230,22 +230,8 @@ impl PendingImage {
     }
 
     fn from_intake(intake: ImageIntake) -> Self {
-        let preview = match intake.input.mime_type.as_str() {
-            PDF_MIME_TYPE => intake
-                .thumbnail
-                .map(|png| Image::from_bytes(ImageFormat::Png, png)),
-            "image/png" => Some(Image::from_bytes(
-                ImageFormat::Png,
-                intake.input.data.clone(),
-            )),
-            _ => Some(Image::from_bytes(
-                ImageFormat::Jpeg,
-                intake.input.data.clone(),
-            )),
-        };
-
         Self {
-            preview: preview.map(Arc::new),
+            thumbnail: intake.thumbnail.and_then(card_picture),
             input: intake.input,
             label: intake.label,
             key: next_draft_key(),
@@ -266,11 +252,26 @@ impl PendingImage {
             },
             label: "Screenshot".into(),
             key: next_draft_key(),
-            preview: Some(Arc::new(Image::from_bytes(ImageFormat::Jpeg, Vec::new()))),
+            thumbnail: crate::image_preview::bgra_image(vec![u8::MAX; 4], 1, 1),
             width,
             height,
         }
     }
+}
+
+fn card_picture(thumbnail: Thumbnail) -> Option<Arc<RenderImage>> {
+    crate::image_preview::bgra_image(thumbnail.bgra, thumbnail.width, thumbnail.height)
+}
+
+/// Removes the pictures of draft cards that are gone, removed or sent, from the
+/// sprite atlas.
+pub(super) fn release_drafts(images: Vec<PendingImage>, cx: &mut App) {
+    let pictures = images
+        .into_iter()
+        .filter_map(|image| image.thumbnail)
+        .collect();
+
+    crate::image_preview::release(pictures, cx);
 }
 
 /// Long text waiting to be sent with the message, as a card.
@@ -526,9 +527,32 @@ impl ChatView {
     }
 
     fn remove_draft(&mut self, key: u64, cx: &mut Context<Self>) {
-        self.pending_images.retain(|image| image.key != key);
+        let (removed, kept) = std::mem::take(&mut self.pending_images)
+            .into_iter()
+            .partition(|image| image.key == key);
+        self.pending_images = kept;
+        release_drafts(removed, cx);
         self.pending_texts.retain(|text| text.key != key);
         cx.notify();
+    }
+
+    /// Previews a draft image at full size, decoded for the preview alone.
+    fn preview_draft_image(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(image) = self.pending_images.iter().find(|image| image.key == key) else {
+            return;
+        };
+        let format = match image.input.mime_type.as_str() {
+            "image/png" => ImageFormat::Png,
+            _ => ImageFormat::Jpeg,
+        };
+
+        crate::image_preview::show(
+            SharedString::from(image.label.clone()),
+            Arc::new(Image::from_bytes(format, image.input.data.clone())),
+            size(px(image.width as f32), px(image.height as f32)),
+            window,
+            cx,
+        );
     }
 
     /// Replaces a text card with its text in the composer.
@@ -617,7 +641,7 @@ impl ChatView {
         let images = self.pending_images.iter().map(|image| {
             let key = image.key;
             if image.input.mime_type == PDF_MIME_TYPE {
-                let media = match image.preview.clone() {
+                let media = match image.thumbnail.clone() {
                     Some(page) => AttachmentMedia::new().src(page),
                     None => AttachmentMedia::new().child(Icon::new(assets::IconName::FileText)),
                 };
@@ -637,14 +661,12 @@ impl ChatView {
 
                 return (key, card, Some("Open preview"));
             }
-            let Some(preview) = image.preview.clone() else {
+            let Some(thumbnail) = image.thumbnail.clone() else {
                 return (key, chip(("pending-image", key as usize)), None);
             };
-            let dimensions = size(px(image.width as f32), px(image.height as f32));
-            let title = SharedString::from(image.label.clone());
 
             let card = chip(("pending-image", key as usize))
-                .media(AttachmentMedia::new().src(preview.clone()))
+                .media(AttachmentMedia::new().src(thumbnail))
                 .content(
                     AttachmentContent::new()
                         .title(AttachmentTitle::new(image.label.clone()))
@@ -653,15 +675,9 @@ impl ChatView {
                             image.width, image.height
                         ))),
                 )
-                .on_click(move |_, window, cx| {
-                    crate::image_preview::show(
-                        title.clone(),
-                        preview.clone(),
-                        dimensions,
-                        window,
-                        cx,
-                    )
-                });
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.preview_draft_image(key, window, cx)
+                }));
 
             (key, card, Some("Open preview"))
         });

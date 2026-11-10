@@ -2,14 +2,11 @@
 //! before it becomes a draft, and draws its pages for the card thumbnail and the
 //! in-app preview. The text is never read, and nothing is written to disk.
 
-use objc2_core_foundation::{
-    CFData, CFMutableData, CFRetained, CFString, CGFloat, CGPoint, CGRect, CGSize,
-};
+use objc2_core_foundation::{CFData, CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     self as graphics, CGContext, CGDataProvider, CGInterpolationQuality, CGPDFBox, CGPDFDocument,
     CGPDFPage,
 };
-use objc2_image_io::CGImageDestination;
 
 /// Why a PDF's pages could not be counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,10 +31,12 @@ pub fn pdf_page_count(data: &[u8]) -> Result<u32, PdfError> {
     }
 }
 
-/// One drawn PDF page: PNG bytes and their pixel size.
+/// One drawn PDF page: its pixels and their size.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PdfPageImage {
-    pub png: Vec<u8>,
+    /// Four bytes a pixel, blue, green, red, then opaque alpha, row by row from the
+    /// top, as GPUI draws images, so the page needs no encoding to be shown.
+    pub bgra: Vec<u8>,
     pub width: usize,
     pub height: usize,
 }
@@ -82,23 +81,43 @@ pub fn pdf_page_image(
     let transform = CGPDFPage::drawing_transform(Some(&page), CGPDFBox::CropBox, bounds, 0, true);
     CGContext::concat_ctm(Some(&context), transform);
     CGContext::draw_pdf_page(Some(&context), Some(&page));
-    let mut image = graphics::CGBitmapContextCreateImage(Some(&context))?;
-    let (mut width, mut height) = (width, height);
-
-    if trim && let Some(content) = content_bounds(&context, width, height) {
-        let rect = CGRect::new(
-            CGPoint::new(content.0 as CGFloat, content.1 as CGFloat),
-            CGSize::new(content.2 as CGFloat, content.3 as CGFloat),
-        );
-        image = graphics::CGImage::with_image_in_rect(Some(&image), rect)?;
-        (width, height) = (content.2, content.3);
-    }
+    let area = trim
+        .then(|| content_bounds(&context, width, height))
+        .flatten()
+        .unwrap_or((0, 0, width, height));
 
     Some(PdfPageImage {
-        png: encode_png(&image)?,
-        width,
-        height,
+        bgra: bgra_pixels(&context, area, height)?,
+        width: area.2,
+        height: area.3,
     })
+}
+
+/// The drawn pixels in `area`, as left, top, width and height from the top-left
+/// corner, of a context `height` rows tall, in [`PdfPageImage::bgra`] order.
+fn bgra_pixels(
+    context: &CGContext,
+    (left, top, width, height): (usize, usize, usize, usize),
+    rows: usize,
+) -> Option<Vec<u8>> {
+    let stride = graphics::CGBitmapContextGetBytesPerRow(Some(context));
+    let pixels = graphics::CGBitmapContextGetData(Some(context)).cast::<u8>();
+    if pixels.is_null() || stride < (left + width) * 4 || top + height > rows {
+        return None;
+    }
+
+    // SAFETY: The context owns a buffer of `stride` bytes for each of its `rows`,
+    // 4 bytes a pixel in red, green, blue, skipped order, and nothing draws into it
+    // while this reads.
+    let buffer = unsafe { std::slice::from_raw_parts(pixels, stride * rows) };
+    let mut bgra = Vec::with_capacity(width * height * 4);
+    for row in buffer.chunks_exact(stride).skip(top).take(height) {
+        for pixel in row[left * 4..(left + width) * 4].as_chunks::<4>().0 {
+            bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], u8::MAX]);
+        }
+    }
+
+    Some(bgra)
 }
 
 /// The drawn page's non-blank area plus [`TRIM_PADDING`], as left, top, width and
@@ -169,24 +188,6 @@ fn thumbnail_size(page: &CGPDFPage, long_edge: usize) -> Option<(usize, usize)> 
     Some((size(width), size(height)))
 }
 
-fn encode_png(image: &graphics::CGImage) -> Option<Vec<u8>> {
-    let data = CFMutableData::new(None, 0)?;
-    let image_type = CFString::from_static_str("public.png");
-    // SAFETY: The destination writes to retained mutable data, the image type is
-    // the standard PNG UTI, and no untyped options dictionary is passed.
-    let destination = unsafe { CGImageDestination::with_data(&data, &image_type, 1, None) }?;
-    // SAFETY: No properties dictionary is passed with the one declared image.
-    unsafe { destination.add_image(image, None) };
-
-    // SAFETY: Exactly the declared one image has been added, and the destination
-    // and its data are not accessed concurrently.
-    if !unsafe { destination.finalize() } || data.is_empty() {
-        return None;
-    }
-
-    Some(data.to_vec())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,11 +225,12 @@ trailer << /Root 1 0 R >>
     }
 
     #[test]
-    fn a_page_draws_as_a_png_fitted_to_its_long_edge() {
+    fn a_page_draws_white_pixels_fitted_to_its_long_edge() {
         let page = pdf_page_image(ONE_PAGE, 1, 120, false).expect("a page");
         let blank = pdf_page_image(ONE_PAGE, 1, 120, true).expect("a blank page");
 
-        assert!(page.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(page.bgra.len(), 120 * 120 * 4);
+        assert!(page.bgra.iter().all(|&channel| channel == u8::MAX));
         assert_eq!((page.width, page.height), (120, 120));
         assert_eq!((blank.width, blank.height), (120, 120), "nothing to trim");
         assert_eq!(pdf_page_image(ONE_PAGE, 2, 120, false), None);
@@ -244,5 +246,17 @@ trailer << /Root 1 0 R >>
 
         // 40 pixels of content and 6 of margin on each side.
         assert_eq!((page.width, page.height), (52, 52));
+    }
+
+    #[test]
+    fn pixels_are_blue_green_red_alpha_from_the_top() {
+        // A red box at the page's top left; PDF coordinates start at the bottom.
+        let pdf = with_content(b"1 0 0 rg 0 150 50 50 re f");
+
+        let page = pdf_page_image(&pdf, 1, 200, false).expect("a page");
+        let pixel = |x: usize, y: usize| &page.bgra[(y * page.width + x) * 4..][..4];
+
+        assert_eq!(pixel(10, 10), [0, 0, 255, 255], "red, top left");
+        assert_eq!(pixel(190, 190), [255, 255, 255, 255], "paper, bottom right");
     }
 }

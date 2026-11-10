@@ -1167,7 +1167,7 @@ impl ChatView {
                 match result {
                     Ok(_) => {
                         this.note_paused_reply(paused, cx);
-                        this.pending_images.clear();
+                        attachments::release_drafts(std::mem::take(&mut this.pending_images), cx);
                         this.pending_texts.clear();
                         if this.input.read(cx).value().as_ref() == text {
                             this.input
@@ -1534,6 +1534,14 @@ impl ChatView {
         let capture = self.begin_capture(display_id, cx);
         self.capture_task = Some(cx.spawn(async move |view, cx| {
             let result = capture.await;
+            let thumbnail = match &result {
+                Ok(capture) => {
+                    let jpeg = capture.jpeg.clone();
+                    cx.background_spawn(async move { image_intake::thumbnail(&jpeg, "image/jpeg") })
+                        .await
+                }
+                Err(_) => None,
+            };
             let _ = view.update(cx, |this, cx| {
                 this.capturing = false;
                 this.notice = None;
@@ -1541,7 +1549,7 @@ impl ChatView {
                     Ok(capture) => {
                         this.screen_permission.captured();
                         this.pending_images
-                            .push(PendingImage::from_capture(capture));
+                            .push(PendingImage::from_capture(capture, thumbnail));
                     }
                     Err(halfstep_macos::CaptureError::PermissionDenied) => {
                         this.screen_permission.denied(Retry::Draft { display_id })

@@ -13,6 +13,7 @@ gpui-kit = { workspace = true, features = ["speech", "tree-sitter-rust", "tree-s
 halfstep-core = { path = "../../crates/halfstep-core" }
 halfstep-macos = { path = "../../crates/halfstep-macos" }
 halfstep-providers = { path = "../../crates/halfstep-providers" }
+image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

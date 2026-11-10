@@ -3371,6 +3371,7 @@ dependencies = [
  "halfstep-core",
  "halfstep-macos",
  "halfstep-providers",
+ "image",
  "markdown",
  "serde",
  "serde_json",

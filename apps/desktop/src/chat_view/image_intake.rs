@@ -12,8 +12,8 @@ use halfstep_core::{
 };
 use halfstep_macos::PdfError;
 
-/// Pixels on the long edge of a PDF's first-page thumbnail, sharp at twice the card size.
-const PDF_THUMBNAIL_EDGE: usize = 240;
+/// Pixels on the long edge of a card's picture, sharp at twice the card size.
+const THUMBNAIL_EDGE: usize = 240;
 
 /// The leading bytes read to tell an image or a text file from everything else.
 const SNIFF_BYTES: usize = 8 * 1024;
@@ -39,8 +39,56 @@ pub(super) struct ImageIntake {
     pub input: ImageInput,
     pub width: u32,
     pub height: u32,
-    /// A PDF's first page as PNG, when it could be drawn.
-    pub thumbnail: Option<Vec<u8>>,
+    /// The card's picture: the image made small, or a PDF's first page, when it
+    /// could be drawn.
+    pub thumbnail: Option<Thumbnail>,
+}
+
+/// A card's picture as pixels, made off the main thread, so the card neither decodes
+/// the whole image nor keeps it in GPUI's caches.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Thumbnail {
+    /// Blue, green, red and alpha bytes, row by row from the top.
+    pub bgra: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+}
+
+impl std::fmt::Debug for Thumbnail {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Thumbnail")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A PNG or JPEG image scaled to fit [`THUMBNAIL_EDGE`], or `None` when it cannot be
+/// decoded. Decodes the whole image; run it off the main thread.
+pub(super) fn thumbnail(data: &[u8], mime_type: &str) -> Option<Thumbnail> {
+    let format = match mime_type {
+        "image/png" => image::ImageFormat::Png,
+        "image/jpeg" => image::ImageFormat::Jpeg,
+        _ => return None,
+    };
+    let decoded = image::load_from_memory_with_format(data, format).ok()?;
+    let edge = u32::try_from(THUMBNAIL_EDGE).unwrap_or(u32::MAX);
+    let fitted = if decoded.width().max(decoded.height()) > edge {
+        decoded.thumbnail(edge, edge)
+    } else {
+        decoded
+    };
+    let mut pixels = fitted.into_rgba8();
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+
+    Some(Thumbnail {
+        width: pixels.width() as usize,
+        height: pixels.height() as usize,
+        bgra: pixels.into_raw(),
+    })
 }
 
 /// A text file; the composer inlines it or attaches it, by its length.
@@ -202,8 +250,14 @@ fn read_pdf(name: String, data: Vec<u8>) -> Result<ImageIntake, Rejection> {
         pages: Some(pages),
     };
     halfstep_core::inspect_image(&input).map_err(|_| Rejection::UnreadablePdf(name.clone()))?;
-    let thumbnail = halfstep_macos::pdf_page_image(&input.data, 1, PDF_THUMBNAIL_EDGE, false)
-        .map(|page| page.png);
+    let thumbnail =
+        halfstep_macos::pdf_page_image(&input.data, 1, THUMBNAIL_EDGE, false).map(|page| {
+            Thumbnail {
+                bgra: page.bgra,
+                width: page.width,
+                height: page.height,
+            }
+        });
 
     Ok(ImageIntake {
         label: name,
@@ -277,13 +331,14 @@ fn accept(label: String, mime_type: &str, data: Vec<u8>) -> Result<ImageIntake, 
         ChatError::ImageTooLarge { .. } => Rejection::TooLarge(label.clone()),
         _ => Rejection::Unreadable(label.clone()),
     })?;
+    let thumbnail = thumbnail(&input.data, mime_type);
 
     Ok(ImageIntake {
         label,
         input,
         width,
         height,
-        thumbnail: None,
+        thumbnail,
     })
 }
 
@@ -309,6 +364,32 @@ mod tests {
     use super::*;
 
     const FIXTURE_PNG: &[u8] = include_bytes!("../../tests/fixtures/image_context.png");
+
+    #[test]
+    fn a_card_picture_fits_the_thumbnail_edge_without_growing() {
+        let png = |width, height| {
+            let pixels = image::RgbaImage::from_pixel(width, height, image::Rgba([255, 0, 0, 255]));
+            let mut encoded = std::io::Cursor::new(Vec::new());
+            pixels
+                .write_to(&mut encoded, image::ImageFormat::Png)
+                .expect("encode fixture");
+
+            encoded.into_inner()
+        };
+
+        let large = thumbnail(&png(600, 300), "image/png").expect("a picture");
+        let small = thumbnail(&png(20, 10), "image/png").expect("a picture");
+
+        assert_eq!((large.width, large.height), (240, 120));
+        assert_eq!(large.bgra.len(), 240 * 120 * 4);
+        assert_eq!(
+            &large.bgra[..4],
+            [0, 0, 255, 255],
+            "blue, green, red, alpha"
+        );
+        assert_eq!((small.width, small.height), (20, 10), "small images stay");
+        assert!(thumbnail(b"not an image", "image/png").is_none());
+    }
 
     struct TempDir(PathBuf);
 

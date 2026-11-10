@@ -7,10 +7,9 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::{
-    App, AppContext, Bounds, Context, Entity, FocusHandle, FontWeight, Image, ImageFormat,
-    ImageSource, KeyDownEvent, MouseButton, ObjectFit, Path, PathBuilder, Pixels, Point, Render,
-    RenderImage, ScrollEvent, SharedString, Size, Window, assets, canvas, div, img, point,
-    prelude::*, px, size,
+    App, AppContext, Bounds, Context, Entity, FocusHandle, FontWeight, Image, ImageSource,
+    KeyDownEvent, MouseButton, ObjectFit, Path, PathBuilder, Pixels, Point, Render, RenderImage,
+    ScrollEvent, SharedString, Size, Window, assets, canvas, div, img, point, prelude::*, px, size,
 };
 
 use halfstep_macos::PdfPageImage;
@@ -34,8 +33,12 @@ const DIALOG_BORDER: f32 = 1.;
 /// Pixels on the long edge of a previewed PDF page: sharp at fit on a Retina window,
 /// and readable when zoomed.
 const PDF_PAGE_EDGE: usize = 2000;
+/// Drawn pages kept on each side of the one shown. A page is about 16 MB of pixels,
+/// so the rest are dropped and drawn again if the reader comes back.
+const KEPT_PAGES: usize = 2;
 
-/// Previews an attached image under `title`, its name.
+/// Previews an attached image under `title`, its name. The decoded image leaves
+/// GPUI's asset cache and sprite atlas when the preview closes.
 pub(crate) fn show(
     title: SharedString,
     image: Arc<Image>,
@@ -43,7 +46,40 @@ pub(crate) fn show(
     window: &mut Window,
     cx: &mut App,
 ) {
-    open(title, image.into(), image_size, window, cx);
+    let viewer = open(title, image.clone().into(), image_size, window, cx);
+    cx.observe_release_in(&viewer, window, move |_, window, cx| {
+        if let Some(decoded) = image.clone().get_render_image(window, cx) {
+            let _ = window.drop_image(decoded);
+        }
+        image.remove_asset(cx);
+    })
+    .detach();
+}
+
+/// An image drawn from `bgra` pixels, four bytes each in blue, green, red, alpha
+/// order. It bypasses the asset cache, so its owner removes it with [`release`].
+pub(crate) fn bgra_image(bgra: Vec<u8>, width: usize, height: usize) -> Option<Arc<RenderImage>> {
+    let buffer = image::RgbaImage::from_raw(
+        u32::try_from(width).ok()?,
+        u32::try_from(height).ok()?,
+        bgra,
+    )?;
+
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+/// Removes images drawn from memory from every window's sprite atlas once the
+/// current update ends, when every window can be reached.
+pub(crate) fn release(images: Vec<Arc<RenderImage>>, cx: &mut App) {
+    if images.is_empty() {
+        return;
+    }
+
+    cx.defer(move |cx| {
+        for image in images {
+            cx.drop_image(image, None);
+        }
+    });
 }
 
 /// Previews an image drawn in memory, such as a diagram. The preview owns it
@@ -83,8 +119,17 @@ pub(crate) fn show_pdf(
                 return;
             };
             let _ = cx.update(|window, cx| {
-                let (image, image_size) = page_source(first);
-                let viewer = open(title, image.clone(), image_size, window, cx);
+                let Some((image, image_size)) = page_source(first) else {
+                    return;
+                };
+                let viewer = open(title, image.clone().into(), image_size, window, cx);
+                cx.observe_release_in(&viewer, window, |viewer, window, _| {
+                    let drawn = viewer.pdf.as_ref().map(|pdf| pdf.drawn.values());
+                    for (page, _) in drawn.into_iter().flatten() {
+                        let _ = window.drop_image(page.clone());
+                    }
+                })
+                .detach();
                 viewer.update(cx, |viewer, _| {
                     viewer.viewport = ImageViewport::page(image_size);
                     viewer.pdf = Some(PdfPages {
@@ -101,12 +146,11 @@ pub(crate) fn show_pdf(
         .detach();
 }
 
-/// A drawn page as an image source and its size in image pixels.
-fn page_source(page: PdfPageImage) -> (ImageSource, Size<Pixels>) {
+/// A drawn page as an image and its size in image pixels.
+fn page_source(page: PdfPageImage) -> Option<(Arc<RenderImage>, Size<Pixels>)> {
     let image_size = size(px(page.width as f32), px(page.height as f32));
-    let image = Arc::new(Image::from_bytes(ImageFormat::Png, page.png));
 
-    (image.into(), image_size)
+    Some((bgra_image(page.bgra, page.width, page.height)?, image_size))
 }
 
 /// A previewed PDF: its bytes, and the pages drawn so far.
@@ -120,7 +164,8 @@ struct PdfPages {
     /// The first page's size, which sizes the frame for every page: trimmed pages
     /// differ, and a frame that followed them would jump while paging.
     frame: Size<Pixels>,
-    drawn: HashMap<usize, (ImageSource, Size<Pixels>)>,
+    /// Pages near the one shown, by number; see [`KEPT_PAGES`].
+    drawn: HashMap<usize, (Arc<RenderImage>, Size<Pixels>)>,
 }
 
 fn open(
@@ -343,7 +388,7 @@ impl ImagePreview {
         pdf.requested = number;
         if let Some((image, image_size)) = pdf.drawn.get(&number).cloned() {
             pdf.shown = number;
-            self.show_page(image, image_size);
+            self.show_page(image.into(), image_size);
             cx.notify();
 
             return;
@@ -355,7 +400,7 @@ impl ImagePreview {
         });
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let page = drawing.await.map(page_source);
+            let page = drawing.await.and_then(page_source);
             let _ = this.update(cx, |this, cx| this.page_drawn(number, page, cx));
         })
         .detach();
@@ -367,7 +412,7 @@ impl ImagePreview {
     fn page_drawn(
         &mut self,
         number: usize,
-        page: Option<(ImageSource, Size<Pixels>)>,
+        page: Option<(Arc<RenderImage>, Size<Pixels>)>,
         cx: &mut Context<Self>,
     ) {
         let Some(pdf) = self.pdf.as_mut() else {
@@ -376,14 +421,27 @@ impl ImagePreview {
         if let Some(drawn) = &page {
             pdf.drawn.insert(number, drawn.clone());
         }
-        if pdf.requested != number {
+        let requested = pdf.requested;
+        let far = pdf
+            .drawn
+            .keys()
+            .copied()
+            .filter(|kept| kept.abs_diff(requested) > KEPT_PAGES && *kept != pdf.shown)
+            .collect::<Vec<_>>();
+        let dropped = far
+            .into_iter()
+            .filter_map(|far| pdf.drawn.remove(&far))
+            .map(|(image, _)| image)
+            .collect();
+        release(dropped, cx);
+        if requested != number {
             return;
         }
 
         match page {
             Some((image, image_size)) => {
                 pdf.shown = number;
-                self.show_page(image, image_size);
+                self.show_page(image.into(), image_size);
             }
             None => pdf.requested = pdf.shown,
         }
@@ -913,6 +971,7 @@ mod tests {
     #[gpui::test]
     fn a_pdf_names_the_page_it_shows(cx: &mut TestAppContext) {
         let page_size = size(px(1700.), px(2000.));
+        let page = || bgra_image(vec![u8::MAX; 4], 1, 1).expect("a one-pixel page");
         let (window, viewer) = cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_global(UiMetrics::default());
@@ -926,7 +985,7 @@ mod tests {
                         shown: 1,
                         requested: 1,
                         frame: page_size,
-                        drawn: HashMap::from([(1, (test_image().into(), page_size))]),
+                        drawn: HashMap::from([(1, (page(), page_size))]),
                     });
 
                     preview
@@ -935,7 +994,7 @@ mod tests {
             .expect("open preview fixture")
         });
         let mut cx = VisualTestContext::from_window(window, cx);
-        let drawn = || Some((ImageSource::from(test_image()), page_size));
+        let drawn = || Some((page(), page_size));
         let update =
             |cx: &mut VisualTestContext,
              change: &dyn Fn(&mut ImagePreview, &mut Context<ImagePreview>)| {
@@ -976,6 +1035,30 @@ mod tests {
             (2, 2),
             "the overtaken page was kept and shows at once"
         );
+
+        let far = update(&mut cx, &|viewer, cx| {
+            let pdf = viewer.pdf.as_mut().expect("a PDF");
+            pdf.count = 10;
+            pdf.requested = 9;
+            viewer.page_drawn(9, drawn(), cx);
+        });
+        assert_eq!(far, (9, 9));
+        viewer.read_with(&cx, |viewer, _| {
+            let mut kept = viewer
+                .pdf
+                .as_ref()
+                .expect("a PDF")
+                .drawn
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
+            kept.sort_unstable();
+            assert_eq!(
+                kept,
+                [2, 9],
+                "pages far from the new one are dropped, except the one on screen until now"
+            );
+        });
     }
 
     #[gpui::test]
