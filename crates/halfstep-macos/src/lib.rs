@@ -46,6 +46,12 @@
 //! callbacks send actions through a bounded channel to the UI's executor, with no
 //! threads, polling, or timers, and AppKit values never leave the main thread.
 //!
+//! # System information
+//!
+//! [`system_version`] reads the macOS release and build from `NSProcessInfo`, and
+//! [`architecture`] names the processor family this build runs on, for the version
+//! text a user can copy from Settings.
+//!
 //! # Screen capture
 //!
 //! [`capture_main_display`] runs only from the composer's capture button, and
@@ -97,6 +103,9 @@ mod preferences;
 #[cfg(target_os = "macos")]
 mod shell;
 
+#[cfg(target_os = "macos")]
+mod system;
+
 pub use capture::{
     CaptureError, CaptureMetadata, CapturedImage, capture_display, capture_main_display,
     display_under_pointer,
@@ -136,3 +145,6 @@ pub use permission_guide::{
 
 #[cfg(target_os = "macos")]
 pub use preferences::{AccessibilityPreferences, accessibility_preferences};
+
+#[cfg(target_os = "macos")]
+pub use system::{SystemVersion, architecture, system_version};
