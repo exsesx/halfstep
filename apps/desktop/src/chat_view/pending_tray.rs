@@ -162,8 +162,7 @@ impl ChatView {
                     }
                     match error {
                         ChatError::AlreadySent => {
-                            this.notice =
-                                Some("Already sent; it can no longer be edited.".to_owned())
+                            this.show_notice("Already sent; it can no longer be edited.", cx)
                         }
                         error => this.error = Some(error.to_string()),
                     }
@@ -262,23 +261,6 @@ impl ChatView {
             text,
             "Already sent; your edit is in the composer.",
             "Already sent; your edit was copied.",
-            window,
-            cx,
-        );
-    }
-
-    /// Keeps the text of a queued message that was removed, so a mistaken removal
-    /// costs nothing to send again; see [`Self::keep_text`].
-    pub(super) fn keep_removed_text(
-        &mut self,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.keep_text(
-            text,
-            "Removed from the queue; its text is in the composer.",
-            "Removed from the queue; its text was copied.",
             window,
             cx,
         );

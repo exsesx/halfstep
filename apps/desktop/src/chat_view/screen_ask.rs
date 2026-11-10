@@ -57,7 +57,7 @@ impl ChatView {
         self.screen = Screen::Conversation;
         self.error = None;
         if !self.screen_permission.is_verifying() {
-            self.notice = Some("Looking at your screen…".to_owned());
+            self.show_notice("Looking at your screen…", cx);
         }
         let capture = self.begin_capture(display_id, cx);
         cx.notify();

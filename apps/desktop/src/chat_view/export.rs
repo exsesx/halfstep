@@ -216,14 +216,15 @@ impl ChatView {
     /// it sink away.
     pub(super) fn show_toast(
         &mut self,
-        text: &'static str,
+        text: impl Into<SharedString>,
         kind: ToastKind,
         cx: &mut Context<Self>,
     ) {
+        let text = text.into();
         let key = self.toasts.shown.as_ref().map_or(0, |toast| toast.key + 1);
-        let shown_for = super::reading_time(text);
+        let shown_for = super::reading_time(&text);
         self.toasts.shown = Some(Toast {
-            text: text.into(),
+            text,
             kind,
             key,
             leaving: false,

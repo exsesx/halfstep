@@ -264,8 +264,6 @@ pub(crate) struct ChatView {
     /// The conversation whose reply is running, as engine events report it, with its
     /// title. One reply runs at a time, so a send elsewhere pauses this one.
     replying: Option<(SessionId, String)>,
-    /// Clears an informational notice once it has been read; see [`Self::show_notice`].
-    notice_task: Option<Task<()>>,
     capture: screen_ask::Capture,
     screen_permission: ScreenPermission,
     pending_images: Vec<PendingImage>,
@@ -345,7 +343,6 @@ impl ChatView {
             dismissed_error: None,
             notice: None,
             replying: None,
-            notice_task: None,
             capture: screen_ask::Capture::default(),
             screen_permission: ScreenPermission::default(),
             pending_images: Vec::new(),
@@ -1254,12 +1251,6 @@ impl ChatView {
             return;
         };
         let id = session.id;
-        let text = session
-            .messages
-            .iter()
-            .find(|candidate| candidate.id == message)
-            .map(|candidate| candidate.content.clone())
-            .filter(|text| !text.trim().is_empty());
         // Removing the row being edited also ends its hold in the engine.
         if self
             .queued_edit
@@ -1271,12 +1262,8 @@ impl ChatView {
         self.error = None;
         cx.spawn_in(window, async move |view, cx| {
             let result = engine.remove_queued(id, message).await;
-            let _ = view.update_in(cx, |this, window, cx| match result {
-                Ok(_) => {
-                    if let Some(text) = text {
-                        this.keep_removed_text(&text, window, cx);
-                    }
-                }
+            let _ = view.update_in(cx, |this, _, cx| match result {
+                Ok(_) => {}
                 Err(error) => {
                     this.error = Some(error.to_string());
                     cx.notify();
@@ -1477,7 +1464,7 @@ impl ChatView {
         }
         self.error = None;
         if !self.screen_permission.is_verifying() {
-            self.notice = Some("Capturing this display once…".to_owned());
+            self.show_notice("Capturing this display once…", cx);
         }
         let capture = self.begin_capture(display_id, cx);
         self.capture.task = Some(cx.spawn(async move |view, cx| {
@@ -1702,28 +1689,14 @@ impl ChatView {
         self.error.as_ref().or(saved).cloned()
     }
 
-    /// Shows `text` under the composer until it has had time to be read. Notices
-    /// about work under way, or asking for an action, are set directly and stay.
-    fn show_notice(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
-        let text = text.into();
-        let shown = text.clone();
-        let wait = reading_time(&text);
-        self.notice = Some(text);
-        self.notice_task = Some(cx.spawn(async move |view, cx| {
-            cx.background_executor().timer(wait).await;
-            let _ = view.update(cx, |this, cx| {
-                if this.notice.as_ref() == Some(&shown) {
-                    this.notice = None;
-                    cx.notify();
-                }
-            });
-        }));
-        cx.notify();
+    /// Shows `text` as a floating toast until it has had time to be read, so it never
+    /// moves the composer. Notices asking for an action are set directly and stay.
+    fn show_notice(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.show_toast(text, export::ToastKind::Info, cx);
     }
 
     fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
         self.notice = None;
-        self.notice_task = None;
         cx.notify();
     }
 
@@ -3382,7 +3355,6 @@ mod alignment_tests {
             dismissed_error: None,
             notice: None,
             replying: None,
-            notice_task: None,
             capture: screen_ask::Capture::default(),
             screen_permission: ScreenPermission::default(),
             pending_images: Vec::new(),
@@ -4116,7 +4088,13 @@ mod alignment_tests {
             })
         });
         let (draft, notice) = view.read_with(&window_cx, |chat, cx| {
-            (chat.input.read(cx).value().to_string(), chat.notice.clone())
+            (
+                chat.input.read(cx).value().to_string(),
+                chat.toasts
+                    .shown
+                    .as_ref()
+                    .map(|toast| toast.text.to_string()),
+            )
         });
         assert_eq!(
             draft, "Late edit",
@@ -4133,7 +4111,13 @@ mod alignment_tests {
             })
         });
         let (draft, notice) = view.read_with(&window_cx, |chat, cx| {
-            (chat.input.read(cx).value().to_string(), chat.notice.clone())
+            (
+                chat.input.read(cx).value().to_string(),
+                chat.toasts
+                    .shown
+                    .as_ref()
+                    .map(|toast| toast.text.to_string()),
+            )
         });
         assert_eq!(draft, "Late edit", "an existing draft is never overwritten");
         assert_eq!(
@@ -4222,26 +4206,6 @@ mod alignment_tests {
         assert_eq!(
             view.read_with(&window_cx, |chat, _| chat.reply_paused_by(here)),
             None
-        );
-    }
-
-    #[gpui::test]
-    fn a_removed_queued_message_returns_to_an_empty_composer(cx: &mut TestAppContext) {
-        let (mut window_cx, view) = open_queue_fixture(cx);
-
-        window_cx.update(|window, cx| {
-            view.update(cx, |chat, cx| {
-                chat.keep_removed_text("Queued text", window, cx)
-            })
-        });
-
-        let (draft, notice) = view.read_with(&window_cx, |chat, cx| {
-            (chat.input.read(cx).value().to_string(), chat.notice.clone())
-        });
-        assert_eq!(draft, "Queued text");
-        assert_eq!(
-            notice.as_deref(),
-            Some("Removed from the queue; its text is in the composer.")
         );
     }
 
