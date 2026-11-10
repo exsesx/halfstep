@@ -24,6 +24,10 @@ Generated from [Conventional Commits](https://www.conventionalcommits.org/).
 
 - **desktop:** Offer to set the open shortcut from the empty conversation (f4bba5f)
 
+- **macos:** Read the macOS version and processor family (e929a8a)
+
+- **desktop:** Add an About tab to Settings (4420cfb)
+
 ### Fixes
 
 - **desktop:** Show startup failures and retry the instance lock (0237318)
@@ -103,6 +107,14 @@ Generated from [Conventional Commits](https://www.conventionalcommits.org/).
 
 - **core:** Join a queued send to the stopped turn instead of re-running it (ba21e67)
 
+- **desktop:** Right-align values in the conversation info table (b889a7e)
+
+- **desktop:** Keep the models hint in place while catalogs load (ea15a74)
+
+- **desktop:** Scroll the Providers tab as one page (ea04b4d)
+
+- **desktop:** Delete queued messages outright and float timed notices (5e49529)
+
 ### Maintenance
 
 - Package on a macOS 26 runner so actool can compile the .icon (6f419a7)
@@ -112,6 +124,8 @@ Generated from [Conventional Commits](https://www.conventionalcommits.org/).
 - Validate packaging before release tags (6f56ecb)
 
 - Bump the minor version for breaking changes before 1.0 (1c178a3)
+
+- Stamp the commit into packaged builds (4b03b22)
 
 ### Performance
 
