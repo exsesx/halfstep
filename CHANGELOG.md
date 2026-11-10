@@ -2,6 +2,26 @@
 
 Generated from [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.2.1 (2026-11-10)
+
+### Documentation
+
+- Add renaming a conversation from chat to 0.3 (d807917)
+
+- Add hiding the menu bar item to 0.3 (57e8653)
+
+- Move hiding the menu bar item to 0.2.1 and add typed commands to later (4a3c8a0)
+
+### Features
+
+- **desktop:** Hide the menu bar item and quit from Settings (0ec1a9b)
+
+- **desktop:** Remove the Command-Q shortcut (1c1def9)
+
+### Fixes
+
+- **core:** Give next-message suggestions the instructions and chat context (adbf0ca)
+
 ## 0.2.0 (2026-11-10)
 
 ### Documentation
