@@ -994,7 +994,6 @@ impl ChatView {
         waiting
     }
 
-    /// Whether a reply, or the summary written before one, is in progress and can be stopped.
     /// The date shown above a message: on the first message the transcript shows,
     /// and on the first of each later day.
     fn day_marker(&self, session: &SessionSnapshot, index: usize) -> Option<String> {
@@ -1425,7 +1424,6 @@ impl ChatView {
         .detach();
     }
 
-    /// Captures the main display into the draft; false when it cannot start now.
     /// Whether a capture is under way and still within the time a capture takes.
     /// One running longer is treated as stuck, so a new capture can replace it.
     fn capture_in_flight(&self) -> bool {
