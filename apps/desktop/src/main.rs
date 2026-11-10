@@ -2071,7 +2071,7 @@ fn suggestion_caption(settings: &Settings) -> String {
 
     format!(
         "Uses {model} on your {} connection. Each suggestion sends the last few messages, as Send does.",
-        model_picker::provider_name(chat.provider),
+        chat.provider.display_name(),
     )
 }
 

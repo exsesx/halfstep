@@ -1471,11 +1471,10 @@ impl Worker {
     /// How fast replies from `selection` run: fast when the user turned it on for
     /// that model and account.
     fn speed(&self, selection: &ModelSelection) -> Speed {
-        let fast = self.fast_models.iter().any(|model| {
-            model.provider == selection.provider
-                && model.model == selection.model
-                && model.account_id == selection.account_id
-        });
+        let fast = self
+            .fast_models
+            .iter()
+            .any(|model| model.same_target(selection));
 
         if fast { Speed::Fast } else { Speed::Standard }
     }

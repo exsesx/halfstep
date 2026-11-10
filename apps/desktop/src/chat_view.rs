@@ -2251,7 +2251,7 @@ impl ChatView {
             .map(|selection| {
                 format!(
                     "{} · {}",
-                    provider_label(selection.provider),
+                    selection.provider.display_name(),
                     crate::model_names::display_name(selection)
                 )
             })
@@ -3081,15 +3081,6 @@ fn web_access(enabled: bool) -> WebAccess {
         WebAccess::Search
     } else {
         WebAccess::Off
-    }
-}
-
-fn provider_label(provider: Provider) -> &'static str {
-    match provider {
-        Provider::ChatGpt => "ChatGPT",
-        Provider::OpenAi => "OpenAI API",
-        Provider::Anthropic => "Anthropic",
-        Provider::OpenRouter => "OpenRouter",
     }
 }
 

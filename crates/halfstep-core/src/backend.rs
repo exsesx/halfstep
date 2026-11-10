@@ -18,6 +18,27 @@ pub enum Provider {
     OpenRouter,
 }
 
+impl Provider {
+    /// Every provider, in the order connection lists and model menus show them.
+    pub const ALL: [Self; 4] = [
+        Self::ChatGpt,
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::OpenRouter,
+    ];
+
+    /// The provider's name as people see it.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "ChatGPT",
+            Self::OpenAi => "OpenAI API",
+            Self::Anthropic => "Anthropic",
+            Self::OpenRouter => "OpenRouter",
+        }
+    }
+}
+
 /// A model identifier belonging to one connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelSelection {
@@ -29,6 +50,17 @@ pub struct ModelSelection {
     /// The exact registered ChatGPT account, never an active-account fallback.
     #[serde(default)]
     pub account_id: Option<String>,
+}
+
+impl ModelSelection {
+    /// Whether both selections send the same requests: the same provider, model and
+    /// account. The display name is ignored.
+    #[must_use]
+    pub fn same_target(&self, other: &Self) -> bool {
+        self.provider == other.provider
+            && self.model == other.model
+            && self.account_id == other.account_id
+    }
 }
 
 impl Default for ModelSelection {

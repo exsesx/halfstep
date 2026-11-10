@@ -287,13 +287,7 @@ impl Connections {
         let saved = credentials::load(&self.inner.vault).await?;
 
         Ok(ConnectionOverview {
-            statuses: [
-                Provider::ChatGpt,
-                Provider::OpenAi,
-                Provider::Anthropic,
-                Provider::OpenRouter,
-            ]
-            .map(|provider| (provider, status(&saved, provider))),
+            statuses: Provider::ALL.map(|provider| (provider, status(&saved, provider))),
             accounts: saved
                 .accounts
                 .iter()

@@ -10,7 +10,7 @@ use gpui_kit::component::{
 use gpui_kit::{AnyElement, App, IntoElement, ParentElement, Styled, div, prelude::*, relative};
 use halfstep_core::{ModelSelection, Role, RunStatus, SessionSnapshot, split_message};
 
-use super::{attachments, counted, in_transcript, provider_label};
+use super::{attachments, counted, in_transcript};
 use crate::{appearance::UiMetrics, model_names};
 
 /// A model that answered in the conversation, with how many replies it wrote.
@@ -108,7 +108,7 @@ impl ConversationInfo {
 fn model_label(selection: &ModelSelection) -> String {
     format!(
         "{} · {}",
-        provider_label(selection.provider),
+        selection.provider.display_name(),
         model_names::display_name(selection)
     )
 }

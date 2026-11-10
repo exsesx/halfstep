@@ -15,28 +15,6 @@ use halfstep_core::{ModelSelection, Provider};
 
 use crate::{app_assets, model_names, tooltips::tooltip, ui_kit};
 
-/// Providers in the order Connections and the composer menu list them.
-pub(crate) const PROVIDERS: [Provider; 4] = [
-    Provider::ChatGpt,
-    Provider::OpenAi,
-    Provider::Anthropic,
-    Provider::OpenRouter,
-];
-
-pub(crate) fn provider_name(provider: Provider) -> &'static str {
-    match provider {
-        Provider::ChatGpt => "ChatGPT",
-        Provider::OpenAi => "OpenAI API",
-        Provider::Anthropic => "Anthropic",
-        Provider::OpenRouter => "OpenRouter",
-    }
-}
-
-/// Whether two selections send the same requests: provider, model, and account.
-pub(crate) fn same_model(a: &ModelSelection, b: &ModelSelection) -> bool {
-    a.provider == b.provider && a.model == b.model && a.account_id == b.account_id
-}
-
 /// The saved preferences behind the composer's model menu. Neither holds credentials.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ModelChoices {
@@ -59,13 +37,13 @@ impl ModelChoices {
     pub(crate) fn is_favorite(&self, selection: &ModelSelection) -> bool {
         self.favorites
             .iter()
-            .any(|favorite| same_model(favorite, selection))
+            .any(|favorite| favorite.same_target(selection))
     }
 
     pub(crate) fn toggle_favorite(&mut self, selection: &ModelSelection) {
         if self.is_favorite(selection) {
             self.favorites
-                .retain(|favorite| !same_model(favorite, selection));
+                .retain(|favorite| !favorite.same_target(selection));
         } else {
             self.favorites.push(selection.clone());
         }
@@ -85,7 +63,7 @@ impl ModelChoices {
         &self,
         current: Option<&ModelSelection>,
     ) -> Vec<(Provider, Vec<ModelSelection>)> {
-        PROVIDERS
+        Provider::ALL
             .into_iter()
             .filter(|provider| self.is_enabled(*provider))
             .filter_map(|provider| {
@@ -116,11 +94,11 @@ pub(crate) struct FastModels(pub Vec<ModelSelection>);
 
 impl FastModels {
     pub(crate) fn is_on(&self, selection: &ModelSelection) -> bool {
-        self.0.iter().any(|model| same_model(model, selection))
+        self.0.iter().any(|model| model.same_target(selection))
     }
 
     pub(crate) fn set(&mut self, selection: &ModelSelection, on: bool) {
-        self.0.retain(|model| !same_model(model, selection));
+        self.0.retain(|model| !model.same_target(selection));
         if on {
             self.0.push(selection.clone());
         }
@@ -186,10 +164,10 @@ pub(crate) fn build_menu(
         if index > 0 {
             menu = menu.separator();
         }
-        menu = menu.item(group_label(provider_name(*provider)));
+        menu = menu.item(group_label(provider.display_name()));
 
         for model in models {
-            let checked = current.is_some_and(|current| same_model(current, model));
+            let checked = current.is_some_and(|current| current.same_target(model));
             let picked = model.clone();
             let on_pick = on_pick.clone();
             menu = menu.item(

@@ -27,7 +27,7 @@ use crate::{
     appearance::UiMetrics,
     files::QueuedFile,
     model_names,
-    model_picker::{ModelChoices, PROVIDERS, provider_name, same_model},
+    model_picker::ModelChoices,
     tooltips::tooltip,
     ui_kit::{hover_fill, icon_button, pressed_fill, sized_like_icon_button},
 };
@@ -193,7 +193,7 @@ impl CatalogCache {
 
     /// Queues `catalogs` for [`QueuedFile::write_queued`].
     fn queue(&self, catalogs: &HashMap<Provider, Catalog>) -> io::Result<()> {
-        let saved: Vec<_> = PROVIDERS
+        let saved: Vec<_> = Provider::ALL
             .into_iter()
             .filter_map(|provider| {
                 let catalog = catalogs.get(&provider)?;
@@ -264,7 +264,7 @@ impl ConnectionState {
     /// chat models first. OpenAI and OpenRouter catalogs mix in models that cannot
     /// chat, in no useful order, so they wait for a choice.
     fn default_model(&self) -> Option<ModelSelection> {
-        let starred = PROVIDERS
+        let starred = Provider::ALL
             .into_iter()
             .filter(|provider| self.is_listed(*provider))
             .find_map(|provider| {
@@ -358,11 +358,13 @@ impl ConnectionState {
                     .to_lowercase()
                     .contains(&query)
                 || selection.model.to_lowercase().contains(&query)
-                || provider_name(selection.provider)
+                || selection
+                    .provider
+                    .display_name()
                     .to_lowercase()
                     .contains(&query)
         };
-        let mut rows: Vec<_> = PROVIDERS
+        let mut rows: Vec<_> = Provider::ALL
             .into_iter()
             .filter(|provider| self.choices.is_enabled(*provider))
             .flat_map(|provider| {
@@ -374,7 +376,7 @@ impl ConnectionState {
             .filter(|favorite| self.is_usable(favorite) && matches(favorite))
             .cloned()
             .collect();
-        let unstarred: Vec<_> = PROVIDERS
+        let unstarred: Vec<_> = Provider::ALL
             .into_iter()
             .filter(|provider| self.is_listed(*provider))
             .flat_map(|provider| {
@@ -805,7 +807,7 @@ impl ConnectionsView {
     }
 
     fn listed_providers(&self) -> Vec<Provider> {
-        PROVIDERS
+        Provider::ALL
             .into_iter()
             .filter(|provider| self.state.is_listed(*provider))
             .collect()
@@ -1010,11 +1012,11 @@ impl ConnectionsView {
     /// Errors are announced as alerts and the rest as status updates.
     fn scope_notes(&self, scope: Scope, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let id = match scope {
-            Scope::Provider(provider) => PROVIDERS
+            Scope::Provider(provider) => Provider::ALL
                 .iter()
                 .position(|listed| *listed == provider)
                 .unwrap_or_default(),
-            Scope::Models => PROVIDERS.len(),
+            Scope::Models => Provider::ALL.len(),
         };
         let activity = self
             .activity
@@ -1072,7 +1074,7 @@ impl ConnectionsView {
 
     fn provider_row(&self, index: usize, provider: Provider, cx: &mut Context<Self>) -> AnyElement {
         let metrics = UiMetrics::read(cx);
-        let name = provider_name(provider);
+        let name = provider.display_name();
         let status = self.state.status(provider);
         let connected = has_credential(status);
         let setup = self.setup == Some(provider);
@@ -1149,7 +1151,7 @@ impl ConnectionsView {
                                 .focus_bordered(self.key_ring)
                                 .id("provider-api-key")
                                 .disabled(self.busy())
-                                .aria_label(format!("{} API key", provider_name(provider))),
+                                .aria_label(format!("{} API key", provider.display_name())),
                         ),
                     )
                     .child(
@@ -1273,12 +1275,12 @@ impl ConnectionsView {
     ) -> AnyElement {
         let metrics = UiMetrics::read(cx);
         let name = model_names::display_name(&selection);
-        let provider = provider_name(selection.provider);
+        let provider = selection.provider.display_name();
         let current = self
             .state
             .selection
             .as_ref()
-            .is_some_and(|current| same_model(current, &selection));
+            .is_some_and(|current| current.same_target(&selection));
         let star_label = if starred { "Unstar" } else { "Star" };
         // Starred and unstarred share one neutral color; only the fill differs.
         let star_color = cx.theme().muted_foreground;
@@ -1403,7 +1405,7 @@ impl ConnectionsView {
             let heading = if starred {
                 "Starred"
             } else {
-                provider_name(selection.provider)
+                selection.provider.display_name()
             };
 
             if group != Some(heading) {
@@ -1469,7 +1471,7 @@ impl ConnectionsView {
                             .role(gpui_kit::Role::Alert)
                             .text_xs()
                             .text_color(cx.theme().danger)
-                            .child(format!("{}: {error}", provider_name(*provider)))
+                            .child(format!("{}: {error}", provider.display_name()))
                     }),
             )
             .child(
@@ -1509,7 +1511,7 @@ impl Render for ConnectionsView {
             window,
             cx,
         );
-        let rows: Vec<_> = PROVIDERS
+        let rows: Vec<_> = Provider::ALL
             .into_iter()
             .enumerate()
             .map(|(index, provider)| self.provider_row(index, provider, cx))
