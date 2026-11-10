@@ -29,6 +29,8 @@ plan, not a promise. Items move between releases, and some will be dropped.
 - Privacy: site icons only for cited sources, no earlier copies kept when you edit
   a queued message or chat context, and signing out removes the saved account.
 - Reliability fixes from the 0.1 review.
+- 0.2.1: an option to hide the menu bar item, for a cleaner menu bar when you open
+  Halfstep by shortcut, and a Quit button in Settings.
 
 ## 0.3 (next)
 
@@ -39,7 +41,6 @@ plan, not a promise. Items move between releases, and some will be dropped.
 - Conversation actions (rename, regenerate title, delete) reachable without a
   right-click.
 - Rename a conversation by asking for it in chat.
-- An option to hide the menu bar item, for a cleaner menu bar when you open Halfstep by shortcut.
 
 ## Later
 
@@ -54,5 +55,6 @@ Ideas we want but have not scheduled:
 - Notarized builds and automatic updates.
 - Local models through Ollama, then LM Studio.
 - Tools, designed carefully before any are built.
+- Typed commands in the composer, as a proposal first.
 - Running in a workspace folder with agents.
 - Asking about selected text or the clipboard.
