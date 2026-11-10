@@ -8,7 +8,6 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     list::ListItem,
-    scroll::ScrollableElement,
     switch::Switch,
     v_flex,
 };
@@ -34,11 +33,9 @@ use crate::{
 
 pub(crate) const MANAGE_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 
-/// Unstarred catalog rows drawn at once; search narrows longer catalogs.
-const LISTED_MODELS: usize = 60;
-
-/// Height of the models scroll box at comfortable density: about eight rows.
-const MODEL_LIST_HEIGHT: f32 = 320.;
+/// Unstarred catalog rows drawn at once; search narrows longer catalogs. The list
+/// grows with the page, so this keeps the page short.
+const LISTED_MODELS: usize = 25;
 
 pub(crate) enum ConnectionsEvent {
     ModelSelected(ModelSelection),
@@ -1394,11 +1391,11 @@ impl ConnectionsView {
         if rows.is_empty() {
             list = list.child(
                 div()
-                    .flex_1()
                     .flex()
                     .items_center()
                     .justify_center()
                     .px(metrics.spacing(16.))
+                    .py(metrics.spacing(24.))
                     .text_xs()
                     .text_color(muted)
                     .child(empty),
@@ -1483,12 +1480,11 @@ impl ConnectionsView {
             .child(
                 div()
                     .id("model-list")
-                    .h(metrics.spacing(MODEL_LIST_HEIGHT))
                     .rounded_lg()
                     .border_1()
                     .border_color(cx.theme().border)
                     .overflow_hidden()
-                    .child(list.size_full().overflow_y_scrollbar()),
+                    .child(list.w_full()),
             )
             .into_any_element()
     }
