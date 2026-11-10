@@ -4,7 +4,7 @@ Halfstep is meant to stay small: a chat panel you summon, ask, and dismiss, with
 conversations that stay on your Mac. This page lists where it is heading. It is a
 plan, not a promise. Items move between releases, and some will be dropped.
 
-## 0.1 (current)
+## 0.1
 
 - Summoned panel with a collapsed overlay, a menu bar item, and global shortcuts.
 - ChatGPT sign-in, or OpenAI, Anthropic and OpenRouter API keys.
@@ -15,18 +15,29 @@ plan, not a promise. Items move between releases, and some will be dropped.
 - On-device dictation, optional web search, fast mode, and next-message
   suggestions.
 
-## 0.2 (next)
+## 0.2 (current)
+
+- Faster long conversations: sending, opening and streaming stay quick with
+  hundreds of turns, and images and PDF pages no longer pile up in memory.
+- New models, such as Claude Fable 5.2, work as soon as your provider lists them,
+  with their real context and output limits.
+- A reply keeps running while you look at or start another conversation, and a
+  message sent after Stop is answered together with the stopped turn.
+- Keyboard: Escape closes Settings or collapses the panel, Cmd-N starts a
+  conversation, Cmd-Y opens Conversations, and Cmd-, toggles Settings.
+- Clearer provider status and errors; saving an API key loads its models.
+- Privacy: site icons only for cited sources, no earlier copies kept when you edit
+  a queued message or chat context, and signing out removes the saved account.
+- Reliability fixes from the 0.1 review.
+
+## 0.3 (next)
 
 - Zero data retention on OpenRouter, and clear guidance for OpenAI and Anthropic
   accounts that have a retention agreement.
 - Keep focus in your active app while sending a quick prompt.
 - Inline charts and boxes in replies.
-- Faster long conversations.
-- New models, such as Claude Fable 5.2, work as soon as your provider lists them,
-  with their real context and output limits.
 - Conversation actions (rename, regenerate title, delete) reachable without a
   right-click.
-- Reliability fixes and cleanup from the 0.1 review.
 
 ## Later
 
