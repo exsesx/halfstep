@@ -83,6 +83,16 @@ async fn settle_credentials(connections: &Connections) {
     }
 }
 
+/// What both ways of quitting do once they go ahead: stop the engine with `stop`,
+/// then wait for started credential work. Returns how the engine stopped. Must run
+/// on the Tokio runtime.
+async fn shut_down<T>(stop: impl Future<Output = T>, connections: Connections) -> T {
+    let stopped = stop.await;
+    settle_credentials(&connections).await;
+
+    stopped
+}
+
 async fn stop_for_committed_quit(stop: impl Future<Output = Result<(), ChatError>>) {
     match tokio::time::timeout(STOP_ENGINE_FOR, stop).await {
         Ok(Ok(())) => {}
@@ -503,10 +513,8 @@ impl Halfstep {
                 let connections = this.connections.clone();
                 // GPUI invokes this body before its 200 ms async-hook deadline. The
                 // committed OS quit must wait for independent Tokio/Keychain work.
-                this.runtime.block_on(async move {
-                    stop_for_committed_quit(stop).await;
-                    settle_credentials(&connections).await;
-                });
+                this.runtime
+                    .block_on(shut_down(stop_for_committed_quit(stop), connections));
                 this.shutdown_finished = true;
             }
 
@@ -1382,10 +1390,10 @@ impl Halfstep {
 
                 return;
             }
-            let result = stop.await;
-            let _ = runtime
-                .spawn(async move { settle_credentials(&connections).await })
-                .await;
+            let result = runtime
+                .spawn(shut_down(stop, connections))
+                .await
+                .unwrap_or(Err(ChatError::Closed));
             let _ = view.update_in(cx, |this, window, cx| match result {
                 // A pending sign-in is cancelled only once quitting goes ahead, so
                 // "Keep working" keeps it going.
