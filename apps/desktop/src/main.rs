@@ -10,6 +10,7 @@ mod image_preview;
 mod model_names;
 mod model_picker;
 mod panel;
+mod panel_errors;
 mod settings;
 mod shortcut_recorder;
 mod text_preview;
@@ -49,6 +50,7 @@ use halfstep_macos::{
 };
 use halfstep_providers::Connections;
 use panel::PanelLayout;
+use panel_errors::{PanelError, PanelErrors};
 use settings::{
     Appearance, ComposerMode, Density, KeyLabels, MAX_OPACITY, MIN_OPACITY, SendMode, Settings,
     SettingsStore, SuggestionModel,
@@ -369,10 +371,7 @@ struct Halfstep {
     pill_pointer: Entity<PillPointerState>,
     settings: Settings,
     settings_store: Option<SettingsStore>,
-    settings_error: Option<String>,
-    /// Why the settings file was not saved; only saving sets or clears it.
-    settings_save_error: Option<String>,
-    shell_error: Option<String>,
+    errors: PanelErrors,
     settings_open: bool,
     /// The Settings tab shown; kept while the app runs, so Settings reopens on it.
     settings_tab: SettingsTab,
@@ -568,20 +567,27 @@ impl Halfstep {
             }
         })
         .detach();
-        let mut shell_error =
+        let mut errors = PanelErrors::default();
+        if let Some(problem) = settings_error {
+            errors.show(PanelError::Settings(problem));
+        }
+        if let Err(error) =
             halfstep_macos::configure_panel(window, f64::from(settings.opacity) / 100.)
-                .err()
-                .map(|error| error.to_string());
+        {
+            errors.show(PanelError::Shell(error.to_string()));
+        }
         if let Err(error) = halfstep_macos::set_hidden_from_screen_sharing(
             window,
             settings.hide_from_screen_sharing,
         ) {
-            shell_error = Some(error.to_string());
+            errors.show(PanelError::Shell(error.to_string()));
         }
         let panel_text_input = match halfstep_macos::PanelTextInput::install(window) {
             Ok(text_input) => Some(text_input),
             Err(error) => {
-                shell_error = Some(format!("Typing setup unavailable: {error}"));
+                errors.show(PanelError::Shell(format!(
+                    "Typing setup unavailable: {error}"
+                )));
 
                 None
             }
@@ -589,7 +595,9 @@ impl Halfstep {
         let panel_material = match halfstep_macos::install_panel_material(window) {
             Ok(material) => Some(material),
             Err(error) => {
-                shell_error = Some(format!("Native material unavailable: {error}"));
+                errors.show(PanelError::Shell(format!(
+                    "Native material unavailable: {error}"
+                )));
 
                 None
             }
@@ -597,7 +605,7 @@ impl Halfstep {
         if let Err(error) =
             halfstep_macos::set_panel_appearance(window, native_appearance(settings.appearance))
         {
-            shell_error = Some(error.to_string());
+            errors.show(PanelError::Shell(error.to_string()));
         }
         cx.observe_window_appearance(window, |this, window, cx| {
             if this.settings.appearance == Appearance::System {
@@ -652,9 +660,7 @@ impl Halfstep {
             pill_pointer,
             settings,
             settings_store,
-            settings_error,
-            settings_save_error: None,
-            shell_error,
+            errors,
             settings_open: false,
             settings_tab: SettingsTab::General,
             settings_tab_enter: ui_kit::EnterFrom::Below,
@@ -686,14 +692,16 @@ impl Halfstep {
                 if let Err(error) =
                     menu_bar.set_toggle_shortcut(self.settings.toggle_shortcut.as_deref())
                 {
-                    self.settings_error =
-                        Some(format!("Could not enable global shortcut: {error}"));
+                    self.errors.show(PanelError::Settings(format!(
+                        "Could not enable global shortcut: {error}"
+                    )));
                 }
                 if let Err(error) = menu_bar
                     .set_ask_about_screen_shortcut(self.settings.ask_screen_shortcut.as_deref())
                 {
-                    self.settings_error =
-                        Some(format!("Could not enable the screen shortcut: {error}"));
+                    self.errors.show(PanelError::Settings(format!(
+                        "Could not enable the screen shortcut: {error}"
+                    )));
                 }
                 self.menu_bar = Some(menu_bar);
                 self.menu_task = Some(cx.spawn_in(window, async move |view, cx| {
@@ -728,7 +736,9 @@ impl Halfstep {
                     }
                 }));
             }
-            Err(error) => self.shell_error = Some(format!("Menu bar unavailable: {error}")),
+            Err(error) => self
+                .errors
+                .show(PanelError::Shell(format!("Menu bar unavailable: {error}"))),
         }
     }
 
@@ -740,7 +750,7 @@ impl Halfstep {
         // shows only the Apple menu in place of the frontmost app's menus. The
         // nonactivating panel takes keystrokes while that app stays active.
         if let Err(error) = halfstep_macos::show_panel_without_activation(window) {
-            self.shell_error = Some(error.to_string());
+            self.errors.show(PanelError::Shell(error.to_string()));
         }
         self.make_key(window, cx);
         if !self.settings_open {
@@ -756,7 +766,7 @@ impl Halfstep {
     /// composer drawn focused while keystrokes went elsewhere.
     fn make_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(error) = halfstep_macos::make_panel_key(window) {
-            self.shell_error = Some(error.to_string());
+            self.errors.show(PanelError::Shell(error.to_string()));
 
             return;
         }
@@ -792,7 +802,7 @@ impl Halfstep {
             return;
         }
         if let Err(error) = halfstep_macos::show_panel_without_activation(window) {
-            self.shell_error = Some(error.to_string());
+            self.errors.show(PanelError::Shell(error.to_string()));
             cx.notify();
 
             return;
@@ -816,7 +826,7 @@ impl Halfstep {
                     height: bounds.size.height.to_f64(),
                 },
             ) {
-                self.shell_error = Some(error.to_string());
+                self.errors.show(PanelError::Shell(error.to_string()));
                 cx.notify();
 
                 return false;
@@ -852,7 +862,7 @@ impl Halfstep {
                 height: bounds.size.height.to_f64() * text_scale,
             },
         ) {
-            self.shell_error = Some(error.to_string());
+            self.errors.show(PanelError::Shell(error.to_string()));
             cx.notify();
 
             return;
@@ -862,7 +872,7 @@ impl Halfstep {
         window.blur(cx);
         // The pill takes no text: hand typing back to the field the user was in.
         if let Err(error) = halfstep_macos::release_panel_key(window) {
-            self.shell_error = Some(error.to_string());
+            self.errors.show(PanelError::Shell(error.to_string()));
         }
         self.fade_in_presentation(window, cx);
         if let Some(menu_bar) = &self.menu_bar {
@@ -881,7 +891,7 @@ impl Halfstep {
 
         let opacity = effective_opacity(self.settings.opacity, self.requires_opaque_window(cx));
         if let Err(error) = halfstep_macos::fade_in_panel(window, opacity) {
-            self.shell_error = Some(error.to_string());
+            self.errors.show(PanelError::Shell(error.to_string()));
         }
     }
 
@@ -934,11 +944,11 @@ impl Halfstep {
                 .then(|| shortcut.saved(&self.settings).map(String::as_str))
                 .flatten();
             if let Err(error) = shortcut.register(menu_bar, saved) {
-                self.settings_error = Some(if recording {
+                self.errors.show(PanelError::Settings(if recording {
                     format!("Could not pause global shortcuts for recording: {error}")
                 } else {
                     format!("Could not restore a global shortcut: {error}")
-                });
+                }));
             }
         }
         cx.notify();
@@ -990,7 +1000,7 @@ impl Halfstep {
                 effective_opacity(settings.opacity, self.requires_opaque_window(cx)),
             )
         {
-            self.settings_error = Some(error.to_string());
+            self.errors.show(PanelError::Settings(error.to_string()));
             cx.notify();
 
             return;
@@ -998,15 +1008,17 @@ impl Halfstep {
 
         if settings.toggle_shortcut != self.settings.toggle_shortcut {
             let Some(menu_bar) = &mut self.menu_bar else {
-                self.settings_error = Some(
+                self.errors.show(PanelError::Settings(
                     "The menu bar must be available to register a global shortcut.".to_owned(),
-                );
+                ));
                 cx.notify();
 
                 return;
             };
             if let Err(error) = menu_bar.set_toggle_shortcut(settings.toggle_shortcut.as_deref()) {
-                self.settings_error = Some(format!("Could not enable global shortcut: {error}"));
+                self.errors.show(PanelError::Settings(format!(
+                    "Could not enable global shortcut: {error}"
+                )));
                 cx.notify();
 
                 return;
@@ -1018,9 +1030,9 @@ impl Halfstep {
 
         if settings.ask_screen_shortcut != self.settings.ask_screen_shortcut {
             let Some(menu_bar) = &mut self.menu_bar else {
-                self.settings_error = Some(
+                self.errors.show(PanelError::Settings(
                     "The menu bar must be available to register a global shortcut.".to_owned(),
-                );
+                ));
                 cx.notify();
 
                 return;
@@ -1028,8 +1040,9 @@ impl Halfstep {
             if let Err(error) =
                 menu_bar.set_ask_about_screen_shortcut(settings.ask_screen_shortcut.as_deref())
             {
-                self.settings_error =
-                    Some(format!("Could not enable the screen shortcut: {error}"));
+                self.errors.show(PanelError::Settings(format!(
+                    "Could not enable the screen shortcut: {error}"
+                )));
                 cx.notify();
 
                 return;
@@ -1040,7 +1053,7 @@ impl Halfstep {
             if let Err(error) =
                 halfstep_macos::set_panel_appearance(window, native_appearance(settings.appearance))
             {
-                self.settings_error = Some(error.to_string());
+                self.errors.show(PanelError::Settings(error.to_string()));
                 cx.notify();
 
                 return;
@@ -1094,7 +1107,7 @@ impl Halfstep {
                 settings.hide_from_screen_sharing,
             )
         {
-            self.settings_error = Some(error.to_string());
+            self.errors.show(PanelError::Settings(error.to_string()));
             cx.notify();
 
             return;
@@ -1113,7 +1126,7 @@ impl Halfstep {
     fn scale_minimum_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let scale = f64::from(UiMetrics::read(cx).text_scale());
         if let Err(error) = halfstep_macos::set_expanded_panel_scale(window, scale) {
-            self.shell_error = Some(error.to_string());
+            self.errors.show(PanelError::Shell(error.to_string()));
         }
     }
 
@@ -1130,7 +1143,7 @@ impl Halfstep {
                     window,
                     effective_opacity(self.settings.opacity, self.requires_opaque_window(cx)),
                 ) {
-                    self.shell_error = Some(error.to_string());
+                    self.errors.show(PanelError::Shell(error.to_string()));
                 }
                 if self.panel_layout.is_collapsed()
                     && metrics.body_font_size != previous.body_font_size
@@ -1146,7 +1159,7 @@ impl Halfstep {
                     );
                     match result {
                         Ok(()) => window.bounds_changed(cx),
-                        Err(error) => self.shell_error = Some(error.to_string()),
+                        Err(error) => self.errors.show(PanelError::Shell(error.to_string())),
                     }
                 }
                 if !self.panel_layout.is_collapsed()
@@ -1166,7 +1179,7 @@ impl Halfstep {
             }
             Err(error) => {
                 self.reduced_transparency = true;
-                self.shell_error = Some(error.to_string());
+                self.errors.show(PanelError::Shell(error.to_string()));
             }
         }
         cx.notify();
@@ -1194,7 +1207,7 @@ impl Halfstep {
             window,
             effective_opacity(opacity, self.requires_opaque_window(cx)),
         ) {
-            self.settings_error = Some(error.to_string());
+            self.errors.show(PanelError::Settings(error.to_string()));
             self.opacity_slider.update(cx, |slider, cx| {
                 slider.set_value(f32::from(self.settings.opacity), window, cx);
             });
@@ -1212,16 +1225,14 @@ impl Halfstep {
     /// Saves the instructions field when it differs from the saved instructions.
     fn commit_instructions(&mut self, cx: &mut Context<Self>) {
         let text = self.instructions_input.read(cx).value().trim().to_owned();
-        let too_long = instructions_too_long();
 
         if text.len() > MAX_INSTRUCTIONS_BYTES {
-            self.settings_error = Some(too_long);
+            self.errors.show(PanelError::InstructionsTooLong);
             cx.notify();
 
             return;
         }
-        if self.settings_error.as_ref() == Some(&too_long) {
-            self.settings_error = None;
+        if self.errors.clear(&PanelError::InstructionsTooLong) {
             cx.notify();
         }
 
@@ -1252,15 +1263,15 @@ impl Halfstep {
         }
 
         let Some(store) = self.settings_store.clone() else {
-            self.settings_save_error = Some(
+            self.errors.show(PanelError::SettingsSave(
                 "Settings cannot be saved because the home directory is unavailable.".to_owned(),
-            );
+            ));
             cx.notify();
 
             return;
         };
         if let Err(error) = store.queue(&self.settings) {
-            self.settings_save_error = Some(unsaved(&error));
+            self.errors.show(PanelError::SettingsSave(unsaved(&error)));
             cx.notify();
 
             return;
@@ -1275,7 +1286,10 @@ impl Halfstep {
                 return;
             };
             let _ = view.update(cx, |this, cx| {
-                this.settings_save_error = written.err().map(|error| unsaved(&error));
+                match written {
+                    Ok(()) => this.errors.clear_save(),
+                    Err(error) => this.errors.show(PanelError::SettingsSave(unsaved(&error))),
+                }
                 cx.notify();
             });
         })
@@ -1352,9 +1366,7 @@ impl Halfstep {
         }
         if let Some(message) = too_long {
             // The quit message says it instead of the limit rows a blur left.
-            if self.settings_error == Some(instructions_too_long()) {
-                self.settings_error = None;
-            }
+            self.errors.clear(&PanelError::InstructionsTooLong);
             self.chat
                 .update(cx, |chat, cx| chat.clear_context_limit_error(cx));
             self.quit_error = Some(message);
@@ -2031,13 +2043,6 @@ impl Halfstep {
             ))
             .into_any_element()
     }
-}
-
-fn instructions_too_long() -> String {
-    format!(
-        "Instructions are limited to {} KB and were not saved.",
-        MAX_INSTRUCTIONS_BYTES / 1024
-    )
 }
 
 /// Why Quit stops for an edit too long to save: over-limit Instructions, or the
@@ -2944,12 +2949,7 @@ impl Render for Halfstep {
             )
             .when_some(
                 (!self.panel_layout.is_collapsed())
-                    .then_some(
-                        self.settings_error
-                            .as_ref()
-                            .or(self.settings_save_error.as_ref())
-                            .or(self.shell_error.as_ref()),
-                    )
+                    .then(|| self.errors.shown())
                     .flatten(),
                 |this, error| {
                     this.child(
@@ -2966,7 +2966,7 @@ impl Render for Halfstep {
                                     .min_w_0()
                                     .text_xs()
                                     .text_color(cx.theme().danger)
-                                    .child(ui_kit::sentence(error)),
+                                    .child(ui_kit::sentence(&error.message())),
                             )
                             .child(
                                 icon_button(
@@ -2976,11 +2976,7 @@ impl Render for Halfstep {
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        if this.settings_error.take().is_none()
-                                            && this.settings_save_error.take().is_none()
-                                        {
-                                            this.shell_error = None;
-                                        }
+                                        this.errors.dismiss();
                                         cx.notify();
                                     },
                                 )),
@@ -3160,8 +3156,9 @@ fn main() {
                 });
                 if let Err(error) = result {
                     view.update(cx, |view, cx| {
-                        view.shell_error =
-                            Some(format!("Could not prepare the panel surface: {error}"));
+                        view.errors.show(PanelError::Shell(format!(
+                            "Could not prepare the panel surface: {error}"
+                        )));
                         cx.notify();
                     });
                 }

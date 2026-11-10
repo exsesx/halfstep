@@ -1,0 +1,155 @@
+//! The problems the panel reports under its content, shown one at a time.
+
+use halfstep_core::MAX_INSTRUCTIONS_BYTES;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PanelError {
+    /// Instructions over the size limit, left unsaved.
+    InstructionsTooLong,
+    /// A setting that could not be read or applied.
+    Settings(String),
+    /// The settings file could not be written; only saving sets or clears it.
+    SettingsSave(String),
+    /// A native window, panel or menu bar call failed.
+    Shell(String),
+}
+
+impl PanelError {
+    /// Which error shows first; each rank holds one error, and a newer one replaces it.
+    fn rank(&self) -> u8 {
+        match self {
+            Self::InstructionsTooLong | Self::Settings(_) => 0,
+            Self::SettingsSave(_) => 1,
+            Self::Shell(_) => 2,
+        }
+    }
+
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::InstructionsTooLong => format!(
+                "Instructions are limited to {} KB and were not saved.",
+                MAX_INSTRUCTIONS_BYTES / 1024
+            ),
+            Self::Settings(message) | Self::SettingsSave(message) | Self::Shell(message) => {
+                message.clone()
+            }
+        }
+    }
+}
+
+/// The panel's errors, in the order they show; dismissing removes the one shown.
+#[derive(Debug, Default)]
+pub(crate) struct PanelErrors(Vec<PanelError>);
+
+impl PanelErrors {
+    pub(crate) fn show(&mut self, error: PanelError) {
+        let rank = error.rank();
+        self.0.retain(|shown| shown.rank() != rank);
+        let at = self.0.partition_point(|shown| shown.rank() < rank);
+        self.0.insert(at, error);
+    }
+
+    /// Removes `error` if it is the one held at its rank, and says whether it was.
+    pub(crate) fn clear(&mut self, error: &PanelError) -> bool {
+        let before = self.0.len();
+        self.0.retain(|shown| shown != error);
+
+        self.0.len() != before
+    }
+
+    pub(crate) fn clear_save(&mut self) {
+        self.0
+            .retain(|shown| !matches!(shown, PanelError::SettingsSave(_)));
+    }
+
+    pub(crate) fn shown(&self) -> Option<&PanelError> {
+        self.0.first()
+    }
+
+    pub(crate) fn dismiss(&mut self) {
+        if !self.0.is_empty() {
+            self.0.remove(0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PanelError, PanelErrors};
+
+    #[test]
+    fn settings_errors_show_before_save_errors_and_save_errors_before_shell_errors() {
+        let mut errors = PanelErrors::default();
+
+        errors.show(PanelError::Shell("menu bar".to_owned()));
+        errors.show(PanelError::SettingsSave("disk".to_owned()));
+        errors.show(PanelError::Settings("shortcut".to_owned()));
+
+        assert_eq!(
+            errors.shown(),
+            Some(&PanelError::Settings("shortcut".to_owned()))
+        );
+
+        errors.dismiss();
+
+        assert_eq!(
+            errors.shown(),
+            Some(&PanelError::SettingsSave("disk".to_owned()))
+        );
+
+        errors.dismiss();
+
+        assert_eq!(
+            errors.shown(),
+            Some(&PanelError::Shell("menu bar".to_owned()))
+        );
+
+        errors.dismiss();
+
+        assert_eq!(errors.shown(), None);
+    }
+
+    #[test]
+    fn a_newer_error_replaces_the_one_at_its_rank() {
+        let mut errors = PanelErrors::default();
+
+        errors.show(PanelError::Shell("first".to_owned()));
+        errors.show(PanelError::Shell("second".to_owned()));
+        errors.show(PanelError::InstructionsTooLong);
+        errors.show(PanelError::Settings("shortcut".to_owned()));
+        errors.dismiss();
+
+        assert_eq!(
+            errors.shown(),
+            Some(&PanelError::Shell("second".to_owned()))
+        );
+    }
+
+    #[test]
+    fn clearing_removes_only_a_matching_error() {
+        let mut errors = PanelErrors::default();
+
+        errors.show(PanelError::Settings("shortcut".to_owned()));
+        errors.show(PanelError::SettingsSave("disk".to_owned()));
+        errors.clear(&PanelError::InstructionsTooLong);
+
+        assert_eq!(
+            errors.shown(),
+            Some(&PanelError::Settings("shortcut".to_owned()))
+        );
+
+        errors.show(PanelError::InstructionsTooLong);
+        errors.clear(&PanelError::InstructionsTooLong);
+        errors.clear_save();
+
+        assert_eq!(errors.shown(), None);
+    }
+
+    #[test]
+    fn the_size_limit_message_names_kilobytes() {
+        assert_eq!(
+            PanelError::InstructionsTooLong.message(),
+            "Instructions are limited to 8 KB and were not saved."
+        );
+    }
+}
