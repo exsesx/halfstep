@@ -126,6 +126,9 @@ pub(crate) struct Settings {
     /// Whether the pointer stays the standard arrow over Halfstep, never a hand,
     /// text or drag cursor, to avoid cursor shape changes during screen shares and recordings.
     pub standard_pointer: bool,
+    /// Whether Halfstep's menu bar item is hidden. Off by default; the panel,
+    /// global shortcuts and relaunching still open Halfstep, and Settings can quit it.
+    pub hide_from_menu_bar: bool,
 }
 
 impl Default for Settings {
@@ -150,6 +153,7 @@ impl Default for Settings {
             instructions: String::new(),
             hide_from_screen_sharing: true,
             standard_pointer: false,
+            hide_from_menu_bar: false,
         }
     }
 }
@@ -374,6 +378,7 @@ mod tests {
         assert_eq!(defaults.compact_at_percent, 90);
         assert!(defaults.instructions.is_empty());
         assert!(defaults.hide_from_screen_sharing);
+        assert!(!defaults.hide_from_menu_bar);
 
         let settings = Settings {
             appearance: Appearance::Dark,
@@ -405,6 +410,7 @@ mod tests {
             instructions: "Never use em dashes.".to_owned(),
             hide_from_screen_sharing: false,
             standard_pointer: true,
+            hide_from_menu_bar: true,
         };
         store.save(&settings).expect("settings save");
 
@@ -447,7 +453,8 @@ mod tests {
   "compact_at_percent": 80,
   "instructions": "Use metric units.",
   "hide_from_screen_sharing": false,
-  "standard_pointer": true
+  "standard_pointer": true,
+  "hide_from_menu_bar": true
 }"#;
 
         let settings: Settings = serde_json::from_str(saved).expect("saved settings parse");

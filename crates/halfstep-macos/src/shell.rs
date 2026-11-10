@@ -618,9 +618,12 @@ impl HalfstepMenuTarget {
 /// Owns the native menu bar item and its action target for the application's lifetime.
 ///
 /// Create and retain this value on the main thread. Halfstep runs as an accessory
-/// app without a Dock icon or application menu, so this item is its main entry point.
-/// Actions are delivered through a bounded async channel without timers or polling.
-/// Dropping the value removes the status item. This type cannot move across threads.
+/// app without a Dock icon or application menu, so this item is its main entry point
+/// unless [`Self::set_status_item_visible`] hides it. The value also owns the global
+/// shortcuts and the relaunch and reopen handlers, so keep it alive while the item is
+/// hidden. Actions are delivered through a bounded async channel without timers or
+/// polling. Dropping the value removes the status item. This type cannot move across
+/// threads.
 #[derive(Debug)]
 #[must_use]
 pub struct MenuBar {
@@ -764,6 +767,15 @@ impl MenuBar {
         self.target.ivars().presentation.set(presentation);
         self.visibility_item
             .setTitle(presentation_title(presentation, self.window_visibility()));
+    }
+
+    /// Shows or hides the status item without removing it.
+    ///
+    /// AppKit can restore an item's visibility from user defaults at launch, so call
+    /// this with the saved setting after [`Self::new`] instead of relying on the
+    /// restored state.
+    pub fn set_status_item_visible(&self, visible: bool) {
+        self.status_item.setVisible(visible);
     }
 
     /// Reads the application's native hidden state, including changes made by macOS.

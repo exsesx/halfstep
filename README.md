@@ -35,7 +35,9 @@ cargo run --locked -p halfstep
 Use **Collapse** to keep a small draggable overlay on screen. Click the overlay to
 reopen the conversation. Halfstep has no Dock icon or application menu; its menu bar
 item opens the panel, Settings, and Quit. A global toggle shortcut can be configured
-and is unset by default.
+and is unset by default. **Hide from the menu bar**, off by default, removes that item;
+open Halfstep with a shortcut or by launching it again, and quit from Settings >
+General.
 
 Settings has General, Chat, Shortcuts, Providers and Advanced tabs. They cover
 appearance, density, 50–100% window opacity, which key sends, key labels, standing

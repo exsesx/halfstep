@@ -33,10 +33,12 @@
 //! Settings, Quit) opens on every kind of click and accessibility activation. Its icon
 //! is an 18-point template image rendered from the shared vector mark. The menu checks
 //! `NSApplication.isHidden` when it opens, so an app hidden by Hide Others always
-//! offers Open. Halfstep always runs as an accessory app: `LSUIElement` in the bundle,
-//! and a headless GPUI start that applies the policy before the run loop (setting it
-//! later lets GPUI flash a Dock icon). Check `lsappinfo front` rather than the menu bar
-//! to see whether it is active.
+//! offers Open. [`MenuBar::set_status_item_visible`] hides the item without dropping
+//! the value, which keeps the shortcuts and relaunch handling working. Halfstep always
+//! runs as an accessory app: `LSUIElement` in the bundle, and a headless GPUI start
+//! that applies the policy before the run loop (setting it later lets GPUI flash a
+//! Dock icon). Check `lsappinfo front` rather than the menu bar to see whether it is
+//! active.
 //!
 //! The global shortcuts start unset. [`MenuBar::set_toggle_shortcut`] registers a
 //! replacement before removing the old binding, so invalid or conflicting input keeps

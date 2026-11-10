@@ -159,6 +159,8 @@ pub(crate) enum SettingsEvent {
     CommitInstructions,
     /// A shortcut field started or stopped recording, or recorded or cleared a shortcut.
     Shortcut(GlobalShortcut, ShortcutRecorderEvent),
+    /// The Quit button was pressed; the panel quits as the menu bar item's Quit does.
+    Quit,
 }
 
 pub(crate) struct SettingsView {
@@ -512,6 +514,19 @@ impl SettingsView {
             |settings, enabled| settings.standard_pointer = enabled,
             cx,
         );
+        let hide_from_menu_bar = self.switch(
+            "hide-from-menu-bar",
+            "Hide from the menu bar",
+            self.settings.hide_from_menu_bar,
+            |settings, enabled| settings.hide_from_menu_bar = enabled,
+            cx,
+        );
+        let quit = Button::new("quit-halfstep")
+            .outline()
+            .with_size(metrics.control_size())
+            .label("Quit")
+            .accessibility_label("Quit Halfstep")
+            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::Quit)));
 
         vec![
             settings_section(
@@ -551,7 +566,25 @@ impl SettingsView {
                         cx,
                     )
                     .into_any_element(),
+                    setting_row(
+                        "Hide from the menu bar",
+                        "Removes Halfstep's menu bar icon. Open Halfstep with a global shortcut or by launching it again, and quit it below.",
+                        Some(hide_from_menu_bar.into_any_element()),
+                        cx,
+                    )
+                    .into_any_element(),
                 ],
+                cx,
+            ),
+            settings_section(
+                "App",
+                [setting_row(
+                    "Quit Halfstep",
+                    "Closes Halfstep. Conversations are saved first.",
+                    Some(quit.into_any_element()),
+                    cx,
+                )
+                .debug_selector(|| "quit-row".to_owned())],
                 cx,
             ),
         ]
