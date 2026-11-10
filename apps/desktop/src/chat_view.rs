@@ -1813,70 +1813,11 @@ impl ChatView {
             MessageAlignment::Start
         };
         let parts = split_message(&message.content);
-        let message_id = message.id;
-        let copy_owner = cx.weak_entity();
-        let link_owner = cx.weak_entity();
         let gap = metrics.spacing(8.);
-        let font_size = px(metrics.body_font_size);
-        let line_height = px(metrics.body_line_height);
-
-        let text = (!parts.typed.is_empty()).then(|| {
-            TextView::new(self.message_views[index].text(cx))
-                .plugin(self.message_views[index].code_blocks.clone())
-                .when_some(citations, |text, citations| text.plugin(citations))
-                .selectable(true)
-                .stream_fade(true)
-                .on_link_click(move |link, _, _, cx| {
-                    if let Some(url) = conversation_web_link(link.as_ref()) {
-                        cx.open_url(url.as_str());
-                    } else {
-                        let _ = link_owner.update(cx, |this, cx| {
-                            this.show_notice(
-                                "Only valid HTTP and HTTPS links can be opened from a conversation.",
-                                cx,
-                            );
-                        });
-                    }
-                })
-                .style(TextViewStyle::default().heading_font_size(move |level, _| {
-                    metrics.text(match level {
-                        1 => 21.,
-                        2 => 18.,
-                        _ => 15.,
-                    })
-                }))
-        });
         // A sent bubble hugs its text, but a code block fills its parent, so a bubble
         // with code takes the full width.
         let has_code = user && has_fenced_code(parts.typed);
-        // A message that is only code shows the code block as its bubble, without a
-        // second box around it.
-        let only_code = user && is_only_fenced_code(parts.typed);
-        let body = text.map(|text| {
-            let surface = if user && !only_code {
-                BubbleContent::new()
-                    .px(metrics.spacing(14.))
-                    .py(metrics.spacing(9.))
-            } else {
-                BubbleContent::new()
-            };
-
-            Bubble::new()
-                .with_variant(if user && !only_code {
-                    BubbleVariant::Secondary
-                } else {
-                    BubbleVariant::Ghost
-                })
-                .max_w_full()
-                .when(has_code, |bubble| bubble.w_full())
-                .content(surface.text_size(font_size).line_height(line_height))
-                .child(
-                    div()
-                        .debug_selector(move || format!("message-{index}-body"))
-                        .when(has_code, |body| body.w_full())
-                        .child(text),
-                )
-        });
+        let body = self.message_bubble(index, user, parts.typed, has_code, citations, cx);
         // Attachments lead sent messages and follow replies.
         let images = self.render_message_attachments(
             session.id,
@@ -1887,63 +1828,8 @@ impl ChatView {
         );
         let (leading_images, trailing_images) = if user { (images, None) } else { (None, images) };
 
-        let reveal = transition(
-            ElementId::from(("message-actions", index)),
-            if self.shows_actions(index, note.is_some(), writing, window) {
-                1.
-            } else {
-                0.
-            },
-            Transition::new(ACTIONS_FADE).ease(ui_kit::ease_out()),
-            window,
-            cx,
-        );
-        let sent_at = timestamps::message_time(
-            halfstep_macos::local_time(message.created_at_ms),
-            halfstep_macos::local_time(now_ms()),
-            self.clock_24h,
-        );
-        let time = div()
-            .debug_selector(move || format!("message-{index}-time"))
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child(sent_at);
-        let copy = (!parts.typed.is_empty()).then(|| {
-            ui_kit::copy_button(("copy", index), "Copy message", "Copied", move |cx| {
-                copy_owner
-                    .upgrade()
-                    .and_then(|view| view.read(cx).typed_text(message_id))
-                    .unwrap_or_default()
-            })
-            .track_focus(&self.message_views[index].actions_focus)
-        });
-        // The time sits on the outer side, away from the text, as the bubble does.
-        let hover_actions = h_flex()
-            .gap(metrics.spacing(6.))
-            .opacity(reveal)
-            .map(|row| {
-                if user {
-                    row.child(time).children(copy)
-                } else {
-                    row.children(copy).child(time)
-                }
-            });
-        // As tall as the copy button even before a reply has text to copy, so the
-        // row does not grow, and the transcript jump, when its first words arrive.
-        // The note leads, so it starts where the text does.
-        let actions = h_flex()
-            .min_h(ui_kit::icon_button_size(metrics))
-            .gap(metrics.spacing(6.))
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .when_some(note, |this, note| {
-                this.child(
-                    div()
-                        .debug_selector(move || format!("message-{index}-note"))
-                        .child(note),
-                )
-            })
-            .child(hover_actions);
+        let actions =
+            self.message_actions(index, message, !parts.typed.is_empty(), note, window, cx);
         let (column, reply_actions) = if user {
             let sent = v_flex()
                 .max_w(relative(0.8))
@@ -1969,65 +1855,33 @@ impl ChatView {
             (reply, Some(actions))
         };
 
-        let status = |id: &'static str, label: String| {
-            let selector = format!("message-{index}-{id}");
-
-            div().debug_selector(move || selector.clone()).child(
-                Marker::new()
-                    .id((id, index))
-                    .role(gpui_kit::Role::Status)
-                    .loading(true)
-                    .with_loading_style(MarkerLoadingStyle::Shimmer)
-                    .text_size(font_size)
-                    .line_height(line_height)
-                    .content(MarkerContent::new().text(label)),
-            )
-        };
         let content = MessageContent::new()
             .gap(gap)
             .when(thinking, |this| {
                 let label = web_step.clone().unwrap_or_else(|| "Thinking…".to_owned());
 
-                this.child(status("thinking", label))
+                this.child(status_marker(index, "thinking", label, metrics))
             })
             .when(!thinking, |this| {
                 this.child(column)
                     .when_some(held, |this, held| {
-                        this.child(status("held", held.label().to_owned()))
+                        this.child(status_marker(
+                            index,
+                            "held",
+                            held.label().to_owned(),
+                            metrics,
+                        ))
                     })
                     .when_some(web_step, |this, label| {
-                        this.child(status("web-step", label))
+                        this.child(status_marker(index, "web-step", label, metrics))
                     })
             });
         let footer =
             reply_actions.map(|actions| MessageFooter::new().content_inset(false).child(actions));
 
-        // Kit's labeled Separator paints an opaque box behind its label, which
-        // would show as a block on the glass panel.
-        let day_marker = self.day_marker(session, index).map(|label| {
-            let rule = || div().flex_1().h(px(1.)).bg(cx.theme().border);
-
-            h_flex()
-                .debug_selector(move || format!("message-{index}-day"))
-                .id(("day", index))
-                .role(gpui_kit::Role::Heading)
-                .aria_label(label.clone())
-                .w_full()
-                .items_center()
-                .gap(metrics.spacing(10.))
-                .pt(metrics.spacing(6.))
-                .pb(metrics.spacing(12.))
-                .child(rule())
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(cx.theme().muted_foreground)
-                        .child(label),
-                )
-                .child(rule())
-        });
+        let day_marker = self
+            .day_marker(session, index)
+            .map(|label| day_rule(index, label, metrics, cx));
         let entering = self.message_views[index]
             .appeared
             .is_some_and(|appeared| appeared.elapsed() < ui_kit::MESSAGE_ENTER);
@@ -2058,6 +1912,158 @@ impl ChatView {
         } else {
             row.into_any_element()
         }
+    }
+
+    /// A message's text: in a filled bubble for what you sent, plain across the
+    /// column for a reply or for a sent message that is only code.
+    fn message_bubble(
+        &self,
+        index: usize,
+        user: bool,
+        typed: &str,
+        has_code: bool,
+        citations: Option<web::Citations>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if typed.is_empty() {
+            return None;
+        }
+
+        let metrics = UiMetrics::read(cx);
+        let link_owner = cx.weak_entity();
+        let text = TextView::new(self.message_views[index].text(cx))
+            .plugin(self.message_views[index].code_blocks.clone())
+            .when_some(citations, |text, citations| text.plugin(citations))
+            .selectable(true)
+            .stream_fade(true)
+            .on_link_click(move |link, _, _, cx| {
+                if let Some(url) = conversation_web_link(link.as_ref()) {
+                    cx.open_url(url.as_str());
+                } else {
+                    let _ = link_owner.update(cx, |this, cx| {
+                        this.show_notice(
+                            "Only valid HTTP and HTTPS links can be opened from a conversation.",
+                            cx,
+                        );
+                    });
+                }
+            })
+            .style(TextViewStyle::default().heading_font_size(move |level, _| {
+                metrics.text(match level {
+                    1 => 21.,
+                    2 => 18.,
+                    _ => 15.,
+                })
+            }));
+        // A message that is only code shows the code block as its bubble, without a
+        // second box around it.
+        let only_code = user && is_only_fenced_code(typed);
+        let surface = if user && !only_code {
+            BubbleContent::new()
+                .px(metrics.spacing(14.))
+                .py(metrics.spacing(9.))
+        } else {
+            BubbleContent::new()
+        };
+
+        let bubble = Bubble::new()
+            .with_variant(if user && !only_code {
+                BubbleVariant::Secondary
+            } else {
+                BubbleVariant::Ghost
+            })
+            .max_w_full()
+            .when(has_code, |bubble| bubble.w_full())
+            .content(
+                surface
+                    .text_size(px(metrics.body_font_size))
+                    .line_height(px(metrics.body_line_height)),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("message-{index}-body"))
+                    .when(has_code, |body| body.w_full())
+                    .child(text),
+            );
+
+        Some(bubble.into_any_element())
+    }
+
+    /// The row under a message: its status note, then its time and Copy, which fade
+    /// in as [`Self::shows_actions`] decides.
+    fn message_actions(
+        &self,
+        index: usize,
+        message: &Message,
+        copyable: bool,
+        note: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let metrics = UiMetrics::read(cx);
+        let user = message.role == Role::User;
+        let writing =
+            message.status == MessageStatus::Streaming || self.message_views[index].revealing;
+        let reveal = transition(
+            ElementId::from(("message-actions", index)),
+            if self.shows_actions(index, note.is_some(), writing, window) {
+                1.
+            } else {
+                0.
+            },
+            Transition::new(ACTIONS_FADE).ease(ui_kit::ease_out()),
+            window,
+            cx,
+        );
+        let sent_at = timestamps::message_time(
+            halfstep_macos::local_time(message.created_at_ms),
+            halfstep_macos::local_time(now_ms()),
+            self.clock_24h,
+        );
+        let time = div()
+            .debug_selector(move || format!("message-{index}-time"))
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(sent_at);
+        let message_id = message.id;
+        let copy_owner = cx.weak_entity();
+        let copy = copyable.then(|| {
+            ui_kit::copy_button(("copy", index), "Copy message", "Copied", move |cx| {
+                copy_owner
+                    .upgrade()
+                    .and_then(|view| view.read(cx).typed_text(message_id))
+                    .unwrap_or_default()
+            })
+            .track_focus(&self.message_views[index].actions_focus)
+        });
+        // The time sits on the outer side, away from the text, as the bubble does.
+        let hover_actions = h_flex()
+            .gap(metrics.spacing(6.))
+            .opacity(reveal)
+            .map(|row| {
+                if user {
+                    row.child(time).children(copy)
+                } else {
+                    row.children(copy).child(time)
+                }
+            });
+
+        // As tall as the copy button even before a reply has text to copy, so the
+        // row does not grow, and the transcript jump, when its first words arrive.
+        // The note leads, so it starts where the text does.
+        h_flex()
+            .min_h(ui_kit::icon_button_size(metrics))
+            .gap(metrics.spacing(6.))
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .when_some(note, |this, note| {
+                this.child(
+                    div()
+                        .debug_selector(move || format!("message-{index}-note"))
+                        .child(note),
+                )
+            })
+            .child(hover_actions)
     }
 
     fn hover_message(&mut self, index: usize, hovered: bool, cx: &mut Context<Self>) {
@@ -2887,6 +2893,55 @@ impl Render for ChatView {
 
 /// How long a brief message stays: long enough to read one word, and about
 /// 15 characters a second for longer text, up to 8 seconds.
+/// A shimmering status line in a message, such as "Thinking…" or a web search.
+fn status_marker(
+    index: usize,
+    id: &'static str,
+    label: String,
+    metrics: UiMetrics,
+) -> impl IntoElement {
+    let selector = format!("message-{index}-{id}");
+
+    div().debug_selector(move || selector.clone()).child(
+        Marker::new()
+            .id((id, index))
+            .role(gpui_kit::Role::Status)
+            .loading(true)
+            .with_loading_style(MarkerLoadingStyle::Shimmer)
+            .text_size(px(metrics.body_font_size))
+            .line_height(px(metrics.body_line_height))
+            .content(MarkerContent::new().text(label)),
+    )
+}
+
+/// The date above the first message of a day, between two rules. Kit's labeled
+/// Separator paints an opaque box behind its label, which would show as a block on
+/// the glass panel.
+fn day_rule(index: usize, label: String, metrics: UiMetrics, cx: &App) -> impl IntoElement {
+    let rule = || div().flex_1().h(px(1.)).bg(cx.theme().border);
+
+    h_flex()
+        .debug_selector(move || format!("message-{index}-day"))
+        .id(("day", index))
+        .role(gpui_kit::Role::Heading)
+        .aria_label(label.clone())
+        .w_full()
+        .items_center()
+        .gap(metrics.spacing(10.))
+        .pt(metrics.spacing(6.))
+        .pb(metrics.spacing(12.))
+        .child(rule())
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(rule())
+}
+
 fn reading_time(text: &str) -> Duration {
     let characters = text.chars().count() as u64;
 
