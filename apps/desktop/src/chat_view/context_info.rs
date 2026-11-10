@@ -113,9 +113,9 @@ fn model_label(selection: &ModelSelection) -> String {
     )
 }
 
-/// The facts as a bordered Kit table: the models first, then the counts, then
-/// `extra` rows. Several models read "Multiple", and hovering lists each with its
-/// replies.
+/// The facts as a bordered Kit table, labels left and values right: the models
+/// first, then the counts, then `extra` rows. Several models read "Multiple", and
+/// hovering lists each with its replies.
 pub(super) fn render(
     info: &ConversationInfo,
     extra: Vec<(&'static str, String)>,
@@ -187,13 +187,13 @@ pub(super) fn render(
                 } else {
                     "Model"
                 }))
-                .child(TableCell::new().child(value))
+                .child(TableCell::new().text_right().child(value))
         })
         .into_iter()
         .chain(info.rows().into_iter().chain(extra).map(|(label, value)| {
             TableRow::new()
                 .child(label_cell(label))
-                .child(TableCell::new().child(value))
+                .child(TableCell::new().text_right().child(value))
         }));
 
     let metrics = UiMetrics::read(cx);
