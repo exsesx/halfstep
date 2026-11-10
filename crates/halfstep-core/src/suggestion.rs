@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// Instructions for the suggestion request, sent as its only system message.
-const INSTRUCTIONS: &str = "You predict what the user will type next in a chat with an AI assistant. Read the conversation and write the single most likely next message from the user: a natural follow-up question, request, or reply, in the user's own voice, language, and style. Keep it under 20 words. The assistant only replies in text: it reads what the user types, attaches, or shares from the screen, and may search the web. Never suggest asking it to make images, audio, video, or files, to run code, or to act in other apps or on the user's computer. Write only the message itself, with no quotes, labels, or explanation. If no follow-up is natural, write nothing.";
+const INSTRUCTIONS: &str = "You predict what the user will type next in a chat with an AI assistant. Read the conversation and write the single most likely next message from the user: a natural follow-up question, request, or reply, in the user's own voice, language, and style. The assistant's reply may be an email, reply, or message drafted for the user to send to someone else: never continue that exchange as the other person, and never write something addressed to the user; write what the user would next ask or tell the assistant. Keep it under 20 words. The assistant only replies in text: it reads what the user types, attaches, or shares from the screen, and may search the web. Never suggest asking it to make images, audio, video, or files, to run code, or to act in other apps or on the user's computer. Write only the message itself, with no quotes, labels, or explanation. If no follow-up is natural, write nothing.";
 
 /// Most recent messages read for a suggestion: about four exchanges.
 const RECENT_MESSAGES: usize = 8;
@@ -32,12 +32,15 @@ pub const MAX_SUGGESTION_CHARS: usize = 200;
 /// Received text after which reading stops, since the result would be discarded.
 const MAX_READ_BYTES: usize = 1024;
 
-/// The most of the user's standing instructions sent with a suggestion request.
-const MAX_SUGGESTION_INSTRUCTIONS_BYTES: usize = 2 * 1024;
+/// Frames the standing instructions and chat context as background. Both are written
+/// for the assistant, but they say who the user is and who the replies are for, so a
+/// reply drafted for the user to send is not mistaken for someone talking to them.
+const BACKGROUND_PREAMBLE: &str = "\n\nThe user wrote the texts below for the assistant. Use them as background: who the user is, what they are doing in this chat, and who or what the assistant's replies are for. The message you write is still the user's own next message to the assistant. Rules in them about wording, punctuation, and formatting apply to the user's own writing too, so follow them; instructions about how the assistant should answer, such as length, structure, persona, or tools, do not apply to your message.";
 
-/// Frames the user's standing instructions, which are written for the assistant but
-/// often hold rules about the user's own writing, such as which punctuation to avoid.
-const STANDING_INSTRUCTIONS_PREAMBLE: &str = "\n\nThe user's standing instructions for the assistant follow. The message you write is the user's own, so follow only the rules in them about wording, punctuation, and formatting:\n\n";
+const STANDING_INSTRUCTIONS_LABEL: &str =
+    "\n\nThe user's standing instructions, for every conversation:\n\n";
+
+const CHAT_CONTEXT_LABEL: &str = "\n\nThe user's chat context, for this conversation:\n\n";
 
 /// The finished reply a suggestion would follow, when the conversation ends in one.
 ///
@@ -78,21 +81,32 @@ fn finished_reply(session: &SessionSnapshot) -> Option<(&Message, &Run)> {
 /// swap in a lighter model on that same connection and account.
 ///
 /// It carries the latest summary, if any, and the last few messages as one plain
-/// transcript, without images, plus the start of the user's standing `instructions`.
-/// The conversation's chat context is left out: it is for the assistant's replies.
+/// transcript, without images. The user's standing `instructions` and the
+/// conversation's chat context follow the system brief in full as background, so the
+/// model knows who the user is and who the replies are for. The reply's own request
+/// already carried both to the same connection and account. When both are empty, the
+/// brief is sent alone.
 #[must_use]
 pub fn next_message_request(session: &SessionSnapshot, instructions: &str) -> Option<ChatRequest> {
     let (_, reply) = finished_reply(session)?;
 
     let instructions = instructions.trim();
-    let system = if instructions.is_empty() {
-        INSTRUCTIONS.to_owned()
-    } else {
-        format!(
-            "{INSTRUCTIONS}{STANDING_INSTRUCTIONS_PREAMBLE}{}",
-            head(instructions, MAX_SUGGESTION_INSTRUCTIONS_BYTES)
-        )
-    };
+    let chat_context = session.chat_context.as_deref().map_or("", str::trim);
+    let mut system = INSTRUCTIONS.to_owned();
+
+    if !instructions.is_empty() || !chat_context.is_empty() {
+        system.push_str(BACKGROUND_PREAMBLE);
+    }
+
+    if !instructions.is_empty() {
+        system.push_str(STANDING_INSTRUCTIONS_LABEL);
+        system.push_str(instructions);
+    }
+
+    if !chat_context.is_empty() {
+        system.push_str(CHAT_CONTEXT_LABEL);
+        system.push_str(chat_context);
+    }
 
     Some(ChatRequest {
         session_id: session.id,
@@ -387,27 +401,85 @@ mod tests {
     }
 
     #[test]
-    fn standing_instructions_are_sent_and_chat_context_is_not() {
+    fn without_instructions_or_chat_context_the_brief_is_sent_alone() {
         let mut session = conversation(&[("question", "answer")]);
-        session.chat_context = Some("Preparing for a Postgres migration".to_owned());
+        let bare = next_message_request(&session, "").unwrap();
 
-        let plain = next_message_request(&session, "  ").unwrap();
-        let ruled = next_message_request(
-            &session,
-            &format!("Never use em dashes. {}", "x".repeat(10_000)),
-        )
-        .unwrap();
+        session.chat_context = Some(" \n\t ".to_owned());
+        let blank = next_message_request(&session, "  ").unwrap();
 
-        assert_eq!(plain.messages[0].content, INSTRUCTIONS);
-        let system = &ruled.messages[0].content;
-        assert!(system.starts_with(INSTRUCTIONS));
-        assert!(system.contains("Never use em dashes."));
-        assert!(system.len() <= INSTRUCTIONS.len() + 512 + MAX_SUGGESTION_INSTRUCTIONS_BYTES);
+        assert_eq!(bare.messages[0].content, INSTRUCTIONS);
+        assert_eq!(
+            blank.messages[0].content, INSTRUCTIONS,
+            "whitespace is empty"
+        );
+    }
 
-        for request in [&plain, &ruled] {
-            let sent = format!("{:?}", request.messages);
-            assert!(!sent.contains("Postgres migration"));
-        }
+    #[test]
+    fn instructions_and_chat_context_are_sent_as_background_in_reply_order() {
+        let mut session = conversation(&[("intro", "Hi Alex, I'm Sam.")]);
+        let instructions_only = next_message_request(&session, "Never use em dashes.").unwrap();
+
+        session.chat_context = Some("  I am Sam, migrating a Go service to Postgres 17.\n".to_owned());
+        let both = next_message_request(&session, "Never use em dashes.").unwrap();
+        let context_only = next_message_request(&session, "").unwrap();
+
+        let system = &instructions_only.messages[0].content;
+        assert!(system.starts_with(&format!("{INSTRUCTIONS}{BACKGROUND_PREAMBLE}")));
+        assert!(system.ends_with(&format!(
+            "{STANDING_INSTRUCTIONS_LABEL}Never use em dashes."
+        )));
+        assert!(!system.contains(CHAT_CONTEXT_LABEL));
+
+        let system = &context_only.messages[0].content;
+        assert!(system.starts_with(&format!("{INSTRUCTIONS}{BACKGROUND_PREAMBLE}")));
+        assert!(system.ends_with(&format!(
+            "{CHAT_CONTEXT_LABEL}I am Sam, migrating a Go service to Postgres 17."
+        )));
+        assert!(!system.contains(STANDING_INSTRUCTIONS_LABEL));
+
+        let system = &both.messages[0].content;
+        assert_eq!(
+            *system,
+            format!(
+                "{INSTRUCTIONS}{BACKGROUND_PREAMBLE}{STANDING_INSTRUCTIONS_LABEL}Never use em dashes.{CHAT_CONTEXT_LABEL}I am Sam, migrating a Go service to Postgres 17."
+            ),
+            "instructions come before chat context, as in a reply"
+        );
+        assert_eq!(both.messages.len(), 2);
+        assert!(
+            !both.messages[1]
+                .content
+                .contains("migrating a Go service")
+        );
+    }
+
+    #[test]
+    fn whitespace_chat_context_adds_no_block() {
+        let mut session = conversation(&[("question", "answer")]);
+        let without = next_message_request(&session, "Never use em dashes.").unwrap();
+
+        session.chat_context = Some("   \n".to_owned());
+        let blank = next_message_request(&session, "Never use em dashes.").unwrap();
+
+        assert_eq!(blank.messages[0].content, without.messages[0].content);
+        assert!(!blank.messages[0].content.contains(CHAT_CONTEXT_LABEL));
+    }
+
+    #[test]
+    fn long_background_texts_are_sent_in_full() {
+        let mut session = conversation(&[("question", "answer")]);
+        session.chat_context = Some(format!("I am Sam. {}CONTEXT-TAIL", "y".repeat(30_000)));
+        let instructions = format!(
+            "Never use em dashes. {}INSTRUCTIONS-TAIL",
+            "x".repeat(30_000)
+        );
+
+        let request = next_message_request(&session, &instructions).unwrap();
+
+        let system = &request.messages[0].content;
+        assert!(system.contains("INSTRUCTIONS-TAIL"));
+        assert!(system.contains("CONTEXT-TAIL"));
     }
 
     #[test]

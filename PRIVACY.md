@@ -60,10 +60,11 @@ conversation titles, both described below.
 
 **Suggest my next message** (Settings, off by default): while it is on, each reply that finishes while
 Halfstep is open is followed by one request that sends the latest summary and the
-last few messages (at most about 12 KB of text, no images) plus up to 2 KB of your
-instructions, but not the chat context, to the fast model on the
+last few messages (at most about 12 KB of text, no images) plus your
+instructions and the conversation's chat context in full to the fast model on the
 same connection and account as that reply, or to the reply's own model if chosen,
-even if you pick another model for your next message. The suggestion is kept only in memory and is never stored. Opening a saved
+even if you pick another model for your next message. That reply's request already
+carried both to the same provider and account. The suggestion is kept only in memory and is never stored. Opening a saved
 conversation never sends one, and nothing is requested while the panel is
 collapsed.
 
