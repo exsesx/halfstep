@@ -28,6 +28,8 @@ Generated from [Conventional Commits](https://www.conventionalcommits.org/).
 
 - **desktop:** Add an About tab to Settings (4420cfb)
 
+- Allow 32 KB of instructions and chat context, with a size counter (6aa9fd9)
+
 ### Fixes
 
 - **desktop:** Show startup failures and retry the instance lock (0237318)
