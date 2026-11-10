@@ -1000,6 +1000,10 @@ impl Worker {
         let descriptors = crate::images::validate(&images)?;
         let mut session = self.load(id)?;
 
+        // After a stop or failure, a queued send joins the unfinished turn like a steer,
+        // so what was stopped never runs again on its own.
+        let joins = mode == InputMode::Steer || (session.paused && has_unfinished_turn(&session));
+
         // One reply runs at a time, and this conversation is about to start one.
         if self
             .active
@@ -1050,8 +1054,6 @@ impl Worker {
             }
         }
 
-        // New input continues a stopped or failed queue: in order with Queue, joined
-        // with the unfinished turn with Steer.
         session.paused = false;
         session.pending.push(pending);
 
@@ -1072,7 +1074,7 @@ impl Worker {
         session.last_error = None;
         session.last_failure = None;
         session.messages.push(message.clone());
-        if mode == InputMode::Steer {
+        if joins {
             steer_first(&mut session, message.id, answering);
             steer_through(&mut session, message.id);
         }
@@ -2426,6 +2428,26 @@ fn steer_first(session: &mut SessionSnapshot, target: MessageId, answering: Opti
         let message = session.messages.remove(current);
         session.messages.insert(first_waiting, message);
     }
+}
+
+/// Whether a stopped, failed or interrupted turn still waits at the front of the queue.
+fn has_unfinished_turn(session: &SessionSnapshot) -> bool {
+    if session.steered_through.is_some() {
+        return true;
+    }
+
+    let queued = session
+        .pending
+        .iter()
+        .map(|pending| pending.message_id)
+        .collect::<Vec<_>>();
+
+    session
+        .runs
+        .last()
+        .filter(|run| run.status != RunStatus::Complete)
+        .map(Run::inputs)
+        .is_some_and(|inputs| !inputs.is_empty() && queued.starts_with(inputs))
 }
 
 /// Steering answers every pending input through `target` in one run, so they all

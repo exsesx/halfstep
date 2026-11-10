@@ -2357,11 +2357,6 @@ async fn resume_after_stop_reruns_the_whole_steered_batch() {
     })
     .await;
     engine.stop(session.id).await.expect("stop");
-    engine
-        .submit(session.id, "Later".to_owned(), InputMode::Queue, model())
-        .await
-        .expect("queue while paused");
-    assert!(requests.try_recv().is_err());
 
     engine.resume(session.id).await.expect("resume");
     let retry = next_attempt(&requests).await;
@@ -2375,11 +2370,8 @@ async fn resume_after_stop_reruns_the_whole_steered_batch() {
         ]
     );
     assert_eq!(messages[3].0, Role::System, "{messages:?}");
-    assert_eq!(messages.len(), 4, "the queued input waits for its own run");
+    assert_eq!(messages.len(), 4, "{messages:?}");
     complete(&retry, " done").await;
-    let later = next_attempt(&requests).await;
-    assert_eq!(transcript(&later).last(), Some(&user("Later")));
-    complete(&later, "Later answer").await;
     wait_for(&events, |session| session.pending.is_empty()).await;
     engine.shutdown().await.expect("shutdown");
 }
@@ -2808,12 +2800,8 @@ async fn messages_taken_from_the_tray_after_a_failure_read_above_their_reply() {
     let failed = wait_for(&events, |session| session.paused).await;
     assert_eq!(shown(&failed), vec![user("First"), reply("")]);
 
-    // Queueing while paused continues the queue: the failed batch retries first,
-    // and its message is already above it.
-    engine
-        .submit(session.id, "hey 4".to_owned(), InputMode::Queue, model())
-        .await
-        .expect("queue while paused");
+    // Resume retries the failed batch first; its message is already above it.
+    engine.resume(session.id).await.expect("resume");
     let retry = next_attempt(&requests).await;
     assert!(
         transcript(&retry)
@@ -2856,13 +2844,6 @@ async fn messages_taken_from_the_tray_after_a_failure_read_above_their_reply() {
     let second = next_attempt(&requests).await;
     assert_eq!(transcript(&second).last(), Some(&user("hey 2")));
     complete(&second, "Second answer").await;
-    let last = next_attempt(&requests).await;
-    let state = shown(&engine.session(session.id).await.expect("load"));
-    assert_eq!(
-        &state[state.len() - 3..],
-        &[reply("Second answer"), user("hey 4"), reply("")]
-    );
-    complete(&last, "Last answer").await;
     wait_for(&events, |session| session.pending.is_empty()).await;
     engine.shutdown().await.expect("shutdown");
 }

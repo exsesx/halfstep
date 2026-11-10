@@ -59,6 +59,15 @@ struct Attempt {
 }
 
 impl Attempt {
+    fn users(&self) -> Vec<&str> {
+        self.request
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .map(|message| message.content.as_str())
+            .collect()
+    }
+
     fn last_user(&self) -> &str {
         self.request
             .messages
@@ -244,7 +253,7 @@ fn running(session: &SessionSnapshot) -> bool {
 }
 
 #[tokio::test]
-async fn a_queued_send_on_a_stopped_conversation_runs_its_queue_in_order() {
+async fn a_queued_send_on_a_stopped_conversation_joins_the_stopped_turn() {
     let database = TestDb::new();
     let fixture = Fixture::open(&database).await;
     let session = fixture.create().await;
@@ -256,20 +265,20 @@ async fn a_queued_send_on_a_stopped_conversation_runs_its_queue_in_order() {
     fixture.send(session, "Later", InputMode::Queue).await;
 
     assert!(!fixture.load(session).await.paused);
-    let retried = fixture.attempt().await;
+    let joined = fixture.attempt().await;
     assert_eq!(
-        retried.last_user(),
-        "Stopped",
-        "the stopped input goes first"
+        joined.users(),
+        ["Stopped", "Later"],
+        "one reply answers the stopped input and the new one"
     );
-    retried.complete("Stopped answer").await;
-    let later = fixture.attempt().await;
-    assert_eq!(later.last_user(), "Later");
-    later.complete("Later answer").await;
+    joined.complete("Joined answer").await;
     let finished = fixture
         .wait_for(session, |state| state.pending.is_empty())
         .await;
     assert!(!finished.paused);
+    fixture
+        .assert_no_attempt("nothing stopped runs again on its own")
+        .await;
     fixture.engine.shutdown().await.expect("shutdown");
 }
 
@@ -293,7 +302,11 @@ async fn a_queued_send_after_a_failure_starts_and_clears_the_error() {
     assert!(!accepted.paused);
     assert_eq!(accepted.last_error, None);
     assert_eq!(accepted.last_failure, None);
-    assert_eq!(fixture.attempt().await.last_user(), "Failed");
+    assert_eq!(
+        fixture.attempt().await.users(),
+        ["Failed", "Ask about screen"],
+        "the screen question is answered together with the failed turn"
+    );
     fixture.engine.shutdown().await.expect("shutdown");
 }
 

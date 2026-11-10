@@ -57,7 +57,8 @@ id_type!(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "StoredInputMode")]
 pub enum InputMode {
-    /// Wait for earlier requests, then get an answer of its own.
+    /// Wait for earlier requests, then get an answer of its own. After a stop or a
+    /// failure it joins the unfinished turn instead, as a steer does.
     Queue,
     /// Stop the active reply and answer this input together with the turn it
     /// interrupts; anything else queued keeps waiting for the turns after.
