@@ -160,10 +160,10 @@ pub use images::{
 };
 pub use session::{
     AcceptedInput, BYTES_PER_TOKEN, ChatError, Compaction, ContextManifest, ContextUsage,
-    DEFAULT_COMPACT_AT_PERCENT, DEFAULT_CONTEXT_TOKENS, EngineConfig, EngineEvent, ImageId,
-    InputMode, MAX_COMPACT_AT_PERCENT, MAX_INSTRUCTIONS_BYTES, MIN_COMPACT_AT_PERCENT, Message,
-    MessageId, MessageStatus, PendingInput, Run, RunId, RunStatus, SessionId, SessionSnapshot,
-    SessionSummary, WorkingState, WorkingStateKind, context_budget_bytes,
+    DEFAULT_COMPACT_AT_PERCENT, DEFAULT_CONTEXT_TOKENS, EngineConfig, EngineEvent, EngineSettings,
+    ImageId, InputMode, MAX_COMPACT_AT_PERCENT, MAX_INSTRUCTIONS_BYTES, MIN_COMPACT_AT_PERCENT,
+    Message, MessageId, MessageStatus, PendingInput, Run, RunId, RunStatus, SessionId,
+    SessionSnapshot, SessionSummary, WorkingState, WorkingStateKind, context_budget_bytes,
 };
 pub use suggestion::{
     MAX_SUGGESTION_CHARS, next_message_request, read_suggestion, suggestion_anchor,

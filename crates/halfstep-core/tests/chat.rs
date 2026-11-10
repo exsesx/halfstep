@@ -8,9 +8,9 @@ use std::time::Duration;
 use async_channel::{Receiver, Sender};
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatError, ChatRequest, ChatStream,
-    EngineConfig, EngineEvent, FailureKind, InputMode, MAX_INSTRUCTIONS_BYTES, MessageStatus,
-    ModelSelection, Provider, RequestPurpose, Role, RunStatus, SessionId, SessionSnapshot,
-    StreamEvent, WorkingState, WorkingStateKind,
+    EngineConfig, EngineEvent, EngineSettings, FailureKind, InputMode, MAX_INSTRUCTIONS_BYTES,
+    MessageStatus, ModelSelection, Provider, RequestPurpose, Role, RunStatus, SessionId,
+    SessionSnapshot, StreamEvent, WorkingState, WorkingStateKind,
 };
 use tokio::runtime::Handle;
 
@@ -2961,7 +2961,10 @@ async fn instructions_and_chat_context_lead_every_reply_and_chat_context_is_save
     let too_long = "x".repeat(MAX_INSTRUCTIONS_BYTES + 1);
 
     engine
-        .set_instructions("Never use em dashes.".to_owned())
+        .configure(EngineSettings {
+            instructions: "Never use em dashes.".to_owned(),
+            ..EngineSettings::default()
+        })
         .await
         .expect("instructions");
     let updated = engine
@@ -2974,7 +2977,12 @@ async fn instructions_and_chat_context_lead_every_reply_and_chat_context_is_save
         Some("Postgres 17 migration")
     );
     assert!(matches!(
-        engine.set_instructions(too_long.clone()).await,
+        engine
+            .configure(EngineSettings {
+                instructions: too_long.clone(),
+                ..EngineSettings::default()
+            })
+            .await,
         Err(ChatError::InstructionsTooLong { .. })
     ));
     assert!(matches!(

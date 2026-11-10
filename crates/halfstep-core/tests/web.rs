@@ -10,8 +10,8 @@ use std::time::Duration;
 use async_channel::{Receiver, Sender};
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatRequest, ChatStream, EngineEvent,
-    FailureKind, InputMode, ModelSelection, Provider, RequestPurpose, RunStatus, SessionSnapshot,
-    StreamEvent, WebAccess, WebActivity, WebSource,
+    EngineSettings, FailureKind, InputMode, ModelSelection, Provider, RequestPurpose, RunStatus,
+    SessionSnapshot, StreamEvent, WebAccess, WebActivity, WebSource,
 };
 use tokio::runtime::Handle;
 
@@ -135,7 +135,13 @@ async fn web_steps_show_while_running_and_cited_pages_are_saved_with_the_run() {
     })
     .await;
 
-    engine.set_web(WebAccess::Search).await.expect("allow web");
+    engine
+        .configure(EngineSettings {
+            web: WebAccess::Search,
+            ..EngineSettings::default()
+        })
+        .await
+        .expect("allow web");
     engine
         .submit(session.id, "Second".to_owned(), InputMode::Queue, model())
         .await

@@ -10,8 +10,8 @@ use std::time::Duration;
 use async_channel::{Receiver, Sender};
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatRequest, ChatStream, EngineEvent,
-    FailureKind, InputMode, ModelSelection, Provider, RunStatus, SessionSnapshot, Speed,
-    StreamEvent,
+    EngineSettings, FailureKind, InputMode, ModelSelection, Provider, RunStatus, SessionSnapshot,
+    Speed, StreamEvent,
 };
 use tokio::runtime::Handle;
 
@@ -148,7 +148,10 @@ async fn replies_run_fast_only_for_the_models_and_account_turned_on() {
     let before = reply_speed(&engine, &session, &attempts, &events, fast.clone()).await;
 
     engine
-        .set_fast_models(vec![fast.clone()])
+        .configure(EngineSettings {
+            fast_models: vec![fast.clone()],
+            ..EngineSettings::default()
+        })
         .await
         .expect("turn fast mode on");
     let on = reply_speed(&engine, &session, &attempts, &events, fast.clone()).await;
@@ -170,7 +173,7 @@ async fn replies_run_fast_only_for_the_models_and_account_turned_on() {
     .await;
 
     engine
-        .set_fast_models(Vec::new())
+        .configure(EngineSettings::default())
         .await
         .expect("turn fast mode off");
     let off = reply_speed(&engine, &session, &attempts, &events, fast).await;

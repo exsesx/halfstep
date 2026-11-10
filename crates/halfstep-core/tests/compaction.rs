@@ -7,8 +7,8 @@ use std::time::Duration;
 use async_channel::{Receiver, Sender};
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatRequest, ChatStream,
-    DEFAULT_COMPACT_AT_PERCENT, EngineConfig, EngineEvent, FailureKind, InputMode, ModelSelection,
-    Provider, Role, SessionId, SessionSnapshot, StreamEvent,
+    DEFAULT_COMPACT_AT_PERCENT, EngineConfig, EngineEvent, EngineSettings, FailureKind, InputMode,
+    ModelSelection, Provider, Role, SessionId, SessionSnapshot, StreamEvent,
 };
 use tokio::runtime::Handle;
 
@@ -648,7 +648,10 @@ async fn a_lower_threshold_summarizes_sooner_from_the_next_request() {
 
     fixture
         .engine
-        .set_compact_at_percent(50)
+        .configure(EngineSettings {
+            compact_at_percent: 50,
+            ..EngineSettings::default()
+        })
         .await
         .expect("change threshold");
     fixture

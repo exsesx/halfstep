@@ -448,6 +448,32 @@ impl Default for EngineConfig {
     }
 }
 
+/// The app's settings a running engine applies from the next request; one already
+/// running keeps what it started with. The engine does not save them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineSettings {
+    /// Percent of the model's input limit a request may fill before summarizing.
+    pub compact_at_percent: u8,
+    /// Provider web tools attached to replies.
+    pub web: WebAccess,
+    /// Standing instructions sent first in every reply, in every conversation.
+    /// Empty text sends none.
+    pub instructions: String,
+    /// Models whose replies run fast, matched by provider, model, and account.
+    pub fast_models: Vec<ModelSelection>,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        Self {
+            compact_at_percent: DEFAULT_COMPACT_AT_PERCENT,
+            web: WebAccess::Off,
+            instructions: String::new(),
+            fast_models: Vec::new(),
+        }
+    }
+}
+
 /// The context bytes a request may use before summarizing, for a model accepting
 /// `window_tokens` input tokens and summarizing at `compact_at_percent` full.
 ///

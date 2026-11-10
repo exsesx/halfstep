@@ -15,8 +15,8 @@ use crate::store::Store;
 use crate::title::{self, conversation_title};
 use crate::{
     AcceptedInput, Backend, BackendError, ChatError, ChatRequest, Compaction,
-    DEFAULT_CONTEXT_TOKENS, DEFAULT_TITLE, EngineConfig, EngineEvent, Failure, FailureKind,
-    ImageAttachment, ImageId, ImageInput, InputMode, MAX_CONTEXT_IMAGE_BYTES,
+    DEFAULT_CONTEXT_TOKENS, DEFAULT_TITLE, EngineConfig, EngineEvent, EngineSettings, Failure,
+    FailureKind, ImageAttachment, ImageId, ImageInput, InputMode, MAX_CONTEXT_IMAGE_BYTES,
     MAX_INSTRUCTIONS_BYTES, Message, MessageId, MessageStatus, ModelSelection, Operation,
     PendingInput, ProviderError, RequestPurpose, Role, Run, RunId, RunStatus, SessionId,
     SessionSnapshot, SessionSummary, Speed, StreamEvent, WebAccess, WebActivity, WebSource,
@@ -59,10 +59,7 @@ enum Command {
     Delete(SessionId, Reply<()>),
     Export(SessionId, Reply<String>),
     Subscribe(Reply<Receiver<EngineEvent>>),
-    SetCompactAtPercent(u8, Reply<()>),
-    SetWeb(WebAccess, Reply<()>),
-    SetInstructions(String, Reply<()>),
-    SetFastModels(Vec<ModelSelection>, Reply<()>),
+    Configure(EngineSettings, Reply<()>),
     RegenerateTitle(SessionId, Reply<SessionSnapshot>),
     Rename(SessionId, String, Reply<SessionSnapshot>),
     Shutdown(Reply<()>),
@@ -467,45 +464,13 @@ impl ChatEngine {
         self.request(Command::Subscribe).await
     }
 
-    /// Changes the percent of a model's input limit a request may fill before earlier
-    /// exchanges are summarized. Applies from the next request; one already running
-    /// keeps its budget.
+    /// Applies the app's settings from the next request; one already running keeps
+    /// its budget, tools, instructions and speed.
     ///
     /// # Errors
-    /// Returns a closed-worker error.
-    pub async fn set_compact_at_percent(&self, percent: u8) -> Result<(), ChatError> {
-        self.request(|reply| Command::SetCompactAtPercent(percent, reply))
-            .await
-    }
-
-    /// Changes which provider web tools replies may use. Applies from the next reply;
-    /// one already running keeps its tools.
-    ///
-    /// # Errors
-    /// Returns a closed-worker error.
-    pub async fn set_web(&self, web: WebAccess) -> Result<(), ChatError> {
-        self.request(|reply| Command::SetWeb(web, reply)).await
-    }
-
-    /// Replaces the standing instructions sent first in every reply, in every
-    /// conversation. Empty text sends none. Applies from the next request; one
-    /// already running keeps its instructions. The engine does not save them.
-    ///
-    /// # Errors
-    /// Returns a too-long or closed-worker error.
-    pub async fn set_instructions(&self, text: String) -> Result<(), ChatError> {
-        self.request(|reply| Command::SetInstructions(text, reply))
-            .await
-    }
-
-    /// Replaces the models whose replies run fast, matched by provider, model, and
-    /// account. Applies from the next reply; one already running keeps its speed.
-    /// The engine does not save them.
-    ///
-    /// # Errors
-    /// Returns a closed-worker error.
-    pub async fn set_fast_models(&self, models: Vec<ModelSelection>) -> Result<(), ChatError> {
-        self.request(|reply| Command::SetFastModels(models, reply))
+    /// Returns a too-long error, changing nothing, or a closed-worker error.
+    pub async fn configure(&self, settings: EngineSettings) -> Result<(), ChatError> {
+        self.request(|reply| Command::Configure(settings, reply))
             .await
     }
 
@@ -816,23 +781,14 @@ impl Worker {
                     self.subscribers.push((sender, receiver.clone()));
                     respond(reply, Ok(receiver));
                 }
-                Command::SetCompactAtPercent(percent, reply) => {
-                    self.config.compact_at_percent = percent;
-                    respond(reply, Ok(()));
-                }
-                Command::SetWeb(web, reply) => {
-                    self.config.web = web;
-                    respond(reply, Ok(()));
-                }
-                Command::SetInstructions(text, reply) => {
-                    let result = within_instructions_limit(&text).map(|()| {
-                        self.instructions = text;
+                Command::Configure(settings, reply) => {
+                    let result = within_instructions_limit(&settings.instructions).map(|()| {
+                        self.config.compact_at_percent = settings.compact_at_percent;
+                        self.config.web = settings.web;
+                        self.instructions = settings.instructions;
+                        self.fast_models = settings.fast_models;
                     });
                     respond(reply, result);
-                }
-                Command::SetFastModels(models, reply) => {
-                    self.fast_models = models;
-                    respond(reply, Ok(()));
                 }
                 Command::RegenerateTitle(id, reply) => match self.load(id) {
                     Ok(session) => self.start_title(&session, Some(reply)),

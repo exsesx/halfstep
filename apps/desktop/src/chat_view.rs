@@ -33,10 +33,10 @@ use gpui_kit::{
     div, prelude::*, px, relative,
 };
 use halfstep_core::{
-    BYTES_PER_TOKEN, ChatEngine, ChatError, ContextUsage, EngineConfig, EngineEvent, InputMode,
-    MAX_IMAGES_PER_MESSAGE, Message, MessageId, MessageStatus, ModelSelection, Provider, Role,
-    RunId, RunStatus, SessionId, SessionSnapshot, SessionSummary, WebAccess, WorkingStateKind,
-    compose_message, split_message,
+    BYTES_PER_TOKEN, ChatEngine, ChatError, ContextUsage, EngineConfig, EngineEvent,
+    EngineSettings, InputMode, MAX_IMAGES_PER_MESSAGE, Message, MessageId, MessageStatus,
+    ModelSelection, Provider, Role, RunId, RunStatus, SessionId, SessionSnapshot, SessionSummary,
+    WebAccess, WorkingStateKind, compose_message, split_message,
 };
 use halfstep_providers::Connections;
 use tokio::runtime::Handle;
@@ -441,8 +441,7 @@ impl ChatView {
         };
         let compact_at_percent = self.compact_at_percent;
         let web = self.web;
-        let instructions = self.instructions.clone();
-        let fast_models = self.fast_models.0.clone();
+        let settings = self.engine_settings();
         self.events_task = Some(cx.spawn(async move |view, cx| {
             let result = async {
                 let config = EngineConfig {
@@ -453,8 +452,7 @@ impl ChatView {
                 let engine =
                     ChatEngine::open_with_config(path, Arc::new(connections), &runtime, config)
                         .await?;
-                engine.set_instructions(instructions).await?;
-                engine.set_fast_models(fast_models).await?;
+                engine.configure(settings).await?;
                 let events = engine.subscribe().await?;
                 let sessions = engine.list_sessions().await?;
                 let (snapshot, unreadable) = open_newest(&engine, &sessions).await?;
@@ -508,58 +506,51 @@ impl ChatView {
         cx.notify();
     }
 
+    /// What the engine takes from this view's settings.
+    fn engine_settings(&self) -> EngineSettings {
+        EngineSettings {
+            compact_at_percent: self.compact_at_percent,
+            web: self.web,
+            instructions: self.instructions.clone(),
+            fast_models: self.fast_models.0.clone(),
+        }
+    }
+
+    /// Hands the engine the current settings, from its next request.
+    fn configure_engine(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let settings = self.engine_settings();
+
+        cx.spawn(async move |view, cx| {
+            if let Err(error) = engine.configure(settings).await {
+                let _ = view.update(cx, |this, cx| {
+                    this.error = Some(error.to_string());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Summarizes earlier messages once a request fills `percent` of the model's context.
     pub(crate) fn set_compact_at_percent(&mut self, percent: u8, cx: &mut Context<Self>) {
         self.compact_at_percent = percent;
-
-        if let Some(engine) = self.engine.clone() {
-            cx.spawn(async move |view, cx| {
-                if let Err(error) = engine.set_compact_at_percent(percent).await {
-                    let _ = view.update(cx, |this, cx| {
-                        this.error = Some(error.to_string());
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        }
-
+        self.configure_engine(cx);
         cx.notify();
     }
 
     /// Lets replies use the provider's own web search and page reading, from the next reply.
     pub(crate) fn set_web_search(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        let web = web_access(enabled);
-        self.web = web;
-
-        if let Some(engine) = self.engine.clone() {
-            cx.spawn(async move |view, cx| {
-                if let Err(error) = engine.set_web(web).await {
-                    let _ = view.update(cx, |this, cx| {
-                        this.error = Some(error.to_string());
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        }
+        self.web = web_access(enabled);
+        self.configure_engine(cx);
     }
 
     /// Sends `text` before every later reply in every conversation, and with suggestions.
     pub(crate) fn set_instructions(&mut self, text: String, cx: &mut Context<Self>) {
-        self.instructions.clone_from(&text);
-
-        if let Some(engine) = self.engine.clone() {
-            cx.spawn(async move |view, cx| {
-                if let Err(error) = engine.set_instructions(text).await {
-                    let _ = view.update(cx, |this, cx| {
-                        this.error = Some(error.to_string());
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        }
+        self.instructions = text;
+        self.configure_engine(cx);
     }
 
     /// Pauses the shown conversation before `provider`'s credentials change, when
@@ -612,20 +603,7 @@ impl ChatView {
         let on = !self.fast_models.is_on(&selection);
         self.fast_models.set(&selection, on);
         cx.emit(ChatEvent::FastModelsChanged(self.fast_models.clone()));
-
-        if let Some(engine) = self.engine.clone() {
-            let models = self.fast_models.0.clone();
-            cx.spawn(async move |view, cx| {
-                if let Err(error) = engine.set_fast_models(models).await {
-                    let _ = view.update(cx, |this, cx| {
-                        this.error = Some(error.to_string());
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        }
-
+        self.configure_engine(cx);
         cx.notify();
     }
 
