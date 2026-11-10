@@ -16,7 +16,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::base::animation::cubic_bezier;
 use gpui_kit::base::{
     TooltipDefaults, TooltipOverlay, TooltipPositioner, TooltipRequest, TooltipTransition,
 };
@@ -428,7 +427,7 @@ impl Exit {
         let offset = if reduce_motion { px(0.) } else { self.offset };
         let tooltip = div().child(self.view.clone()).with_animation(
             ElementId::from(("tooltip-exit", self.epoch)),
-            Animation::new(EXIT_DURATION).with_easing(ease_out()),
+            Animation::new(EXIT_DURATION).with_easing(crate::ui_kit::ease_out()),
             move |element, delta| element.opacity(1. - delta).top(offset * delta),
         );
 
@@ -465,11 +464,6 @@ fn enter_offset(trigger: Bounds<Pixels>) -> Pixels {
     }
 }
 
-/// A strong ease-out: responsive at the start, settled at the end.
-fn ease_out() -> impl Fn(f32) -> f32 {
-    cubic_bezier(0.23, 1., 0.32, 1.)
-}
-
 /// Eases a cold tooltip out of its trigger and swaps warm ones in place,
 /// instead of sliding from the previous trigger.
 fn render_tooltip(
@@ -492,7 +486,7 @@ fn render_tooltip(
             TooltipTransition::Enter { epoch } if animates_enter => element
                 .with_animation(
                     ElementId::from(("tooltip-enter", epoch)),
-                    Animation::new(ENTER_DURATION).with_easing(ease_out()),
+                    Animation::new(ENTER_DURATION).with_easing(crate::ui_kit::ease_out()),
                     move |element, delta| element.opacity(delta).top(offset * (1. - delta)),
                 )
                 .into_any_element(),

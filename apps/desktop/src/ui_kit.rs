@@ -43,6 +43,7 @@ const KIT_ICON_RATIO: f32 = 0.75;
 /// How long a copy button shows its check before it can copy again.
 const COPIED_FOR: Duration = Duration::from_millis(1400);
 
+/// A strong ease-out: responsive at the start, settled at the end.
 pub(crate) fn ease_out() -> impl Fn(f32) -> f32 {
     cubic_bezier(0.23, 1., 0.32, 1.)
 }
