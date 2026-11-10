@@ -3088,6 +3088,192 @@ fn conversation_web_link(link: &str) -> Option<Url> {
         .filter(Url::has_host)
 }
 
+/// Where the composer's contents sit: the text, the first card and the first
+/// toolbar glyph share one leading edge, with a little more room at the sides
+/// than above and below.
+struct ComposerInset {
+    horizontal: Pixels,
+    vertical: Pixels,
+    /// The editor's own inset, which Kit sets from the control size; the
+    /// editor is pulled out by this much so its text starts at `horizontal`.
+    editor_horizontal: Pixels,
+    /// Offset of the editor box, so its text starts `vertical` below the edge
+    /// or a fixed gap below the attachment strip.
+    editor_top: Pixels,
+    toolbar_top: Pixels,
+    /// Pulls the toolbar back by how far an icon button's glyph sits inside it.
+    glyph_shift: Pixels,
+}
+
+impl ComposerInset {
+    fn new(metrics: UiMetrics, has_attachments: bool) -> Self {
+        let size = metrics.control_size();
+        let editor_top = if has_attachments {
+            (metrics.spacing(6.) - size.input_py()).max(px(0.))
+        } else {
+            -size.input_py()
+        };
+
+        Self {
+            horizontal: metrics.spacing(12.),
+            vertical: metrics.spacing(10.),
+            editor_horizontal: size.input_px(),
+            editor_top,
+            toolbar_top: (metrics.spacing(4.) - size.input_py()).max(px(0.)),
+            glyph_shift: -(crate::ui_kit::icon_button_size(metrics)
+                - crate::ui_kit::icon_glyph_size(metrics))
+                / 2.,
+        }
+    }
+}
+
+/// Room for three lines of typed text, two when compact, plus the editor's inset.
+fn composer_editor_height(metrics: UiMetrics) -> Pixels {
+    let lines = match metrics.density {
+        Density::Comfortable => 3.,
+        Density::Compact => 2.,
+    };
+
+    px(metrics.body_line_height) * lines + metrics.control_size().input_py() * 2.
+}
+
+/// Percent full at which the context ring switches from secondary to primary text color.
+const CONTEXT_NEARLY_FULL: f32 = 80.;
+
+/// What the context ring shows, says to VoiceOver, and details in its popover.
+#[derive(Debug, Clone, PartialEq)]
+struct ContextReadout {
+    /// Estimated tokens over the model's input limit, 0 to 100.
+    percent: f32,
+    label: String,
+    /// "42% full".
+    headline: String,
+    /// "≈54K of 922K tokens used".
+    tokens: String,
+    /// Shown only when images use at least half of their separate per-request limit.
+    images: Option<String>,
+}
+
+impl ContextReadout {
+    fn new(usage: &ContextUsage) -> Self {
+        let ratio = |used: usize, limit: usize| match limit {
+            0 => 0.,
+            // A display ratio needs no more than f32 precision.
+            limit => used as f32 / limit as f32,
+        };
+        let percent = (ratio(usage.estimated_tokens, usage.window_tokens) * 100.).clamp(0., 100.);
+        let headline = format!("{percent:.0}% full");
+        let label = if usage.summarized {
+            format!("Context {headline}, including a summary of earlier messages")
+        } else {
+            format!("Context {headline}")
+        };
+        let images = (ratio(usage.image_bytes, usage.image_budget_bytes) >= 0.5).then(|| {
+            format!(
+                "Images use {} of the {} MB allowed per request",
+                usage.image_bytes.div_ceil(1024 * 1024),
+                usage.image_budget_bytes / (1024 * 1024)
+            )
+        });
+
+        Self {
+            percent,
+            label,
+            headline,
+            tokens: format!(
+                "≈{} of {} tokens used",
+                compact_count(usage.estimated_tokens),
+                compact_count(usage.window_tokens)
+            ),
+            images,
+        }
+    }
+}
+
+/// The ring at the trailing end of the hint row, opening a popover with the details.
+fn context_ring(readout: ContextReadout, metrics: UiMetrics, cx: &App) -> impl IntoElement {
+    let color = if readout.percent >= CONTEXT_NEARLY_FULL {
+        cx.theme().foreground
+    } else {
+        cx.theme().muted_foreground
+    };
+    // A larger target than the ring, with margins that keep the hint row's height
+    // and the ring where it was.
+    let trigger = Button::new("context-usage")
+        .ghost()
+        .size(metrics.text(28.))
+        .m(-metrics.text(4.))
+        .p(metrics.text(4.))
+        .accessibility_label(readout.label.clone())
+        .child(
+            div()
+                .debug_selector(|| "composer-context".to_owned())
+                .size(metrics.text(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    ProgressCircle::new("context-usage-ring")
+                        .value(readout.percent)
+                        .color(color)
+                        .size(metrics.text(12.)),
+                ),
+        );
+
+    Popover::new("context-usage-popover")
+        // Opens above the ring, right-aligned, so it stays inside the panel's edge.
+        .anchor(gpui_kit::Anchor::BottomRight)
+        .trigger(trigger)
+        .content(move |_, _, cx| {
+            v_flex()
+                .debug_selector(|| "context-popover".to_owned())
+                .w(metrics.text(240.))
+                .gap(metrics.spacing(6.))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Context window"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(readout.headline.clone()),
+                )
+                .child(Progress::new("context-usage-bar").value(readout.percent))
+                .child(div().text_xs().child(readout.tokens.clone()))
+                .when_some(readout.images.clone(), |this, images| {
+                    this.child(div().text_xs().child(images))
+                })
+        })
+}
+
+/// A count with its noun, such as "1 image" or "3 images".
+fn counted(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
+
+/// A token count abbreviated for a narrow readout: 850, 42K, 1M, 1.05M.
+fn compact_count(count: usize) -> String {
+    let scaled = |value: usize, unit: usize, suffix: &str| {
+        let whole = value / unit;
+        let hundredths = (value % unit) * 100 / unit;
+
+        match hundredths {
+            0 => format!("{whole}{suffix}"),
+            _ if hundredths.is_multiple_of(10) => format!("{whole}.{}{suffix}", hundredths / 10),
+            _ => format!("{whole}.{hundredths:02}{suffix}"),
+        }
+    };
+
+    match count {
+        0..1_000 => count.to_string(),
+        1_000..1_000_000 => format!("{}K", count.div_ceil(1_000)),
+        _ => scaled(count, 1_000_000, "M"),
+    }
+}
+
 #[cfg(test)]
 mod alignment_tests {
     use super::*;
@@ -4324,192 +4510,6 @@ mod alignment_tests {
             gap <= metrics.control_size().input_py() + px(0.5),
             "card to text {gap:?}"
         );
-    }
-}
-
-/// Where the composer's contents sit: the text, the first card and the first
-/// toolbar glyph share one leading edge, with a little more room at the sides
-/// than above and below.
-struct ComposerInset {
-    horizontal: Pixels,
-    vertical: Pixels,
-    /// The editor's own inset, which Kit sets from the control size; the
-    /// editor is pulled out by this much so its text starts at `horizontal`.
-    editor_horizontal: Pixels,
-    /// Offset of the editor box, so its text starts `vertical` below the edge
-    /// or a fixed gap below the attachment strip.
-    editor_top: Pixels,
-    toolbar_top: Pixels,
-    /// Pulls the toolbar back by how far an icon button's glyph sits inside it.
-    glyph_shift: Pixels,
-}
-
-impl ComposerInset {
-    fn new(metrics: UiMetrics, has_attachments: bool) -> Self {
-        let size = metrics.control_size();
-        let editor_top = if has_attachments {
-            (metrics.spacing(6.) - size.input_py()).max(px(0.))
-        } else {
-            -size.input_py()
-        };
-
-        Self {
-            horizontal: metrics.spacing(12.),
-            vertical: metrics.spacing(10.),
-            editor_horizontal: size.input_px(),
-            editor_top,
-            toolbar_top: (metrics.spacing(4.) - size.input_py()).max(px(0.)),
-            glyph_shift: -(crate::ui_kit::icon_button_size(metrics)
-                - crate::ui_kit::icon_glyph_size(metrics))
-                / 2.,
-        }
-    }
-}
-
-/// Room for three lines of typed text, two when compact, plus the editor's inset.
-fn composer_editor_height(metrics: UiMetrics) -> Pixels {
-    let lines = match metrics.density {
-        Density::Comfortable => 3.,
-        Density::Compact => 2.,
-    };
-
-    px(metrics.body_line_height) * lines + metrics.control_size().input_py() * 2.
-}
-
-/// Percent full at which the context ring switches from secondary to primary text color.
-const CONTEXT_NEARLY_FULL: f32 = 80.;
-
-/// What the context ring shows, says to VoiceOver, and details in its popover.
-#[derive(Debug, Clone, PartialEq)]
-struct ContextReadout {
-    /// Estimated tokens over the model's input limit, 0 to 100.
-    percent: f32,
-    label: String,
-    /// "42% full".
-    headline: String,
-    /// "≈54K of 922K tokens used".
-    tokens: String,
-    /// Shown only when images use at least half of their separate per-request limit.
-    images: Option<String>,
-}
-
-impl ContextReadout {
-    fn new(usage: &ContextUsage) -> Self {
-        let ratio = |used: usize, limit: usize| match limit {
-            0 => 0.,
-            // A display ratio needs no more than f32 precision.
-            limit => used as f32 / limit as f32,
-        };
-        let percent = (ratio(usage.estimated_tokens, usage.window_tokens) * 100.).clamp(0., 100.);
-        let headline = format!("{percent:.0}% full");
-        let label = if usage.summarized {
-            format!("Context {headline}, including a summary of earlier messages")
-        } else {
-            format!("Context {headline}")
-        };
-        let images = (ratio(usage.image_bytes, usage.image_budget_bytes) >= 0.5).then(|| {
-            format!(
-                "Images use {} of the {} MB allowed per request",
-                usage.image_bytes.div_ceil(1024 * 1024),
-                usage.image_budget_bytes / (1024 * 1024)
-            )
-        });
-
-        Self {
-            percent,
-            label,
-            headline,
-            tokens: format!(
-                "≈{} of {} tokens used",
-                compact_count(usage.estimated_tokens),
-                compact_count(usage.window_tokens)
-            ),
-            images,
-        }
-    }
-}
-
-/// The ring at the trailing end of the hint row, opening a popover with the details.
-fn context_ring(readout: ContextReadout, metrics: UiMetrics, cx: &App) -> impl IntoElement {
-    let color = if readout.percent >= CONTEXT_NEARLY_FULL {
-        cx.theme().foreground
-    } else {
-        cx.theme().muted_foreground
-    };
-    // A larger target than the ring, with margins that keep the hint row's height
-    // and the ring where it was.
-    let trigger = Button::new("context-usage")
-        .ghost()
-        .size(metrics.text(28.))
-        .m(-metrics.text(4.))
-        .p(metrics.text(4.))
-        .accessibility_label(readout.label.clone())
-        .child(
-            div()
-                .debug_selector(|| "composer-context".to_owned())
-                .size(metrics.text(20.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    ProgressCircle::new("context-usage-ring")
-                        .value(readout.percent)
-                        .color(color)
-                        .size(metrics.text(12.)),
-                ),
-        );
-
-    Popover::new("context-usage-popover")
-        // Opens above the ring, right-aligned, so it stays inside the panel's edge.
-        .anchor(gpui_kit::Anchor::BottomRight)
-        .trigger(trigger)
-        .content(move |_, _, cx| {
-            v_flex()
-                .debug_selector(|| "context-popover".to_owned())
-                .w(metrics.text(240.))
-                .gap(metrics.spacing(6.))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Context window"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(readout.headline.clone()),
-                )
-                .child(Progress::new("context-usage-bar").value(readout.percent))
-                .child(div().text_xs().child(readout.tokens.clone()))
-                .when_some(readout.images.clone(), |this, images| {
-                    this.child(div().text_xs().child(images))
-                })
-        })
-}
-
-/// A count with its noun, such as "1 image" or "3 images".
-fn counted(count: usize, singular: &str, plural: &str) -> String {
-    format!("{count} {}", if count == 1 { singular } else { plural })
-}
-
-/// A token count abbreviated for a narrow readout: 850, 42K, 1M, 1.05M.
-fn compact_count(count: usize) -> String {
-    let scaled = |value: usize, unit: usize, suffix: &str| {
-        let whole = value / unit;
-        let hundredths = (value % unit) * 100 / unit;
-
-        match hundredths {
-            0 => format!("{whole}{suffix}"),
-            _ if hundredths.is_multiple_of(10) => format!("{whole}.{}{suffix}", hundredths / 10),
-            _ => format!("{whole}.{hundredths:02}{suffix}"),
-        }
-    };
-
-    match count {
-        0..1_000 => count.to_string(),
-        1_000..1_000_000 => format!("{}K", count.div_ceil(1_000)),
-        _ => scaled(count, 1_000_000, "M"),
     }
 }
 

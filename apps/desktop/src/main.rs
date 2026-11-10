@@ -1520,232 +1520,6 @@ fn collapsed_pill(open: Button, cx: &App) -> gpui_kit::Div {
         )
 }
 
-#[cfg(test)]
-mod header_layout_tests {
-    use super::{UiMetrics, icon_button, panel_header};
-    use crate::settings::Density;
-    use gpui_kit::component::{Theme, v_flex};
-    use gpui_kit::{
-        AppContext, Bounds, Context, FontWeight, Pixels, Point, Render, TestAppContext,
-        VisualTestContext, Window, WindowBounds, WindowOptions, assets, div, prelude::*, px, size,
-    };
-
-    struct HeaderHarness {
-        title: Option<&'static str>,
-        content_height: Pixels,
-        surrounding_font_size: Pixels,
-    }
-
-    impl Render for HeaderHarness {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let primary = if self.title.is_none() {
-                icon_button("settings", assets::IconName::Settings2, "Settings").into_any_element()
-            } else {
-                icon_button("done", assets::IconName::MessageSquare, "Back").into_any_element()
-            };
-
-            v_flex()
-                .size_full()
-                .text_size(self.surrounding_font_size)
-                .line_height(self.surrounding_font_size * 2.)
-                .font_weight(FontWeight::BOLD)
-                .child(panel_header(
-                    self.title,
-                    [
-                        primary,
-                        icon_button("collapse", assets::IconName::Minus, "Collapse")
-                            .into_any_element(),
-                    ],
-                    cx,
-                ))
-                .child(
-                    v_flex()
-                        .id("scrolling-content")
-                        .debug_selector(|| "header-test-viewport".to_owned())
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(
-                            div()
-                                .debug_selector(|| "header-test-content".to_owned())
-                                .h(self.content_height)
-                                .flex_shrink_0(),
-                        ),
-                )
-        }
-    }
-
-    fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
-        cx.debug_bounds(selector).expect("header element laid out")
-    }
-
-    #[gpui::test]
-    fn header_geometry_stays_fixed_across_screens_and_overflow(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-
-        for density in [Density::Comfortable, Density::Compact] {
-            for body_font_size in [14., 32.] {
-                let (window, view) = cx.update(|cx| {
-                    cx.set_global(UiMetrics {
-                        density,
-                        body_font_size,
-                        ..UiMetrics::default()
-                    });
-                    Theme::update(cx, |theme| theme.font_size = px(body_font_size));
-                    gpui_kit::open_window(
-                        WindowOptions {
-                            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                                origin: Point::default(),
-                                size: size(px(440.), px(460.)),
-                            })),
-                            ..Default::default()
-                        },
-                        cx,
-                        |_, cx| {
-                            cx.new(|_| HeaderHarness {
-                                title: None,
-                                content_height: px(80.),
-                                surrounding_font_size: px(14.),
-                            })
-                        },
-                    )
-                    .expect("open header layout fixture")
-                });
-                let mut window_cx = VisualTestContext::from_window(window, cx);
-                window_cx.update(|window, cx| window.draw(cx).clear(cx));
-                let header = bounds(&mut window_cx, "panel-header");
-                let logo = bounds(&mut window_cx, "panel-header-logo");
-                assert!(
-                    window_cx.debug_bounds("panel-header-title").is_none(),
-                    "the conversation header shows only the mark"
-                );
-                let primary = bounds(&mut window_cx, "panel-header-primary");
-                let collapse = bounds(&mut window_cx, "panel-header-collapse");
-                let actions = bounds(&mut window_cx, "panel-header-actions");
-                let action_gap = collapse.left() - primary.right();
-                let scale = body_font_size / 14.;
-                assert!(
-                    (px(4. * scale).round()..=px(6. * scale).round()).contains(&action_gap),
-                    "rendered header controls must remain closely spaced: {action_gap:?}"
-                );
-
-                let mut title: Option<Bounds<Pixels>> = None;
-                for (screen, ambient_size) in [("Settings", 22.), ("Connections", 12.)] {
-                    window_cx.update(|_, cx| {
-                        view.update(cx, |view, cx| {
-                            view.title = Some(screen);
-                            view.content_height = px(2000.);
-                            view.surrounding_font_size = px(ambient_size);
-                            cx.notify();
-                        });
-                    });
-                    window_cx.update(|window, cx| window.draw(cx).clear(cx));
-
-                    assert_eq!(bounds(&mut window_cx, "panel-header"), header);
-                    assert_eq!(bounds(&mut window_cx, "panel-header-logo"), logo);
-                    assert_eq!(bounds(&mut window_cx, "panel-header-primary"), primary);
-                    assert_eq!(bounds(&mut window_cx, "panel-header-collapse"), collapse);
-                    assert_eq!(bounds(&mut window_cx, "panel-header-actions"), actions);
-                    let next_title = bounds(&mut window_cx, "panel-header-title");
-                    assert!(
-                        next_title.left() > logo.right(),
-                        "the title follows the mark"
-                    );
-                    if let Some(title) = title {
-                        assert_eq!(next_title.origin, title.origin);
-                        assert_eq!(next_title.size.height, title.size.height);
-                    }
-                    title = Some(next_title);
-                    assert!(
-                        bounds(&mut window_cx, "header-test-content").size.height
-                            > bounds(&mut window_cx, "header-test-viewport").size.height
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod pill_layout_tests {
-    use super::{UiMetrics, collapsed_pill};
-    use gpui_kit::component::button::Button;
-    use gpui_kit::{
-        AppContext, Bounds, Context, Point, Render, TestAppContext, VisualTestContext, Window,
-        WindowBounds, WindowOptions, prelude::*, px, size,
-    };
-    use halfstep_macos::PanelSize;
-
-    struct PillHarness;
-
-    impl Render for PillHarness {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            collapsed_pill(Button::new("expand-overlay"), cx)
-        }
-    }
-
-    #[gpui::test]
-    fn collapsed_pill_fits_grip_and_logo_inside_the_scaled_overlay(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-
-        for body_font_size in [14., 32.] {
-            let metrics = UiMetrics {
-                body_font_size,
-                ..UiMetrics::default()
-            };
-            let scale = metrics.text_scale();
-            let overlay = size(
-                px(PanelSize::COLLAPSED.width as f32 * scale),
-                px(PanelSize::COLLAPSED.height as f32 * scale),
-            );
-            let (window, _) = cx.update(|cx| {
-                cx.set_global(metrics);
-                gpui_kit::open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds {
-                            origin: Point::default(),
-                            size: overlay,
-                        })),
-                        ..Default::default()
-                    },
-                    cx,
-                    |_, cx| cx.new(|_| PillHarness),
-                )
-                .expect("open pill layout fixture")
-            });
-            let mut window_cx = VisualTestContext::from_window(window, cx);
-            window_cx.update(|window, cx| window.draw(cx).clear(cx));
-
-            let grip = window_cx.debug_bounds("pill-grip").expect("grip laid out");
-            let open = window_cx.debug_bounds("pill-open").expect("open laid out");
-
-            assert!(grip.left() > px(0.), "grip keeps an inset: {grip:?}");
-            assert!(
-                grip.right() <= open.left(),
-                "grip and open must not overlap"
-            );
-            assert!(
-                open.right() < overlay.width,
-                "open action must fit inside the overlay: {open:?} in {overlay:?}"
-            );
-            // The window snaps fractional scaled sizes to device pixels.
-            let full_height = overlay.height - px(1.)..=overlay.height + px(1.);
-            assert!(
-                full_height.contains(&grip.size.height),
-                "grip fills height: {grip:?}"
-            );
-            assert!(
-                full_height.contains(&open.size.height),
-                "open fills height: {open:?}"
-            );
-            assert!(
-                open.size.width >= px(36. * scale),
-                "open action keeps a comfortable hit area: {open:?}"
-            );
-        }
-    }
-}
-
 fn effective_opacity(opacity: u8, requires_opaque: bool) -> f64 {
     if requires_opaque {
         1.
@@ -2394,5 +2168,231 @@ mod tests {
             secondary: true,
             shift: false
         }));
+    }
+}
+
+#[cfg(test)]
+mod header_layout_tests {
+    use super::{UiMetrics, icon_button, panel_header};
+    use crate::settings::Density;
+    use gpui_kit::component::{Theme, v_flex};
+    use gpui_kit::{
+        AppContext, Bounds, Context, FontWeight, Pixels, Point, Render, TestAppContext,
+        VisualTestContext, Window, WindowBounds, WindowOptions, assets, div, prelude::*, px, size,
+    };
+
+    struct HeaderHarness {
+        title: Option<&'static str>,
+        content_height: Pixels,
+        surrounding_font_size: Pixels,
+    }
+
+    impl Render for HeaderHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let primary = if self.title.is_none() {
+                icon_button("settings", assets::IconName::Settings2, "Settings").into_any_element()
+            } else {
+                icon_button("done", assets::IconName::MessageSquare, "Back").into_any_element()
+            };
+
+            v_flex()
+                .size_full()
+                .text_size(self.surrounding_font_size)
+                .line_height(self.surrounding_font_size * 2.)
+                .font_weight(FontWeight::BOLD)
+                .child(panel_header(
+                    self.title,
+                    [
+                        primary,
+                        icon_button("collapse", assets::IconName::Minus, "Collapse")
+                            .into_any_element(),
+                    ],
+                    cx,
+                ))
+                .child(
+                    v_flex()
+                        .id("scrolling-content")
+                        .debug_selector(|| "header-test-viewport".to_owned())
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(
+                            div()
+                                .debug_selector(|| "header-test-content".to_owned())
+                                .h(self.content_height)
+                                .flex_shrink_0(),
+                        ),
+                )
+        }
+    }
+
+    fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+        cx.debug_bounds(selector).expect("header element laid out")
+    }
+
+    #[gpui::test]
+    fn header_geometry_stays_fixed_across_screens_and_overflow(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        for density in [Density::Comfortable, Density::Compact] {
+            for body_font_size in [14., 32.] {
+                let (window, view) = cx.update(|cx| {
+                    cx.set_global(UiMetrics {
+                        density,
+                        body_font_size,
+                        ..UiMetrics::default()
+                    });
+                    Theme::update(cx, |theme| theme.font_size = px(body_font_size));
+                    gpui_kit::open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                                origin: Point::default(),
+                                size: size(px(440.), px(460.)),
+                            })),
+                            ..Default::default()
+                        },
+                        cx,
+                        |_, cx| {
+                            cx.new(|_| HeaderHarness {
+                                title: None,
+                                content_height: px(80.),
+                                surrounding_font_size: px(14.),
+                            })
+                        },
+                    )
+                    .expect("open header layout fixture")
+                });
+                let mut window_cx = VisualTestContext::from_window(window, cx);
+                window_cx.update(|window, cx| window.draw(cx).clear(cx));
+                let header = bounds(&mut window_cx, "panel-header");
+                let logo = bounds(&mut window_cx, "panel-header-logo");
+                assert!(
+                    window_cx.debug_bounds("panel-header-title").is_none(),
+                    "the conversation header shows only the mark"
+                );
+                let primary = bounds(&mut window_cx, "panel-header-primary");
+                let collapse = bounds(&mut window_cx, "panel-header-collapse");
+                let actions = bounds(&mut window_cx, "panel-header-actions");
+                let action_gap = collapse.left() - primary.right();
+                let scale = body_font_size / 14.;
+                assert!(
+                    (px(4. * scale).round()..=px(6. * scale).round()).contains(&action_gap),
+                    "rendered header controls must remain closely spaced: {action_gap:?}"
+                );
+
+                let mut title: Option<Bounds<Pixels>> = None;
+                for (screen, ambient_size) in [("Settings", 22.), ("Connections", 12.)] {
+                    window_cx.update(|_, cx| {
+                        view.update(cx, |view, cx| {
+                            view.title = Some(screen);
+                            view.content_height = px(2000.);
+                            view.surrounding_font_size = px(ambient_size);
+                            cx.notify();
+                        });
+                    });
+                    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+                    assert_eq!(bounds(&mut window_cx, "panel-header"), header);
+                    assert_eq!(bounds(&mut window_cx, "panel-header-logo"), logo);
+                    assert_eq!(bounds(&mut window_cx, "panel-header-primary"), primary);
+                    assert_eq!(bounds(&mut window_cx, "panel-header-collapse"), collapse);
+                    assert_eq!(bounds(&mut window_cx, "panel-header-actions"), actions);
+                    let next_title = bounds(&mut window_cx, "panel-header-title");
+                    assert!(
+                        next_title.left() > logo.right(),
+                        "the title follows the mark"
+                    );
+                    if let Some(title) = title {
+                        assert_eq!(next_title.origin, title.origin);
+                        assert_eq!(next_title.size.height, title.size.height);
+                    }
+                    title = Some(next_title);
+                    assert!(
+                        bounds(&mut window_cx, "header-test-content").size.height
+                            > bounds(&mut window_cx, "header-test-viewport").size.height
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pill_layout_tests {
+    use super::{UiMetrics, collapsed_pill};
+    use gpui_kit::component::button::Button;
+    use gpui_kit::{
+        AppContext, Bounds, Context, Point, Render, TestAppContext, VisualTestContext, Window,
+        WindowBounds, WindowOptions, prelude::*, px, size,
+    };
+    use halfstep_macos::PanelSize;
+
+    struct PillHarness;
+
+    impl Render for PillHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            collapsed_pill(Button::new("expand-overlay"), cx)
+        }
+    }
+
+    #[gpui::test]
+    fn collapsed_pill_fits_grip_and_logo_inside_the_scaled_overlay(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        for body_font_size in [14., 32.] {
+            let metrics = UiMetrics {
+                body_font_size,
+                ..UiMetrics::default()
+            };
+            let scale = metrics.text_scale();
+            let overlay = size(
+                px(PanelSize::COLLAPSED.width as f32 * scale),
+                px(PanelSize::COLLAPSED.height as f32 * scale),
+            );
+            let (window, _) = cx.update(|cx| {
+                cx.set_global(metrics);
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: Point::default(),
+                            size: overlay,
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                    |_, cx| cx.new(|_| PillHarness),
+                )
+                .expect("open pill layout fixture")
+            });
+            let mut window_cx = VisualTestContext::from_window(window, cx);
+            window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+            let grip = window_cx.debug_bounds("pill-grip").expect("grip laid out");
+            let open = window_cx.debug_bounds("pill-open").expect("open laid out");
+
+            assert!(grip.left() > px(0.), "grip keeps an inset: {grip:?}");
+            assert!(
+                grip.right() <= open.left(),
+                "grip and open must not overlap"
+            );
+            assert!(
+                open.right() < overlay.width,
+                "open action must fit inside the overlay: {open:?} in {overlay:?}"
+            );
+            // The window snaps fractional scaled sizes to device pixels.
+            let full_height = overlay.height - px(1.)..=overlay.height + px(1.);
+            assert!(
+                full_height.contains(&grip.size.height),
+                "grip fills height: {grip:?}"
+            );
+            assert!(
+                full_height.contains(&open.size.height),
+                "open fills height: {open:?}"
+            );
+            assert!(
+                open.size.width >= px(36. * scale),
+                "open action keeps a comfortable hit area: {open:?}"
+            );
+        }
     }
 }
