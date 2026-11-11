@@ -32,10 +32,8 @@ pub(super) enum Stage {
 /// The capture that was denied, repeated once access is granted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Retry {
-    /// Capture this display, the one the panel was on, into the draft.
+    /// Capture this display into the draft.
     Draft { display_id: u32 },
-    /// Capture this display and send it with the screen prompt.
-    AskAboutScreen { display_id: u32 },
 }
 
 /// The banner's state plus the native card and its event listener, when open.
@@ -133,7 +131,6 @@ impl ChatView {
         self.screen_permission.stage = Stage::Verifying;
         let started = match self.screen_permission.retry {
             Some(Retry::Draft { display_id }) => self.capture_screen(display_id, cx),
-            Some(Retry::AskAboutScreen { display_id }) => self.ask_about_screen(display_id, cx),
             None => false,
         };
         if !started {
@@ -278,10 +275,10 @@ mod tests {
     #[test]
     fn granting_access_repeats_the_capture_that_was_denied() {
         let mut permission = ScreenPermission::default();
-        let ask = Retry::AskAboutScreen { display_id: 7 };
+        let first = Retry::Draft { display_id: 7 };
 
-        permission.denied(ask);
-        assert_eq!(permission.retry, Some(ask));
+        permission.denied(first);
+        assert_eq!(permission.retry, Some(first));
 
         permission.denied(Retry::Draft { display_id: 1 });
         assert_eq!(permission.retry, Some(Retry::Draft { display_id: 1 }));

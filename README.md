@@ -88,8 +88,9 @@ Screenshot capture runs only when clicked; macOS may ask for Screen Recording
 permission. The image stays in the draft for preview or removal. Send saves the
 attachment with the conversation and sends it to the selected provider.
 An optional **Ask about screen** shortcut (Settings, unset by default) works from any
-app: it captures the display under the pointer, sends it with a short generic prompt,
-and shows the answer in the panel without taking focus from the app you are using.
+app: it attaches a capture of the display under the pointer to the draft and changes
+nothing else, so the app you are using keeps focus. Press it again to add another
+screenshot, then open Halfstep and write what you want to know.
 
 ## Develop
 

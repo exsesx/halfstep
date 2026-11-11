@@ -100,6 +100,8 @@ pub(crate) enum ChatEvent {
     ModelPicked(ModelSelection),
     /// Fast mode was turned on or off for a model from the composer.
     FastModelsChanged(FastModels),
+    /// A screen capture could not be done; the panel has to be in view to say why.
+    CaptureFailed,
 }
 
 #[derive(Clone)]
@@ -1454,7 +1456,7 @@ impl ChatView {
         }
     }
 
-    /// Captures `display_id`, the display the panel is on, into the draft.
+    /// Captures `display_id` into the draft.
     fn capture_screen(&mut self, display_id: u32, cx: &mut Context<Self>) -> bool {
         if self.capture_in_flight()
             || self.busy
@@ -1480,6 +1482,8 @@ impl ChatView {
             let _ = view.update(cx, |this, cx| {
                 this.capture.running = false;
                 this.notice = None;
+                let failed = result.is_err();
+
                 match result {
                     Ok(capture) => {
                         this.screen_permission.captured();
@@ -1493,6 +1497,11 @@ impl ChatView {
                         this.screen_permission.failed(error.to_string());
                         this.error = Some(error.to_string());
                     }
+                }
+
+                if failed {
+                    this.screen = Screen::Conversation;
+                    cx.emit(ChatEvent::CaptureFailed);
                 }
                 cx.notify();
             });

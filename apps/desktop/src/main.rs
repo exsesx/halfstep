@@ -334,6 +334,7 @@ impl Halfstep {
                 this.settings.fast_models.clone_from(&models.0);
                 this.persist_settings(cx);
             }
+            ChatEvent::CaptureFailed => this.show_capture_problem(window, cx),
         })
         .detach();
         cx.subscribe_in(
@@ -596,25 +597,30 @@ impl Halfstep {
         }));
     }
 
-    /// Captures the display under the pointer and asks about it in the open
-    /// conversation. The panel shows the reply without taking focus from the
-    /// app in front.
+    /// Captures the display under the pointer into the draft of the open
+    /// conversation. Nothing else changes: the panel stays as it is, shown or
+    /// not, and the app in front keeps the keyboard.
     fn ask_about_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Read before the panel moves: the pointer is where the user is working.
         let display_id = halfstep_macos::display_under_pointer();
+        let started = self
+            .chat
+            .update(cx, |chat, cx| chat.ask_about_screen(display_id, cx));
+
+        if !started {
+            self.show_capture_problem(window, cx);
+        }
+    }
+
+    /// Brings the conversation into view, without taking the keyboard, to say why
+    /// a capture was not done.
+    fn show_capture_problem(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
-        // Send nothing the user could not see answered.
         if !self.expand(window, cx) {
             return;
         }
         if let Err(error) = halfstep_macos::show_panel_without_activation(window) {
             self.errors.show(PanelError::Shell(error.to_string()));
-            cx.notify();
-
-            return;
         }
-        self.chat
-            .update(cx, |chat, cx| chat.ask_about_screen(display_id, cx));
         cx.notify();
     }
 

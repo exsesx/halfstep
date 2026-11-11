@@ -136,9 +136,8 @@ the provider.
 
 The optional Ask about screen shortcut is unset by default. Pressing it is the other
 explicit capture action: it captures the display under the pointer once, with
-Halfstep's windows left out, and sends it right away to the selected provider with a
-short generic prompt. There is no draft preview in this case; the screenshot is
-stored and shown with the sent message like any other attachment. Halfstep has no
+Halfstep's windows left out, and attaches it to the draft like the capture button
+does. Nothing is sent until you send the message. Halfstep has no
 system-audio, ambient-sensing, or continuous screen-capture feature.
 
 Dictation is the only microphone use. The microphone is open only from pressing the
