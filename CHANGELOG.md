@@ -2,6 +2,20 @@
 
 Generated from [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.2.2 (2026-11-11)
+
+### Documentation
+
+- Add the Ask about screen change to 0.2.2 (1fb90c9)
+
+### Features
+
+- **desktop:** Attach the Ask about screen capture to the draft (29701bd)
+
+### Fixes
+
+- **desktop:** Stop showing a toast while a screenshot is captured (6bd9847)
+
 ## 0.2.1 (2026-11-10)
 
 ### Documentation
