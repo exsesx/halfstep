@@ -31,6 +31,8 @@ plan, not a promise. Items move between releases, and some will be dropped.
 - Reliability fixes from the 0.1 review.
 - 0.2.1: an option to hide the menu bar item, for a cleaner menu bar when you open
   Halfstep by shortcut, and a Quit button in Settings.
+- 0.2.2: the Ask about screen shortcut attaches the screenshot to the draft and
+  sends nothing, so you can add several and write your own question.
 
 ## 0.3 (next)
 
