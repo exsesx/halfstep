@@ -1465,9 +1465,6 @@ impl ChatView {
             return false;
         }
         self.error = None;
-        if !self.screen_permission.is_verifying() {
-            self.show_notice("Capturing this display once…", cx);
-        }
         let capture = self.begin_capture(display_id, cx);
         self.capture.task = Some(cx.spawn(async move |view, cx| {
             let result = capture.await;
