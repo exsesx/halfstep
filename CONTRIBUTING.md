@@ -23,6 +23,7 @@ The first Cargo command installs the pinned Rust toolchain if needed. Changelog 
 | `mise run check` | Run formatting, Clippy, tests, and docs sequentially, matching CI. |
 | `mise run build` | Build the optimized desktop executable. |
 | `mise run package` | Build `dist/Halfstep.app` and `dist/Halfstep-macos-arm64.zip`. |
+| `mise run install` | Package, then replace `/Applications/Halfstep.app`. Quits a running Halfstep first and reopens it afterward. |
 | `mise run duplicates` | Inspect dependency versions that appear more than once. |
 | `mise run audit` | Check `Cargo.lock` against current RustSec advisories. Requires `cargo-audit`. |
 

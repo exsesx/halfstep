@@ -44,6 +44,11 @@ run = "cargo build --locked --release --package halfstep"
 description = "Build the Apple Silicon development app bundle and zip"
 run = "./scripts/package-macos.sh"
 
+[tasks.install]
+description = "Package the app and replace the copy in /Applications"
+depends = ["package"]
+run = "./scripts/install-macos.sh"
+
 [tasks.audit]
 description = "Check locked dependencies against the latest RustSec advisories"
 run = "cargo audit"
