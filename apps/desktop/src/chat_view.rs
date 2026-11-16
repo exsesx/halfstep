@@ -4385,6 +4385,45 @@ mod alignment_tests {
     }
 
     #[gpui::test]
+    fn hovering_a_draft_repaints_its_highlight_and_remove_control(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        use gpui_kit::{Modifiers, point};
+
+        let (mut window_cx, view, _) = composer_layout(cx, true);
+        let card = window_cx
+            .debug_bounds("draft-card-0")
+            .expect("draft card rendered");
+        let repaints = Rc::new(Cell::new(0));
+        let seen = repaints.clone();
+        window_cx.update(|_, cx| {
+            cx.observe(&view, move |_, _| seen.set(seen.get() + 1))
+                .detach();
+        });
+        let mut repaints_moving_to = |at| {
+            window_cx.simulate_mouse_move(at, None, Modifiers::default());
+            window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+            repaints.replace(0)
+        };
+        // The remove control shows for the whole card, including the 6 pt band
+        // above it that the control rides in; the highlight is the chip's alone.
+        let band = point(card.left() + px(10.), card.top() + px(2.));
+        let chip = point(card.left() + px(10.), card.center().y);
+        let away = point(card.right() + px(40.), card.center().y);
+
+        repaints_moving_to(away);
+
+        assert!(repaints_moving_to(band) > 0, "entering shows the control");
+        assert!(
+            repaints_moving_to(chip) > 0,
+            "reaching the chip highlights it"
+        );
+        assert!(repaints_moving_to(band) > 0, "leaving the chip clears it");
+        assert!(repaints_moving_to(away) > 0, "leaving hides the control");
+    }
+
+    #[gpui::test]
     fn a_draft_chip_hugs_a_short_title(cx: &mut TestAppContext) {
         let (mut window_cx, _, _) = composer_layout(cx, true);
         let rem = window_cx.update(|window, _| window.rem_size());

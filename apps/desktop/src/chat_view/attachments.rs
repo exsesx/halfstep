@@ -18,8 +18,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, ClipboardEntry, ClipboardItem, Context, Div, Image, ImageFormat, MouseButton,
-    PathPromptOptions, Pixels, RenderImage, SharedString, Size, Window, assets, div, prelude::*,
-    px, rems, size,
+    PathPromptOptions, Pixels, RenderImage, SharedString, Size, Stateful, Window, assets, div,
+    prelude::*, px, rems, size,
 };
 use halfstep_core::{
     AttachedText, ImageAttachment, ImageId, ImageInput, MAX_IMAGES_PER_MESSAGE,
@@ -740,19 +740,37 @@ impl ChatView {
         hint: Option<&'static str>,
         removable: bool,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let card = match hint {
             Some(hint) => {
                 tooltip(("pending-attachment-tooltip", key as usize), hint, card).into_any_element()
             }
             None => card.into_any_element(),
         };
+        // Kit's chip and its remove control have hover styles but no element id,
+        // and without one a hover change asks for no repaint. Ask for them: here
+        // for the control, which shows for the whole card, and on the layer below
+        // for the chip's highlight.
+        let repaint = || cx.listener(|_, _: &bool, _, cx| cx.notify());
+        let overhang = if removable { REMOVE_OVERHANG } else { px(0.) };
 
         div()
+            .id(("draft-card", key as usize))
             .debug_selector(move || format!("draft-card-{index}"))
             .relative()
             .flex_none()
+            .on_hover(repaint())
             .child(card)
+            .child(
+                div()
+                    .id(("draft-chip-hover", key as usize))
+                    .absolute()
+                    .top(overhang)
+                    .right(overhang)
+                    .bottom_0()
+                    .left_0()
+                    .on_hover(repaint()),
+            )
             .when(removable, |wrapper| {
                 // Kit's disc does not claim its whole drawn square: near its
                 // lower edge a click would fall through to the card and open
