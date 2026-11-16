@@ -334,6 +334,10 @@ impl Halfstep {
                 this.settings.fast_models.clone_from(&models.0);
                 this.persist_settings(cx);
             }
+            ChatEvent::ReasoningEffortsChanged(efforts) => {
+                this.settings.reasoning_efforts.clone_from(&efforts.0);
+                this.persist_settings(cx);
+            }
             ChatEvent::CaptureFailed => this.show_capture_problem(window, cx),
         })
         .detach();

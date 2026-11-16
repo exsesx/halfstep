@@ -6,7 +6,7 @@ use std::{
 
 use halfstep_core::{
     DEFAULT_COMPACT_AT_PERCENT, InputMode, MAX_COMPACT_AT_PERCENT, MAX_INSTRUCTIONS_BYTES,
-    MIN_COMPACT_AT_PERCENT, ModelSelection, Provider,
+    MIN_COMPACT_AT_PERCENT, ModelEffort, ModelSelection, Provider,
 };
 use serde::{Deserialize, Serialize};
 
@@ -106,6 +106,9 @@ pub(crate) struct Settings {
     pub disabled_providers: Vec<Provider>,
     /// Models whose replies run in the provider's faster, pricier mode.
     pub fast_models: Vec<ModelSelection>,
+    /// The thinking effort chosen per model; a model without one uses the
+    /// provider's default.
+    pub reasoning_efforts: Vec<ModelEffort>,
     pub key_labels: KeyLabels,
     /// Whether a finished reply is followed by a suggested next message in the
     /// composer. Off by default: it sends the conversation without a Send.
@@ -145,6 +148,7 @@ impl Default for Settings {
             favorite_models: Vec::new(),
             disabled_providers: Vec::new(),
             fast_models: Vec::new(),
+            reasoning_efforts: Vec::new(),
             key_labels: KeyLabels::default(),
             suggest_next_message: false,
             suggestion_model: SuggestionModel::default(),
@@ -335,7 +339,7 @@ mod tests {
         Appearance, ComposerMode, Density, KeyLabels, SendMode, Settings, SettingsStore,
         SuggestionModel,
     };
-    use halfstep_core::{ModelSelection, Provider};
+    use halfstep_core::{ModelEffort, ModelSelection, Provider, ReasoningEffort};
     use std::{
         fs,
         sync::atomic::{AtomicU64, Ordering},
@@ -402,6 +406,15 @@ mod tests {
                 display_name: None,
                 account_id: Some("account-a".to_owned()),
             }],
+            reasoning_efforts: vec![ModelEffort {
+                model: ModelSelection {
+                    provider: Provider::Anthropic,
+                    model: "claude-opus-5-5".to_owned(),
+                    display_name: None,
+                    account_id: None,
+                },
+                effort: ReasoningEffort::XHigh,
+            }],
             key_labels: KeyLabels::Text,
             suggest_next_message: true,
             suggestion_model: SuggestionModel::Chat,
@@ -446,6 +459,16 @@ mod tests {
     "OpenRouter"
   ],
   "fast_models": [],
+  "reasoning_efforts": [
+    {
+      "model": {
+        "provider": "Anthropic",
+        "model": "claude-opus-5-5",
+        "account_id": null
+      },
+      "effort": "xhigh"
+    }
+  ],
   "key_labels": "text",
   "suggest_next_message": true,
   "suggestion_model": "chat",
@@ -537,6 +560,10 @@ mod tests {
                 ..Settings::default()
             },
             "missing fields take the same values as a fresh install"
+        );
+        assert!(
+            settings.reasoning_efforts.is_empty(),
+            "a file saved before effort levels chooses none"
         );
     }
 }

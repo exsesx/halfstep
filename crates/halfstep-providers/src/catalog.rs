@@ -1,10 +1,10 @@
 //! Live model metadata. Catalog access never grants permission to run inference.
 
-use halfstep_core::{BackendError, FailureKind, Provider};
+use halfstep_core::{BackendError, FailureKind, Provider, ReasoningEffort};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{AvailableModel, failure, network_failure, responses};
+use crate::{AvailableModel, failure, network_failure, reasoning, responses};
 
 /// Optional provider facts persisted alongside each catalog entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +20,8 @@ pub struct ModelMetadata {
     pub can_disable_thinking: Option<bool>,
     /// Whether the provider accepts its hosted web search tool.
     pub web_search: Option<bool>,
+    /// The thinking effort levels the provider reports, lightest first.
+    pub effort_levels: Option<Vec<ReasoningEffort>>,
 }
 
 pub(crate) async fn models(
@@ -120,6 +122,7 @@ pub(crate) fn parse(provider: Provider, model: &Value) -> Option<AvailableModel>
             web_search: model
                 .pointer("/capabilities/server_tools/web_search/supported")
                 .and_then(Value::as_bool),
+            effort_levels: model.pointer("/capabilities/effort").map(effort_levels),
         },
         Provider::OpenRouter => ModelMetadata {
             context_window: positive(model.get("context_length"))
@@ -139,6 +142,20 @@ pub(crate) fn parse(provider: Provider, model: &Value) -> Option<AvailableModel>
             .to_owned(),
         metadata,
     })
+}
+
+/// The levels Anthropic's `capabilities.effort` marks supported, lightest first.
+fn effort_levels(effort: &Value) -> Vec<ReasoningEffort> {
+    ReasoningEffort::ALL
+        .into_iter()
+        .filter(|level| *level != ReasoningEffort::Off)
+        .filter(|level| {
+            effort
+                .pointer(&format!("/{}/supported", reasoning::wire_word(*level)))
+                .and_then(Value::as_bool)
+                == Some(true)
+        })
+        .collect()
 }
 
 fn positive(value: Option<&Value>) -> Option<u64> {
@@ -217,11 +234,22 @@ mod tests {
 
     #[test]
     fn live_limits_and_capabilities_survive_cache_roundtrip() {
-        let model = parse(Provider::Anthropic, &json!({"id":"claude-fable-5-2", "display_name":"Fable 5.2", "line":"fable", "max_input_tokens":1000000, "max_tokens":128000, "capabilities":{"thinking":{"types":{"disabled":{"supported":false}}},"server_tools":{"web_search":{"supported":true}}}})).unwrap();
+        let model = parse(Provider::Anthropic, &json!({"id":"claude-fable-5-2", "display_name":"Fable 5.2", "line":"fable", "max_input_tokens":1000000, "max_tokens":128000, "capabilities":{"thinking":{"types":{"disabled":{"supported":false}}},"server_tools":{"web_search":{"supported":true}},"effort":{"supported":true,"max":{"supported":true},"low":{"supported":true},"medium":{"supported":false},"high":{"supported":true},"xhigh":{"supported":true}}}})).unwrap();
         assert_eq!(model.metadata.context_window, Some(1_000_000));
         assert_eq!(model.metadata.max_output_tokens, Some(128_000));
         assert_eq!(model.metadata.can_disable_thinking, Some(false));
         assert_eq!(model.metadata.web_search, Some(true));
+        assert_eq!(
+            model.metadata.effort_levels,
+            Some(vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::XHigh,
+                ReasoningEffort::Max,
+            ])
+        );
+        let older = parse(Provider::Anthropic, &json!({"id":"claude-haiku-4-5"})).unwrap();
+        assert_eq!(older.metadata.effort_levels, None);
         let saved = serde_json::to_vec(&model).unwrap();
         assert_eq!(
             serde_json::from_slice::<AvailableModel>(&saved).unwrap(),

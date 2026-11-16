@@ -4,13 +4,13 @@
 //! connection the conversation already uses, with as little reasoning as that model
 //! allows. It never moves to another connection or account.
 
-use halfstep_core::{BackendError, ChatRequest, ModelSelection, Provider};
+use halfstep_core::{BackendError, ChatRequest, ModelSelection, Provider, ReasoningEffort};
 use rig_core::catalog::ReasoningSupport;
 use rig_core::completion::CompletionRequest;
 use rig_core::completion::options::{Effort, Reasoning};
 use serde_json::{Value, json};
 
-use crate::{responses, rig_backend};
+use crate::{reasoning, responses, rig_backend};
 
 /// Most output a suggestion may use when the model does not reason first. A
 /// reasoning model's limit also counts its thinking, so it keeps its usual one and
@@ -78,8 +78,18 @@ pub fn suggestion_model(chat: &ModelSelection, models: &[crate::AvailableModel])
 /// reasoning. The output limit is left out, since reading stops early anyway.
 pub(crate) fn responses_body(request: &ChatRequest) -> Result<Value, BackendError> {
     let mut body = responses::body(request)?;
-    if let Some(effort) = lightest_reasoning(&request.selection).and_then(responses_effort) {
-        body["reasoning"] = json!({ "effort": effort });
+    // A model whose lightest level is heavier than low keeps its default.
+    let lightest = lightest_reasoning(&request.selection)
+        .and_then(reasoning::from_rig_reasoning)
+        .filter(|effort| {
+            matches!(
+                effort,
+                ReasoningEffort::Off | ReasoningEffort::Minimal | ReasoningEffort::Low
+            )
+        });
+
+    if let Some(effort) = lightest {
+        body["reasoning"] = json!({ "effort": reasoning::wire_word(effort) });
     }
 
     Ok(body)
@@ -141,17 +151,6 @@ fn lightest_reasoning(selection: &ModelSelection) -> Option<Reasoning> {
         .into_iter()
         .find(|effort| levels.contains(effort))
         .map(Reasoning::Effort)
-}
-
-/// The Responses API spelling of `reasoning`, which Rig does not encode for the
-/// ChatGPT connection.
-fn responses_effort(reasoning: Reasoning) -> Option<&'static str> {
-    match reasoning {
-        Reasoning::Off => Some("none"),
-        Reasoning::Effort(Effort::Minimal) => Some("minimal"),
-        Reasoning::Effort(Effort::Low) => Some("low"),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

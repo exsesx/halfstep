@@ -35,8 +35,8 @@ use gpui_kit::{
 use halfstep_core::{
     BYTES_PER_TOKEN, ChatEngine, ChatError, ContextUsage, EngineConfig, EngineEvent,
     EngineSettings, InputMode, MAX_IMAGES_PER_MESSAGE, Message, MessageId, MessageStatus,
-    ModelSelection, Provider, Role, RunId, RunStatus, SessionId, SessionSnapshot, SessionSummary,
-    WebAccess, WorkingStateKind, compose_message, split_message,
+    ModelSelection, Provider, ReasoningEffort, Role, RunId, RunStatus, SessionId, SessionSnapshot,
+    SessionSummary, WebAccess, WorkingStateKind, compose_message, split_message,
 };
 use halfstep_providers::Connections;
 use tokio::runtime::Handle;
@@ -47,7 +47,7 @@ use crate::{
     code_blocks::CodeBlocks,
     composer_keys::{self, ChordRole, ComposerAction, HintItem, ReplyState},
     icon_button,
-    model_picker::{self, FastModels, ModelChoices},
+    model_picker::{self, EffortChoice, FastModels, ModelChoices, ReasoningEfforts},
     settings::{ComposerMode, Density, SendMode, Settings},
     tooltips::tooltip,
     ui_kit,
@@ -100,6 +100,8 @@ pub(crate) enum ChatEvent {
     ModelPicked(ModelSelection),
     /// Fast mode was turned on or off for a model from the composer.
     FastModelsChanged(FastModels),
+    /// A model's thinking effort was chosen from the composer's model menu.
+    ReasoningEffortsChanged(ReasoningEfforts),
     /// A screen capture could not be done; the panel has to be in view to say why.
     CaptureFailed,
 }
@@ -229,6 +231,10 @@ pub(crate) struct ChatView {
     model_choices: ModelChoices,
     /// Models whose replies run in the provider's faster, pricier mode.
     fast_models: FastModels,
+    /// The thinking effort replies use, per model.
+    reasoning_efforts: ReasoningEfforts,
+    /// Read for the current model's catalog details, such as its effort levels.
+    connections: Connections,
     composer_mode: ComposerMode,
     /// Percent of the model's context at which earlier messages are summarized.
     compact_at_percent: u8,
@@ -322,6 +328,8 @@ impl ChatView {
                 disabled: settings.disabled_providers.clone(),
             },
             fast_models: FastModels(settings.fast_models.clone()),
+            reasoning_efforts: ReasoningEfforts(settings.reasoning_efforts.clone()),
+            connections: connections.clone(),
             composer_mode: settings.composer_mode,
             compact_at_percent: settings.compact_at_percent,
             web: web_access(settings.web_search),
@@ -482,6 +490,7 @@ impl ChatView {
             web: self.web,
             instructions: self.instructions.clone(),
             fast_models: self.fast_models.0.clone(),
+            reasoning_efforts: self.reasoning_efforts.0.clone(),
         }
     }
 
@@ -568,6 +577,34 @@ impl ChatView {
         cx.notify();
     }
 
+    /// The current model's effort levels and the level in effect; `None` when the
+    /// model takes no effort level.
+    fn effort_choice(&self) -> Option<EffortChoice> {
+        let selection = self.selection.as_ref()?;
+        let metadata = self.connections.model_metadata(selection);
+        let levels = halfstep_providers::reasoning_levels(selection, &metadata)?;
+
+        Some(EffortChoice::new(
+            levels,
+            self.reasoning_efforts.get(selection),
+        ))
+    }
+
+    /// Chooses the current model's thinking effort, from its next reply; `None`
+    /// returns it to the provider's default.
+    fn set_reasoning_effort(&mut self, effort: Option<ReasoningEffort>, cx: &mut Context<Self>) {
+        let Some(selection) = self.selection.clone() else {
+            return;
+        };
+
+        self.reasoning_efforts.set(&selection, effort);
+        cx.emit(ChatEvent::ReasoningEffortsChanged(
+            self.reasoning_efforts.clone(),
+        ));
+        self.configure_engine(cx);
+        cx.notify();
+    }
+
     fn pick_model(&mut self, selection: ModelSelection, cx: &mut Context<Self>) {
         self.selection = Some(selection.clone());
         self.error = None;
@@ -577,26 +614,35 @@ impl ChatView {
 
     fn model_menu(
         &self,
+        effort: Option<EffortChoice>,
         cx: &mut Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let groups = self.model_choices.menu_groups(self.selection.as_ref());
         let current = self.selection.clone();
         let picker = cx.weak_entity();
+        let effort_picker = cx.weak_entity();
         let manager = cx.weak_entity();
-        let on_pick = Rc::new(move |selection, _: &mut Window, cx: &mut App| {
-            let _ = picker.update(cx, |this, cx| this.pick_model(selection, cx));
-        });
-        let on_manage = Rc::new(move |_: &mut Window, cx: &mut App| {
-            let _ = manager.update(cx, |_, cx| cx.emit(ChatEvent::OpenConnections));
-        });
+        let actions = model_picker::MenuActions {
+            pick_model: Rc::new(move |selection, _: &mut Window, cx: &mut App| {
+                let _ = picker.update(cx, |this, cx| this.pick_model(selection, cx));
+            }),
+            pick_effort: Rc::new(move |effort, _: &mut Window, cx: &mut App| {
+                let _ = effort_picker.update(cx, |this, cx| this.set_reasoning_effort(effort, cx));
+            }),
+            manage: Rc::new(move |_: &mut Window, cx: &mut App| {
+                let _ = manager.update(cx, |_, cx| cx.emit(ChatEvent::OpenConnections));
+            }),
+        };
 
-        move |menu, _, _| {
+        move |menu, window, cx| {
             model_picker::build_menu(
                 menu,
                 &groups,
                 current.as_ref(),
-                on_pick.clone(),
-                on_manage.clone(),
+                effort.as_ref(),
+                &actions,
+                window,
+                cx,
             )
         }
     }
@@ -2194,7 +2240,16 @@ impl ChatView {
             .as_ref()
             .map(crate::model_names::display_name)
             .unwrap_or_else(|| model.clone());
-        let model_menu = self.model_menu(cx);
+        let effort = self.effort_choice();
+        let effort_label = effort
+            .as_ref()
+            .and_then(|effort| effort.chosen)
+            .map(ReasoningEffort::label);
+        let model_button_label = match effort_label {
+            Some(level) => format!("Model: {model}, {level} effort. Choose a model"),
+            None => format!("Model: {model}. Choose a model"),
+        };
+        let model_menu = self.model_menu(effort, cx);
         let fast_mode = self.selection.as_ref().and_then(|selection| {
             let view = cx.weak_entity();
             model_picker::fast_mode_button(
@@ -2268,6 +2323,14 @@ impl ChatView {
                                 .truncate()
                                 .child(model_label),
                         )
+                        .children(effort_label.map(|level| {
+                            div()
+                                .debug_selector(|| "composer-effort-label".to_owned())
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(level)
+                        }))
                         .child(
                             Icon::new(assets::IconName::ChevronDown)
                                 .xsmall()
@@ -2275,7 +2338,7 @@ impl ChatView {
                                 .text_color(cx.theme().muted_foreground),
                         ),
                 )
-                .accessibility_label(format!("Model: {model}. Choose a model")),
+                .accessibility_label(model_button_label),
                 model_menu,
             ),
         )
@@ -3338,6 +3401,8 @@ mod alignment_tests {
             }),
             model_choices: ModelChoices::default(),
             fast_models: FastModels::default(),
+            reasoning_efforts: ReasoningEfforts::default(),
+            connections: Connections::new().expect("connections need no credentials"),
             composer_mode: ComposerMode::Steer,
             compact_at_percent: halfstep_core::DEFAULT_COMPACT_AT_PERCENT,
             web: WebAccess::Off,
@@ -3773,9 +3838,13 @@ mod alignment_tests {
         }
     }
 
-    /// Draws the composer with `display_name` selected, checks that its row stays one
-    /// line, and returns the label's width.
-    fn model_label_layout(display_name: &str, cx: &mut TestAppContext) -> f32 {
+    /// Draws the composer with `display_name` selected at `effort`, checks that its
+    /// row stays one line, and returns the label's width and the effort's bounds.
+    fn model_label_layout(
+        display_name: &str,
+        effort: Option<ReasoningEffort>,
+        cx: &mut TestAppContext,
+    ) -> (f32, Option<Bounds<Pixels>>) {
         let display_name = display_name.to_owned();
         let (window, _view) = cx.update(|cx| {
             cx.set_global(UiMetrics::default());
@@ -3791,12 +3860,14 @@ mod alignment_tests {
                 move |window, cx| {
                     cx.new(|cx| {
                         let mut view = fixture(window, cx);
-                        view.selection = Some(ModelSelection {
+                        let selection = ModelSelection {
                             provider: Provider::Anthropic,
-                            model: "model-under-test".to_owned(),
+                            model: "claude-opus-5-5".to_owned(),
                             display_name: Some(display_name.clone()),
                             account_id: None,
-                        });
+                        };
+                        view.reasoning_efforts.set(&selection, effort);
+                        view.selection = Some(selection);
 
                         view
                     })
@@ -3834,17 +3905,31 @@ mod alignment_tests {
             "the model stays on Send's line"
         );
 
-        f32::from(label.size.width)
+        let effort = window_cx.debug_bounds("composer-effort-label");
+        if let Some(effort) = effort {
+            assert!(
+                label.right() <= effort.left() && effort.right() < button.right(),
+                "the effort follows the name inside the button: {label:?} {effort:?} {button:?}"
+            );
+            assert!(
+                (effort.center().y - label.center().y).abs() <= px(0.5)
+                    && effort.size.height <= label.size.height + px(0.5),
+                "the effort stays on the name's line: {label:?} {effort:?}"
+            );
+        }
+
+        (f32::from(label.size.width), effort)
     }
 
     #[gpui::test]
     fn the_model_label_uses_the_room_its_row_has(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
 
-        let cut_before = model_label_layout("Claude Opus 5.5 Extended", cx);
-        let longer = model_label_layout("Claude Opus 5.5 Extended Thinking", cx);
-        let too_long = model_label_layout(
+        let (cut_before, _) = model_label_layout("Claude Opus 5.5 Extended", None, cx);
+        let (longer, _) = model_label_layout("Claude Opus 5.5 Extended Thinking", None, cx);
+        let (too_long, _) = model_label_layout(
             "Claude Opus 5.5 Extended Thinking Preview with a very long provider suffix",
+            None,
             cx,
         );
 
@@ -3856,6 +3941,167 @@ mod alignment_tests {
             too_long >= longer,
             "a name with no room left is truncated, not wrapped"
         );
+    }
+
+    #[gpui::test]
+    fn a_chosen_effort_shows_whole_beside_a_truncated_model_name(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        let (_, unchosen) = model_label_layout("Claude Opus 5.5", None, cx);
+        let (_, short) = model_label_layout("Claude Opus 5.5", Some(ReasoningEffort::XHigh), cx);
+        let (_, long) = model_label_layout(
+            "Claude Opus 5.5 Extended Thinking Preview with a very long provider suffix",
+            Some(ReasoningEffort::XHigh),
+            cx,
+        );
+        let (_, stale) = model_label_layout("Claude Opus 5.5", Some(ReasoningEffort::Minimal), cx);
+
+        assert!(unchosen.is_none(), "Default shows the model name only");
+        assert!(
+            stale.is_none(),
+            "a level the model does not accept shows as Default"
+        );
+
+        let short = short.expect("a chosen effort shows beside the model");
+        let long = long.expect("a long name keeps the effort");
+
+        assert!(
+            (long.size.width - short.size.width).abs() <= px(0.5),
+            "the effort never shrinks: {short:?} {long:?}"
+        );
+    }
+
+    /// Opens the 520 pt composer with `selection`, and records the view's events.
+    fn effort_fixture(
+        selection: ModelSelection,
+        cx: &mut TestAppContext,
+    ) -> (
+        VisualTestContext,
+        Entity<ChatView>,
+        Rc<RefCell<Vec<String>>>,
+    ) {
+        let (mut window_cx, view, _) = composer_layout(cx, false);
+        let events = Rc::new(RefCell::new(Vec::new()));
+
+        window_cx.update(|_, cx| {
+            view.update(cx, |chat, cx| chat.set_selection(Some(selection), cx));
+            let events = events.clone();
+            cx.subscribe(&view, move |_, event: &ChatEvent, _| {
+                let name = match event {
+                    ChatEvent::ReasoningEffortsChanged(efforts) => {
+                        let levels: Vec<_> = efforts.0.iter().map(|entry| entry.effort).collect();
+                        format!("effort {levels:?}")
+                    }
+                    ChatEvent::ModelPicked(selection) => format!("model {}", selection.model),
+                    _ => "other".to_owned(),
+                };
+                events.borrow_mut().push(name);
+            })
+            .detach();
+        });
+        draw(&mut window_cx);
+
+        (window_cx, view, events)
+    }
+
+    fn open_model_menu(window_cx: &mut VisualTestContext) {
+        let button = window_cx
+            .debug_bounds("composer-model-button")
+            .expect("model button rendered");
+
+        window_cx.simulate_click(button.center(), Default::default());
+        window_cx.run_until_parked();
+        draw(window_cx);
+
+        assert!(
+            window_cx.debug_bounds("model-menu-group").is_some(),
+            "clicking the model opens its menu"
+        );
+    }
+
+    /// Presses each key with a frame between, as the menu lays out its submenu.
+    fn press(window_cx: &mut VisualTestContext, keys: &[&str]) {
+        for key in keys {
+            window_cx.simulate_keystrokes(key);
+            window_cx.run_until_parked();
+            draw(window_cx);
+        }
+    }
+
+    fn anthropic(model: &str) -> ModelSelection {
+        ModelSelection {
+            provider: Provider::Anthropic,
+            model: model.to_owned(),
+            display_name: None,
+            account_id: None,
+        }
+    }
+
+    #[gpui::test]
+    fn picking_an_effort_from_the_model_menu_saves_it_and_names_it(cx: &mut TestAppContext) {
+        let (mut window_cx, view, events) = effort_fixture(anthropic("claude-opus-5-5"), cx);
+
+        assert!(window_cx.debug_bounds("composer-effort-label").is_none());
+
+        // Up from the bottom: Manage models, then the Effort row. The menu sits at
+        // the window's right edge, so its submenu opens to the left, where Left
+        // enters it; Default comes first, then Low, Medium and High.
+        open_model_menu(&mut window_cx);
+        press(
+            &mut window_cx,
+            &["up", "up", "left", "down", "down", "down", "enter"],
+        );
+
+        let sent: Vec<_> = view.read_with(&window_cx, |chat, _| {
+            chat.engine_settings()
+                .reasoning_efforts
+                .into_iter()
+                .map(|entry| (entry.model.model, entry.effort))
+                .collect()
+        });
+
+        assert_eq!(*events.borrow(), ["effort [High]"]);
+        assert_eq!(
+            sent,
+            [("claude-opus-5-5".to_owned(), ReasoningEffort::High)],
+            "the engine gets the choice for the next reply"
+        );
+        assert!(
+            window_cx.debug_bounds("model-menu-group").is_none(),
+            "picking a level closes the menu with its submenu"
+        );
+        assert!(
+            window_cx.debug_bounds("composer-effort-label").is_some(),
+            "the model button names the level"
+        );
+
+        open_model_menu(&mut window_cx);
+        press(&mut window_cx, &["up", "up", "left", "enter"]);
+
+        assert_eq!(*events.borrow(), ["effort [High]", "effort []"]);
+        assert!(
+            window_cx.debug_bounds("composer-effort-label").is_none(),
+            "Default names no level"
+        );
+    }
+
+    #[gpui::test]
+    fn a_model_without_effort_levels_has_no_effort_row(cx: &mut TestAppContext) {
+        let selection = ModelSelection {
+            provider: Provider::OpenAi,
+            model: "gpt-4.1".to_owned(),
+            display_name: None,
+            account_id: None,
+        };
+        let (mut window_cx, view, events) = effort_fixture(selection, cx);
+
+        assert!(view.read_with(&window_cx, |chat, _| chat.effort_choice().is_none()));
+
+        // Up from the bottom: Manage models, then the model itself.
+        open_model_menu(&mut window_cx);
+        press(&mut window_cx, &["up", "up", "enter"]);
+
+        assert_eq!(*events.borrow(), ["model gpt-4.1"]);
     }
 
     #[gpui::test]

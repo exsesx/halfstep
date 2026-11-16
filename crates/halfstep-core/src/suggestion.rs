@@ -127,6 +127,7 @@ pub fn next_message_request(session: &SessionSnapshot, instructions: &str) -> Op
         purpose: RequestPurpose::Suggestion,
         web: WebAccess::Off,
         speed: Speed::Standard,
+        effort: None,
     })
 }
 

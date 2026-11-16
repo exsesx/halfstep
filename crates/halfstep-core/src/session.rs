@@ -5,7 +5,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    Failure, JsonFailure, ModelSelection, Role, StorageFailure, WebAccess, WebActivity, WebSource,
+    Failure, JsonFailure, ModelSelection, ReasoningEffort, Role, StorageFailure, WebAccess,
+    WebActivity, WebSource,
 };
 
 macro_rules! id_type {
@@ -461,6 +462,9 @@ pub struct EngineSettings {
     pub instructions: String,
     /// Models whose replies run fast, matched by provider, model, and account.
     pub fast_models: Vec<ModelSelection>,
+    /// The thinking effort replies use, per model, matched like `fast_models`. A
+    /// model without an entry keeps the provider's default.
+    pub reasoning_efforts: Vec<ModelEffort>,
 }
 
 impl Default for EngineSettings {
@@ -470,8 +474,16 @@ impl Default for EngineSettings {
             web: WebAccess::Off,
             instructions: String::new(),
             fast_models: Vec::new(),
+            reasoning_efforts: Vec::new(),
         }
     }
+}
+
+/// The thinking effort the user chose for one model and account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelEffort {
+    pub model: ModelSelection,
+    pub effort: ReasoningEffort,
 }
 
 /// The context bytes a request may use before summarizing, for a model accepting

@@ -8,7 +8,8 @@ use async_channel::{Receiver, Sender};
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatRequest, ChatStream,
     DEFAULT_COMPACT_AT_PERCENT, EngineConfig, EngineEvent, EngineSettings, FailureKind, InputMode,
-    ModelSelection, Provider, Role, SessionId, SessionSnapshot, StreamEvent,
+    ModelEffort, ModelSelection, Provider, ReasoningEffort, Role, SessionId, SessionSnapshot,
+    StreamEvent,
 };
 use tokio::runtime::Handle;
 
@@ -735,5 +736,33 @@ async fn a_second_summary_folds_in_the_first_and_replaces_it() {
             .all(|id| !finished.compactions[0].message_ids.contains(id)),
         "each summary lists only the messages it newly folded in"
     );
+    fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn summaries_keep_the_default_effort_chosen_for_replies() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    fixture
+        .engine
+        .configure(EngineSettings {
+            reasoning_efforts: vec![ModelEffort {
+                model: model(),
+                effort: ReasoningEffort::High,
+            }],
+            ..EngineSettings::default()
+        })
+        .await
+        .expect("choose an effort");
+    fixture.fill().await;
+
+    let summarizing = fixture.attempt().await;
+    summarizing.reply("SUMMARY-MARKER").await;
+    let reply = fixture.attempt().await;
+
+    assert!(summarizing.summarizing());
+    assert_eq!(summarizing.request.effort, None);
+    assert!(!reply.summarizing());
+    assert_eq!(reply.request.effort, Some(ReasoningEffort::High));
     fixture.engine.shutdown().await.expect("shutdown");
 }

@@ -2,6 +2,7 @@
 
 use halfstep_core::{ModelSelection, Provider};
 use rig_core::catalog::{Catalog, Resolved};
+use rig_core::providers::registry::ProviderId;
 
 /// Input limit from the bundled catalog, then a family default for newer models.
 /// Live account metadata takes precedence in `Connections`.
@@ -46,13 +47,17 @@ fn family_limits(selection: &ModelSelection) -> (usize, u64) {
 
 /// `selection`'s catalog entry, found under its connection's name in the catalog.
 pub(crate) fn catalog_entry(selection: &ModelSelection) -> Option<Resolved<'static>> {
-    Catalog::builtin()
-        .resolve(&format!(
-            "{}/{}",
-            vendor(selection.provider),
-            selection.model
-        ))
-        .ok()
+    listed_entry(selection.provider, &selection.model)
+}
+
+/// The catalog entry `provider` lists as `model`, or a dated snapshot's base entry.
+///
+/// A miss does not look for close matches the way `Catalog::resolve` does, so the
+/// lookup stays cheap enough to run on every frame.
+pub(crate) fn listed_entry(provider: Provider, model: &str) -> Option<Resolved<'static>> {
+    let vendor = ProviderId::catalog(vendor(provider))?;
+
+    Catalog::builtin().get(vendor, model)
 }
 
 fn vendor(provider: Provider) -> &'static str {

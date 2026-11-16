@@ -10,8 +10,8 @@ use std::time::Duration;
 use async_channel::{Receiver, Sender};
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatError, ChatRequest, ChatStream,
-    EngineEvent, FailureKind, InputMode, ModelSelection, Provider, RequestPurpose, Role,
-    SessionSnapshot, StreamEvent,
+    EngineEvent, EngineSettings, FailureKind, InputMode, ModelEffort, ModelSelection, Provider,
+    ReasoningEffort, RequestPurpose, Role, SessionSnapshot, StreamEvent,
 };
 use tokio::runtime::Handle;
 
@@ -471,4 +471,39 @@ async fn a_rename_sticks_until_the_user_regenerates() {
     );
 
     fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn titles_keep_the_default_effort_chosen_for_replies() {
+    let fixture = open(true).await;
+    let session = fixture
+        .engine
+        .create_session("New conversation".to_owned())
+        .await
+        .expect("create session");
+    let title_model = ModelSelection {
+        model: "fixture-fast".to_owned(),
+        ..model()
+    };
+    let efforts = [model(), title_model]
+        .map(|model| ModelEffort {
+            model,
+            effort: ReasoningEffort::Max,
+        })
+        .to_vec();
+    fixture
+        .engine
+        .configure(EngineSettings {
+            reasoning_efforts: efforts,
+            ..EngineSettings::default()
+        })
+        .await
+        .expect("choose an effort");
+
+    let reply = exchange(&fixture, &session, "Name this conversation").await;
+    let titling = next_attempt(&fixture.requests).await;
+
+    assert_eq!(reply.effort, Some(ReasoningEffort::Max));
+    assert_eq!(titling.request.purpose, RequestPurpose::Title);
+    assert_eq!(titling.request.effort, None);
 }

@@ -9,7 +9,8 @@ use halfstep_core::{
 use serde_json::{Value, json};
 
 use crate::{
-    TokenUsage, emit_usage, failure, fast_mode, images, network_failure, unreachable_provider, web,
+    ModelMetadata, TokenUsage, emit_usage, failure, fast_mode, images, network_failure, reasoning,
+    unreachable_provider, web,
 };
 
 /// Longest silence accepted between stream events; tests wait less.
@@ -69,6 +70,20 @@ pub(crate) fn body(request: &ChatRequest) -> Result<Value, BackendError> {
         && let Some(body) = body.as_object_mut()
     {
         body.extend(fields);
+    }
+
+    Ok(body)
+}
+
+/// [`body`] with the thinking effort a reply chose, when its model accepts it.
+pub(crate) fn reply_body(
+    request: &ChatRequest,
+    metadata: &ModelMetadata,
+) -> Result<Value, BackendError> {
+    let mut body = body(request)?;
+
+    if let Some(effort) = reasoning::reply_reasoning(request, metadata) {
+        body["reasoning"] = json!({ "effort": reasoning::wire_word(effort) });
     }
 
     Ok(body)
@@ -430,7 +445,44 @@ pub(crate) mod tests {
             purpose: halfstep_core::RequestPurpose::Reply,
             web: halfstep_core::WebAccess::Off,
             speed: halfstep_core::Speed::Standard,
+            effort: None,
         }
+    }
+
+    #[test]
+    fn chatgpt_replies_spell_their_effort_for_the_responses_api() {
+        use halfstep_core::ReasoningEffort;
+
+        let metadata = ModelMetadata::default();
+        let mut request = request();
+        request.selection.model = "gpt-6.1-sol".into();
+        let plain = reply_body(&request, &metadata).unwrap();
+        let today = body(&request).unwrap();
+
+        request.effort = Some(ReasoningEffort::Low);
+        let low = reply_body(&request, &metadata).unwrap();
+        let unsupported = {
+            let mut request = request.clone();
+            request.effort = Some(ReasoningEffort::Off);
+            reply_body(&request, &metadata).unwrap()
+        };
+
+        request.selection.model = "gpt-6-luna".into();
+        request.effort = Some(ReasoningEffort::Off);
+        let off = reply_body(&request, &metadata).unwrap();
+
+        request.purpose = halfstep_core::RequestPurpose::Summary;
+        let summary = reply_body(&request, &metadata).unwrap();
+
+        assert_eq!(plain, today);
+        assert!(plain.get("reasoning").is_none());
+        assert_eq!(low["reasoning"], json!({"effort": "low"}));
+        assert!(
+            unsupported.get("reasoning").is_none(),
+            "gpt-6.1-sol cannot turn thinking off"
+        );
+        assert_eq!(off["reasoning"], json!({"effort": "none"}));
+        assert!(summary.get("reasoning").is_none());
     }
 
     #[test]

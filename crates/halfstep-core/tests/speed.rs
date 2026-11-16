@@ -1,4 +1,4 @@
-//! Fast replies for the models the user turned fast mode on for.
+//! Fast replies and thinking efforts for the models the user chose them for.
 
 mod support;
 
@@ -10,8 +10,8 @@ use std::time::Duration;
 use async_channel::{Receiver, Sender};
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatRequest, ChatStream, EngineEvent,
-    EngineSettings, FailureKind, InputMode, ModelSelection, Provider, RunStatus, SessionSnapshot,
-    Speed, StreamEvent,
+    EngineSettings, FailureKind, InputMode, ModelEffort, ModelSelection, Provider, ReasoningEffort,
+    RunStatus, SessionSnapshot, Speed, StreamEvent, next_message_request,
 };
 use tokio::runtime::Handle;
 
@@ -99,12 +99,26 @@ async fn reply_speed(
     events: &Receiver<EngineEvent>,
     selection: ModelSelection,
 ) -> Speed {
+    reply(engine, session, attempts, events, selection)
+        .await
+        .0
+        .speed
+}
+
+/// Sends one input as `selection`, finishes its reply, and returns the reply's
+/// request with the conversation as it then stands.
+async fn reply(
+    engine: &ChatEngine,
+    session: &SessionSnapshot,
+    attempts: &Receiver<Attempt>,
+    events: &Receiver<EngineEvent>,
+    selection: ModelSelection,
+) -> (ChatRequest, SessionSnapshot) {
     engine
         .submit(session.id, "Hello".to_owned(), InputMode::Queue, selection)
         .await
         .expect("accept input");
     let attempt = attempts.recv().await.expect("attempt");
-    let speed = attempt.request.speed;
     let runs = wait_for(events, |snapshot| !snapshot.runs.is_empty())
         .await
         .runs
@@ -118,13 +132,13 @@ async fn reply_speed(
     ] {
         attempt.output.send(Ok(event)).await.expect("stream open");
     }
-    wait_for(events, |snapshot| {
+    let finished = wait_for(events, |snapshot| {
         snapshot.runs.len() == runs
             && snapshot.runs.last().map(|run| run.status) == Some(RunStatus::Complete)
     })
     .await;
 
-    speed
+    (attempt.request, finished)
 }
 
 #[tokio::test]
@@ -183,4 +197,88 @@ async fn replies_run_fast_only_for_the_models_and_account_turned_on() {
     assert_eq!(other_model, Speed::Standard);
     assert_eq!(other_account, Speed::Standard);
     assert_eq!(off, Speed::Standard);
+}
+
+#[tokio::test]
+async fn replies_carry_the_effort_chosen_for_their_model_and_account() {
+    let database = TestDb::new();
+    let (requests, attempts) = async_channel::bounded(8);
+    let engine = ChatEngine::open(
+        &database.0,
+        Arc::new(TestBackend { requests }),
+        &Handle::current(),
+    )
+    .await
+    .expect("open test storage");
+    let events = engine.subscribe().await.expect("subscribe");
+    let session = engine
+        .create_session("Effort fixture".to_owned())
+        .await
+        .expect("create session");
+    let chosen = model("gpt-6.1-sol", Some("account-a"));
+
+    let (before, _) = reply(&engine, &session, &attempts, &events, chosen.clone()).await;
+
+    engine
+        .configure(EngineSettings {
+            reasoning_efforts: vec![ModelEffort {
+                model: chosen.clone(),
+                effort: ReasoningEffort::XHigh,
+            }],
+            ..EngineSettings::default()
+        })
+        .await
+        .expect("choose an effort");
+    let (on, finished) = reply(&engine, &session, &attempts, &events, chosen.clone()).await;
+    let (other_model, _) = reply(
+        &engine,
+        &session,
+        &attempts,
+        &events,
+        model("gpt-6-luna", Some("account-a")),
+    )
+    .await;
+    let (other_account, _) = reply(
+        &engine,
+        &session,
+        &attempts,
+        &events,
+        model("gpt-6.1-sol", Some("account-b")),
+    )
+    .await;
+    let suggestion = next_message_request(&finished, "").expect("a finished reply");
+
+    engine
+        .configure(EngineSettings::default())
+        .await
+        .expect("clear the effort");
+    let (cleared, _) = reply(&engine, &session, &attempts, &events, chosen).await;
+
+    assert_eq!(before.effort, None);
+    assert_eq!(on.effort, Some(ReasoningEffort::XHigh));
+    assert_eq!(other_model.effort, None);
+    assert_eq!(other_account.effort, None);
+    assert_eq!(suggestion.selection.model, "gpt-6.1-sol");
+    assert_eq!(suggestion.effort, None);
+    assert_eq!(cleared.effort, None);
+}
+
+#[test]
+fn efforts_are_saved_by_their_wire_names() {
+    let saved = serde_json::to_value(ReasoningEffort::XHigh).expect("serialize");
+    let names: Vec<_> = ReasoningEffort::ALL
+        .iter()
+        .map(|effort| serde_json::to_value(effort).expect("serialize"))
+        .collect();
+
+    assert_eq!(saved, "xhigh");
+    assert_eq!(
+        serde_json::from_value::<ReasoningEffort>(saved).expect("deserialize"),
+        ReasoningEffort::XHigh
+    );
+    assert_eq!(
+        names,
+        ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(ReasoningEffort::XHigh.label(), "Extra high");
 }

@@ -532,7 +532,7 @@ impl Connections {
             let body = if auxiliary {
                 suggestions::responses_body(request)?
             } else {
-                responses::body(request)?
+                responses::reply_body(request, &metadata)?
             };
 
             return responses::stream_body(
@@ -613,7 +613,7 @@ fn prepare_completion(
     let mut completion = if auxiliary {
         suggestions::completion(request, metadata)?
     } else {
-        rig_backend::request(request)?
+        rig_backend::reply_completion(request, metadata)?
     };
     let short_auxiliary =
         auxiliary && completion.max_tokens == Some(suggestions::MAX_OUTPUT_TOKENS);

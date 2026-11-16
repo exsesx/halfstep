@@ -117,6 +117,49 @@ pub enum Speed {
     Fast,
 }
 
+/// How hard a model thinks before it replies.
+///
+/// Which levels a model accepts depends on the model and its connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    /// No thinking, where the model can turn it off.
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl ReasoningEffort {
+    /// Every level, lightest first.
+    pub const ALL: [Self; 7] = [
+        Self::Off,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+    ];
+
+    /// The level's name as people see it.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Minimal => "Minimal",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::XHigh => "Extra high",
+            Self::Max => "Max",
+        }
+    }
+}
+
 /// Whether replies may use the provider's own web tools.
 ///
 /// The provider runs them; Halfstep itself never requests a page.
@@ -157,6 +200,9 @@ pub struct ChatRequest {
     pub web: WebAccess,
     /// Only replies run fast; summaries and suggestions keep the standard speed.
     pub speed: Speed,
+    /// The reply's thinking effort, or `None` for the provider's default. Titles,
+    /// summaries, and suggestions never carry one.
+    pub effort: Option<ReasoningEffort>,
 }
 
 /// Provider output, requiring an explicit successful terminal event.

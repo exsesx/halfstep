@@ -147,7 +147,8 @@ mod worker;
 
 pub use backend::{
     Backend, BackendFuture, ChatRequest, ChatStream, ContextMessage, ModelSelection, Provider,
-    ProviderError, RequestPurpose, Role, Speed, StreamEvent, WebAccess, WebActivity, WebSource,
+    ProviderError, ReasoningEffort, RequestPurpose, Role, Speed, StreamEvent, WebAccess,
+    WebActivity, WebSource,
 };
 pub use failure::{
     BackendError, Diagnostic, Failure, FailureKind, JsonCategory, JsonFailure, Operation,
@@ -162,7 +163,7 @@ pub use session::{
     AcceptedInput, BYTES_PER_TOKEN, ChatError, Compaction, ContextManifest, ContextUsage,
     DEFAULT_COMPACT_AT_PERCENT, DEFAULT_CONTEXT_TOKENS, EngineConfig, EngineEvent, EngineSettings,
     ImageId, InputMode, MAX_COMPACT_AT_PERCENT, MAX_INSTRUCTIONS_BYTES, MIN_COMPACT_AT_PERCENT,
-    Message, MessageId, MessageStatus, PendingInput, Run, RunId, RunStatus, SessionId,
+    Message, MessageId, MessageStatus, ModelEffort, PendingInput, Run, RunId, RunStatus, SessionId,
     SessionSnapshot, SessionSummary, WorkingState, WorkingStateKind, context_budget_bytes,
 };
 pub use suggestion::{

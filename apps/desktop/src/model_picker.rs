@@ -11,7 +11,8 @@ use gpui_kit::{
     Anchor, AnyElement, App, Context, DismissEvent, ElementId, Entity, Focusable, IntoElement,
     ParentElement, StyleRefinement, Styled, Window, assets, div, prelude::*, px,
 };
-use halfstep_core::{ModelSelection, Provider};
+use halfstep_core::{ModelEffort, ModelSelection, Provider, ReasoningEffort};
+use halfstep_providers::ReasoningLevels;
 
 use crate::{app_assets, model_names, tooltips::tooltip, ui_kit};
 
@@ -105,6 +106,82 @@ impl FastModels {
     }
 }
 
+/// The thinking effort chosen per model and account; a model without an entry uses
+/// the provider's default. Saved in settings, never with credentials.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReasoningEfforts(pub Vec<ModelEffort>);
+
+impl ReasoningEfforts {
+    pub(crate) fn get(&self, selection: &ModelSelection) -> Option<ReasoningEffort> {
+        self.0
+            .iter()
+            .find(|entry| entry.model.same_target(selection))
+            .map(|entry| entry.effort)
+    }
+
+    /// Chooses `effort` for `selection`; `None` returns it to the provider's default.
+    pub(crate) fn set(&mut self, selection: &ModelSelection, effort: Option<ReasoningEffort>) {
+        self.0.retain(|entry| !entry.model.same_target(selection));
+        if let Some(effort) = effort {
+            self.0.push(ModelEffort {
+                model: selection.clone(),
+                effort,
+            });
+        }
+    }
+}
+
+/// The current model's effort levels and the level in effect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EffortChoice {
+    pub levels: ReasoningLevels,
+    /// The saved level when the model accepts it; `None` is the provider's default.
+    pub chosen: Option<ReasoningEffort>,
+}
+
+/// One row of the effort submenu; an `effort` of `None` is the provider's default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EffortOption {
+    pub label: String,
+    pub effort: Option<ReasoningEffort>,
+    pub checked: bool,
+}
+
+impl EffortChoice {
+    /// A saved level the model does not accept is ignored, as sending ignores it.
+    pub(crate) fn new(levels: ReasoningLevels, saved: Option<ReasoningEffort>) -> Self {
+        let chosen = saved.filter(|effort| levels.levels.contains(effort));
+
+        Self { levels, chosen }
+    }
+
+    /// The model menu's row, such as "Effort: High".
+    pub(crate) fn row_label(&self) -> String {
+        let level = self.chosen.map_or("Default", ReasoningEffort::label);
+
+        format!("Effort: {level}")
+    }
+
+    /// Default first, naming the provider's level when known, then every level.
+    pub(crate) fn options(&self) -> Vec<EffortOption> {
+        let default = EffortOption {
+            label: match self.levels.default {
+                Some(level) => format!("Default ({})", level.label()),
+                None => "Default".to_owned(),
+            },
+            effort: None,
+            checked: self.chosen.is_none(),
+        };
+        let levels = self.levels.levels.iter().map(|level| EffortOption {
+            label: level.label().to_owned(),
+            effort: Some(*level),
+            checked: self.chosen == Some(*level),
+        });
+
+        std::iter::once(default).chain(levels).collect()
+    }
+}
+
 /// The fast mode tooltip: what it gains, then, dimmed, what it costs.
 fn fast_mode_tooltip(provider: Provider) -> &'static str {
     match provider {
@@ -149,16 +226,28 @@ pub(crate) fn fast_mode_button(
 }
 
 type PickHandler = Rc<dyn Fn(ModelSelection, &mut Window, &mut App)>;
+type EffortHandler = Rc<dyn Fn(Option<ReasoningEffort>, &mut Window, &mut App)>;
 type ManageHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// What the composer's model menu rows do.
+#[derive(Clone)]
+pub(crate) struct MenuActions {
+    pub pick_model: PickHandler,
+    /// Chooses the current model's effort; `None` is the provider's default.
+    pub pick_effort: EffortHandler,
+    pub manage: ManageHandler,
+}
+
 /// Fills the composer's model menu: one labeled group per provider, the current
-/// model checked, and a way to manage the list.
+/// model checked, its effort levels when it takes one, and a way to manage the list.
 pub(crate) fn build_menu(
     mut menu: PopupMenu,
     groups: &[(Provider, Vec<ModelSelection>)],
     current: Option<&ModelSelection>,
-    on_pick: PickHandler,
-    on_manage: ManageHandler,
+    effort: Option<&EffortChoice>,
+    actions: &MenuActions,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     for (index, (provider, models)) in groups.iter().enumerate() {
         if index > 0 {
@@ -169,7 +258,7 @@ pub(crate) fn build_menu(
         for model in models {
             let checked = current.is_some_and(|current| current.same_target(model));
             let picked = model.clone();
-            let on_pick = on_pick.clone();
+            let on_pick = actions.pick_model.clone();
             menu = menu.item(
                 PopupMenuItem::new(model_names::display_name(model))
                     .checked(checked)
@@ -182,7 +271,29 @@ pub(crate) fn build_menu(
         menu = menu.item(group_label("Star models in Providers to list them here"));
     }
 
-    menu.separator().item(
+    menu = menu.separator();
+
+    if let Some(effort) = effort {
+        let options = effort.options();
+        let on_pick = actions.pick_effort.clone();
+        menu = menu.submenu(effort.row_label(), window, cx, move |mut submenu, _, _| {
+            for option in &options {
+                let picked = option.effort;
+                let on_pick = on_pick.clone();
+                submenu = submenu.item(
+                    PopupMenuItem::new(option.label.clone())
+                        .checked(option.checked)
+                        .on_click(move |_, window, cx| on_pick(picked, window, cx)),
+                );
+            }
+
+            submenu
+        });
+    }
+
+    let on_manage = actions.manage.clone();
+
+    menu.item(
         PopupMenuItem::new("Manage models…").on_click(move |_, window, cx| on_manage(window, cx)),
     )
 }
@@ -192,6 +303,7 @@ pub(crate) fn build_menu(
 fn group_label(text: &'static str) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| {
         div()
+            .debug_selector(|| "model-menu-group".to_owned())
             .pt(px(6.))
             .pb(px(2.))
             .text_xs()
@@ -340,6 +452,114 @@ mod tests {
         fast.set(&first, false);
 
         assert_eq!(fast, FastModels::default());
+    }
+
+    #[test]
+    fn an_effort_belongs_to_one_model_and_account() {
+        let mut first = model(Provider::ChatGpt, "gpt-6-luna");
+        first.account_id = Some("account-a".to_owned());
+        let mut other_account = first.clone();
+        other_account.account_id = Some("account-b".to_owned());
+        let mut renamed = first.clone();
+        renamed.display_name = Some("GPT-6 Luna".to_owned());
+        let mut efforts = ReasoningEfforts::default();
+
+        efforts.set(&first, Some(ReasoningEffort::Low));
+        efforts.set(&renamed, Some(ReasoningEffort::High));
+
+        assert_eq!(
+            efforts.get(&first),
+            Some(ReasoningEffort::High),
+            "the display name is not part of the model"
+        );
+        assert_eq!(efforts.get(&other_account), None);
+        assert_eq!(efforts.0.len(), 1, "setting twice keeps one entry");
+
+        efforts.set(&first, None);
+
+        assert_eq!(efforts, ReasoningEfforts::default());
+    }
+
+    fn opus_levels() -> ReasoningLevels {
+        ReasoningLevels {
+            levels: vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::XHigh,
+                ReasoningEffort::Max,
+            ],
+            default: Some(ReasoningEffort::Medium),
+        }
+    }
+
+    fn menu_rows(choice: &EffortChoice) -> Vec<(String, bool)> {
+        choice
+            .options()
+            .into_iter()
+            .map(|option| (option.label, option.checked))
+            .collect()
+    }
+
+    #[test]
+    fn the_effort_menu_names_the_default_and_checks_the_choice() {
+        let unchosen = EffortChoice::new(opus_levels(), None);
+
+        assert_eq!(unchosen.row_label(), "Effort: Default");
+        assert_eq!(
+            menu_rows(&unchosen),
+            [
+                ("Default (Medium)".to_owned(), true),
+                ("Low".to_owned(), false),
+                ("Medium".to_owned(), false),
+                ("High".to_owned(), false),
+                ("Extra high".to_owned(), false),
+                ("Max".to_owned(), false),
+            ]
+        );
+
+        let chosen = EffortChoice::new(opus_levels(), Some(ReasoningEffort::XHigh));
+        let checked: Vec<_> = chosen
+            .options()
+            .into_iter()
+            .filter(|option| option.checked)
+            .map(|option| option.effort)
+            .collect();
+
+        assert_eq!(chosen.row_label(), "Effort: Extra high");
+        assert_eq!(checked, [Some(ReasoningEffort::XHigh)]);
+
+        let unknown_default = EffortChoice::new(
+            ReasoningLevels {
+                levels: vec![ReasoningEffort::Off, ReasoningEffort::Low],
+                default: None,
+            },
+            None,
+        );
+
+        assert_eq!(
+            menu_rows(&unknown_default),
+            [
+                ("Default".to_owned(), true),
+                ("Off".to_owned(), false),
+                ("Low".to_owned(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_level_the_model_does_not_accept_shows_as_default() {
+        let stale = EffortChoice::new(opus_levels(), Some(ReasoningEffort::Minimal));
+
+        assert_eq!(stale.chosen, None);
+        assert_eq!(stale.row_label(), "Effort: Default");
+        assert_eq!(
+            menu_rows(&stale)
+                .into_iter()
+                .filter(|(_, checked)| *checked)
+                .collect::<Vec<_>>(),
+            [("Default (Medium)".to_owned(), true)]
+        );
     }
 
     #[test]

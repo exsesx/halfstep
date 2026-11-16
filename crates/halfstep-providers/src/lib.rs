@@ -65,6 +65,10 @@
 //!   and bundled models, adds `service_tier: "priority"` for OpenAI and ChatGPT and `speed: "fast"`
 //!   for current Claude Fable and Opus models. Only replies run fast, and different speeds do not share a
 //!   prompt cache.
+//! - A reply's thinking effort, from the levels [`reasoning_levels`] offers, goes as
+//!   Rig's reasoning option for the API providers and as `reasoning.effort` for
+//!   ChatGPT, with Off spelled `none`. A level the model no longer accepts sends
+//!   nothing, and only replies carry one.
 //! - PDFs go natively, as text and page images the model reads: an Anthropic
 //!   `document` block, or an OpenAI and ChatGPT `input_file` named `document.pdf`, so
 //!   the user's file name stays local as image names do. OpenRouter gets the file and
@@ -91,6 +95,7 @@ mod favicons;
 mod images;
 mod network;
 mod oauth;
+mod reasoning;
 mod responses;
 mod rig_backend;
 mod suggestions;
@@ -104,6 +109,7 @@ pub use context_windows::context_window;
 pub use fast_mode::supports_fast_mode;
 pub use favicons::Favicons;
 pub use oauth::PendingLogin;
+pub use reasoning::{ReasoningLevels, reasoning_levels};
 pub use suggestions::suggestion_model;
 
 use halfstep_core::{BackendError, FailureKind, Transport};

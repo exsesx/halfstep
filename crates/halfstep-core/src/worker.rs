@@ -17,10 +17,10 @@ use crate::{
     AcceptedInput, Backend, BackendError, ChatError, ChatRequest, Compaction,
     DEFAULT_CONTEXT_TOKENS, DEFAULT_TITLE, EngineConfig, EngineEvent, EngineSettings, Failure,
     FailureKind, ImageAttachment, ImageId, ImageInput, InputMode, MAX_CONTEXT_IMAGE_BYTES,
-    MAX_INSTRUCTIONS_BYTES, Message, MessageId, MessageStatus, ModelSelection, Operation,
-    PendingInput, ProviderError, RequestPurpose, Role, Run, RunId, RunStatus, SessionId,
-    SessionSnapshot, SessionSummary, Speed, StreamEvent, WebAccess, WebActivity, WebSource,
-    WorkingState, WorkingStateKind, context_budget_bytes,
+    MAX_INSTRUCTIONS_BYTES, Message, MessageId, MessageStatus, ModelEffort, ModelSelection,
+    Operation, PendingInput, ProviderError, ReasoningEffort, RequestPurpose, Role, Run, RunId,
+    RunStatus, SessionId, SessionSnapshot, SessionSummary, Speed, StreamEvent, WebAccess,
+    WebActivity, WebSource, WorkingState, WorkingStateKind, context_budget_bytes,
 };
 
 /// Bounds commands and provider deltas without blocking the UI thread.
@@ -175,6 +175,7 @@ impl ChatEngine {
                     held: HashMap::new(),
                     instructions: String::new(),
                     fast_models: Vec::new(),
+                    reasoning_efforts: Vec::new(),
                     titles: HashMap::new(),
                     unsaved: HashMap::new(),
                 };
@@ -465,7 +466,7 @@ impl ChatEngine {
     }
 
     /// Applies the app's settings from the next request; one already running keeps
-    /// its budget, tools, instructions and speed.
+    /// its budget, tools, instructions, speed and effort.
     ///
     /// # Errors
     /// Returns a too-long error, changing nothing, or a closed-worker error.
@@ -606,6 +607,8 @@ struct Worker {
     instructions: String,
     /// Models whose replies run fast. Never saved here.
     fast_models: Vec<ModelSelection>,
+    /// The thinking effort chosen per model for replies. Never saved here.
+    reasoning_efforts: Vec<ModelEffort>,
     /// At most one title request per conversation.
     titles: HashMap<SessionId, Titling>,
     /// Conversations whose latest state the store refused, written again before
@@ -787,6 +790,7 @@ impl Worker {
                         self.config.web = settings.web;
                         self.instructions = settings.instructions;
                         self.fast_models = settings.fast_models;
+                        self.reasoning_efforts = settings.reasoning_efforts;
                     });
                     respond(reply, result);
                 }
@@ -1435,6 +1439,15 @@ impl Worker {
         if fast { Speed::Fast } else { Speed::Standard }
     }
 
+    /// The thinking effort replies from `selection` ask for, or `None` for the
+    /// provider's default.
+    fn effort(&self, selection: &ModelSelection) -> Option<ReasoningEffort> {
+        self.reasoning_efforts
+            .iter()
+            .find(|chosen| chosen.model.same_target(selection))
+            .map(|chosen| chosen.effort)
+    }
+
     /// The context bytes a request for `selection` may use before summarizing.
     fn context_budget(&self, selection: &ModelSelection) -> usize {
         let window = self
@@ -1565,6 +1578,7 @@ impl Worker {
             purpose: RequestPurpose::Reply,
             web: self.config.web,
             speed: self.speed(&selection),
+            effort: self.effort(&selection),
         };
         let run = Run {
             id: run_id,
@@ -1650,6 +1664,7 @@ impl Worker {
             purpose: RequestPurpose::Summary,
             web: WebAccess::Off,
             speed: Speed::Standard,
+            effort: None,
         };
         session.compacting = true;
         self.commit(
@@ -2486,6 +2501,7 @@ mod tests {
             held: HashMap::new(),
             instructions: String::new(),
             fast_models: Vec::new(),
+            reasoning_efforts: Vec::new(),
             titles: HashMap::new(),
             unsaved: HashMap::new(),
         };
@@ -2565,6 +2581,7 @@ mod tests {
             held: HashMap::new(),
             instructions: String::new(),
             fast_models: Vec::new(),
+            reasoning_efforts: Vec::new(),
             titles: HashMap::new(),
             unsaved: HashMap::new(),
         };

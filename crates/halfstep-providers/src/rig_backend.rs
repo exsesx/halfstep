@@ -16,8 +16,8 @@ use rig_core::{
 use rig_reqwest::ReqwestClient;
 
 use crate::{
-    TokenUsage, context_windows, emit_usage, failure, fast_mode, images, responses,
-    unreachable_provider, web,
+    ModelMetadata, TokenUsage, context_windows, emit_usage, failure, fast_mode, images, reasoning,
+    responses, unreachable_provider, web,
 };
 
 pub(crate) fn request(request: &ChatRequest) -> Result<CompletionRequest, BackendError> {
@@ -81,6 +81,20 @@ pub(crate) fn request(request: &ChatRequest) -> Result<CompletionRequest, Backen
     }
 
     Ok(completion)
+}
+
+/// [`request`] with the thinking effort a reply chose, when its model accepts it.
+pub(crate) fn reply_completion(
+    request: &ChatRequest,
+    metadata: &ModelMetadata,
+) -> Result<CompletionRequest, BackendError> {
+    let completion = self::request(request)?;
+
+    let Some(effort) = reasoning::reply_reasoning(request, metadata) else {
+        return Ok(completion);
+    };
+
+    Ok(completion.reasoning(reasoning::to_rig(effort)))
 }
 
 /// Attaches the provider's own web tools to a reply when the user allowed them.
@@ -943,6 +957,95 @@ mod tests {
         input.selection.provider = Provider::Anthropic;
         input.selection.model = "claude-opus-5-5".into();
         assert!(anthropic_body(&input).get("speed").is_none());
+    }
+
+    /// `completion` as `selection`'s connection encodes it.
+    fn encoded_for(selection: &ModelSelection, completion: CompletionRequest) -> Value {
+        let model = &selection.model;
+        let encoded = match selection.provider {
+            Provider::Anthropic => anthropic::AnthropicConfig::new("test-key")
+                .completion(model)
+                .encode(completion, Mode::Streaming),
+            Provider::OpenAi => offline_openai()
+                .responses(model)
+                .wire
+                .encode(completion, Mode::Streaming),
+            Provider::OpenRouter => openrouter("test-key".into())
+                .chat(model)
+                .encode(completion, Mode::Streaming),
+            Provider::ChatGpt => unreachable!("ChatGPT has its own body"),
+        };
+
+        encoded_body(encoded.unwrap())
+    }
+
+    fn reply_body(input: &ChatRequest) -> Value {
+        let completion = reply_completion(input, &ModelMetadata::default()).unwrap();
+
+        encoded_for(&input.selection, completion)
+    }
+
+    #[test]
+    fn reply_efforts_reach_each_api_providers_request() {
+        use halfstep_core::ReasoningEffort;
+
+        let mut input = crate::responses::tests::request();
+        input.selection.provider = Provider::Anthropic;
+        input.selection.model = "claude-opus-5-5".into();
+        input.effort = Some(ReasoningEffort::High);
+        let opus = reply_body(&input);
+
+        input.selection.model = "claude-fable-5-2".into();
+        input.effort = Some(ReasoningEffort::Max);
+        let fable = reply_body(&input);
+
+        input.selection.provider = Provider::OpenAi;
+        input.selection.model = "gpt-6-astra".into();
+        input.effort = Some(ReasoningEffort::XHigh);
+        let astra = reply_body(&input);
+
+        input.selection.provider = Provider::OpenRouter;
+        input.selection.model = "openai/gpt-6.1-sol".into();
+        input.effort = Some(ReasoningEffort::Low);
+        let router = reply_body(&input);
+
+        assert_eq!(opus["output_config"]["effort"], "high");
+        assert_eq!(fable["output_config"]["effort"], "max");
+        assert_eq!(fable["thinking"]["type"], "adaptive");
+        assert_eq!(astra["reasoning"]["effort"], "xhigh");
+        assert_eq!(router["reasoning"], serde_json::json!({"effort": "low"}));
+    }
+
+    #[test]
+    fn requests_without_a_reply_effort_are_unchanged() {
+        let mut input = crate::responses::tests::request();
+
+        for (provider, model) in [
+            (Provider::Anthropic, "claude-opus-5-5"),
+            (Provider::Anthropic, "claude-fable-5-2"),
+            (Provider::OpenAi, "gpt-6-astra"),
+            (Provider::OpenRouter, "openai/gpt-6.1-sol"),
+        ] {
+            input.selection.provider = provider;
+            input.selection.model = model.into();
+            input.purpose = RequestPurpose::Reply;
+            input.effort = None;
+            let plain = encoded_for(&input.selection, request(&input).unwrap());
+
+            assert_eq!(reply_body(&input), plain, "{model}");
+
+            input.effort = Some(halfstep_core::ReasoningEffort::High);
+            for purpose in [
+                RequestPurpose::Summary,
+                RequestPurpose::Suggestion,
+                RequestPurpose::Title,
+            ] {
+                input.purpose = purpose;
+                let plain = encoded_for(&input.selection, request(&input).unwrap());
+
+                assert_eq!(reply_body(&input), plain, "{model} {purpose:?}");
+            }
+        }
     }
 
     /// A Claude stream, as server-sent events, decoded by Rig's own Anthropic wire.

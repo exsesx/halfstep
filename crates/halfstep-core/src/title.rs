@@ -104,6 +104,7 @@ pub(crate) fn title_request(
         purpose: RequestPurpose::Title,
         web: WebAccess::Off,
         speed: Speed::Standard,
+        effort: None,
     })
 }
 
