@@ -2,6 +2,26 @@
 
 Generated from [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.2.3 (2026-11-17)
+
+### Documentation
+
+- Add the thinking effort choice to 0.2.3 (dda433a)
+
+### Features
+
+- Choose a model's thinking effort from the model menu (f9dc8ad)
+
+- **desktop:** Remove Manage models from the model menu (bedf1ba)
+
+### Fixes
+
+- **desktop:** Repaint a draft attachment when the pointer hovers it (5b23821)
+
+### Maintenance
+
+- Add an install task that replaces the app in /Applications (945db41)
+
 ## 0.2.2 (2026-11-11)
 
 ### Documentation
