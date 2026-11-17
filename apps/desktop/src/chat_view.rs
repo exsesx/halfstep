@@ -621,16 +621,12 @@ impl ChatView {
         let current = self.selection.clone();
         let picker = cx.weak_entity();
         let effort_picker = cx.weak_entity();
-        let manager = cx.weak_entity();
         let actions = model_picker::MenuActions {
             pick_model: Rc::new(move |selection, _: &mut Window, cx: &mut App| {
                 let _ = picker.update(cx, |this, cx| this.pick_model(selection, cx));
             }),
             pick_effort: Rc::new(move |effort, _: &mut Window, cx: &mut App| {
                 let _ = effort_picker.update(cx, |this, cx| this.set_reasoning_effort(effort, cx));
-            }),
-            manage: Rc::new(move |_: &mut Window, cx: &mut App| {
-                let _ = manager.update(cx, |_, cx| cx.emit(ChatEvent::OpenConnections));
             }),
         };
 
@@ -4043,13 +4039,13 @@ mod alignment_tests {
 
         assert!(window_cx.debug_bounds("composer-effort-label").is_none());
 
-        // Up from the bottom: Manage models, then the Effort row. The menu sits at
-        // the window's right edge, so its submenu opens to the left, where Left
-        // enters it; Default comes first, then Low, Medium and High.
+        // The Effort row is the menu's last. The menu sits at the window's right
+        // edge, so its submenu opens to the left, where Left enters it; Default
+        // comes first, then Low, Medium and High.
         open_model_menu(&mut window_cx);
         press(
             &mut window_cx,
-            &["up", "up", "left", "down", "down", "down", "enter"],
+            &["up", "left", "down", "down", "down", "enter"],
         );
 
         let sent: Vec<_> = view.read_with(&window_cx, |chat, _| {
@@ -4076,7 +4072,7 @@ mod alignment_tests {
         );
 
         open_model_menu(&mut window_cx);
-        press(&mut window_cx, &["up", "up", "left", "enter"]);
+        press(&mut window_cx, &["up", "left", "enter"]);
 
         assert_eq!(*events.borrow(), ["effort [High]", "effort []"]);
         assert!(
@@ -4097,9 +4093,9 @@ mod alignment_tests {
 
         assert!(view.read_with(&window_cx, |chat, _| chat.effort_choice().is_none()));
 
-        // Up from the bottom: Manage models, then the model itself.
+        // The model is the menu's last row.
         open_model_menu(&mut window_cx);
-        press(&mut window_cx, &["up", "up", "enter"]);
+        press(&mut window_cx, &["up", "enter"]);
 
         assert_eq!(*events.borrow(), ["model gpt-4.1"]);
     }

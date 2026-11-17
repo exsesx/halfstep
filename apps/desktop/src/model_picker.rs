@@ -227,7 +227,6 @@ pub(crate) fn fast_mode_button(
 
 type PickHandler = Rc<dyn Fn(ModelSelection, &mut Window, &mut App)>;
 type EffortHandler = Rc<dyn Fn(Option<ReasoningEffort>, &mut Window, &mut App)>;
-type ManageHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// What the composer's model menu rows do.
 #[derive(Clone)]
@@ -235,11 +234,10 @@ pub(crate) struct MenuActions {
     pub pick_model: PickHandler,
     /// Chooses the current model's effort; `None` is the provider's default.
     pub pick_effort: EffortHandler,
-    pub manage: ManageHandler,
 }
 
 /// Fills the composer's model menu: one labeled group per provider, the current
-/// model checked, its effort levels when it takes one, and a way to manage the list.
+/// model checked, and its effort levels when it takes one.
 pub(crate) fn build_menu(
     mut menu: PopupMenu,
     groups: &[(Provider, Vec<ModelSelection>)],
@@ -271,9 +269,9 @@ pub(crate) fn build_menu(
         menu = menu.item(group_label("Star models in Providers to list them here"));
     }
 
-    menu = menu.separator();
-
     if let Some(effort) = effort {
+        menu = menu.separator();
+
         let options = effort.options();
         let on_pick = actions.pick_effort.clone();
         menu = menu.submenu(effort.row_label(), window, cx, move |mut submenu, _, _| {
@@ -291,11 +289,7 @@ pub(crate) fn build_menu(
         });
     }
 
-    let on_manage = actions.manage.clone();
-
-    menu.item(
-        PopupMenuItem::new("Manage models…").on_click(move |_, window, cx| on_manage(window, cx)),
-    )
+    menu
 }
 
 /// A provider heading with room above it, so groups read apart. Kit's menu label
