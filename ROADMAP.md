@@ -33,6 +33,8 @@ plan, not a promise. Items move between releases, and some will be dropped.
   Halfstep by shortcut, and a Quit button in Settings.
 - 0.2.2: the Ask about screen shortcut attaches the screenshot to the draft and
   sends nothing, so you can add several and write your own question.
+- 0.2.3: choose how hard a model thinks from the model menu, per model, with the
+  level shown beside the model name.
 
 ## 0.3 (next)
 
