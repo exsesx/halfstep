@@ -1,6 +1,6 @@
 # Contributing
 
-Development currently targets Apple Silicon Macs. Install Xcode and its command line tools, [rustup](https://rustup.rs/), and [mise](https://mise.jdx.dev/). The Rust version, Clippy, and rustfmt are pinned in `rust-toolchain.toml`. Run commands from the repository root.
+Development currently targets Apple Silicon Macs. Install Xcode and its command line tools, [rustup](https://rustup.rs/), and [mise](https://mise.jdx.dev/). `rust-toolchain.toml` selects the stable Rust channel with Clippy and rustfmt. Run commands from the repository root.
 
 ```sh
 mise run run
@@ -8,7 +8,7 @@ mise run check
 mise run package
 ```
 
-The first Cargo command installs the pinned Rust toolchain if needed. Changelog tasks install their pinned git-cliff version through mise without replacing a system installation. To prepare those tools ahead of time, run `mise install --include-task-tools`.
+The first Cargo command installs the stable Rust toolchain if needed. Changelog tasks install their pinned git-cliff version through mise without replacing a system installation. To prepare those tools ahead of time, run `mise install --include-task-tools`.
 
 ## Developer commands
 

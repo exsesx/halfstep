@@ -25,7 +25,7 @@ reply, and you can pick any conversation back up later.
 ## Run
 
 Development currently targets Apple Silicon with macOS 15 or later. Install Xcode
-with its command-line tools and Rust through rustup. The repository pins the Rust
+with its command-line tools and Rust through rustup. The repository uses the stable Rust
 toolchain and resolves dependencies through `Cargo.lock`.
 
 ```sh
