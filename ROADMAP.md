@@ -51,6 +51,8 @@ plan, not a promise. Items move between releases, and some will be dropped.
 Ideas we want but have not scheduled:
 
 - Retry a reply, retry with another model, and edit and resend a message.
+- Replies in several conversations at the same time, so sending in one no longer
+  stops a reply still running in another.
 - Full-text search across conversations.
 - Fork a conversation into a new one that keeps its context, instructions and
   history.
