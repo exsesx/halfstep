@@ -579,3 +579,66 @@ async fn a_run_that_cannot_be_recorded_pauses_and_resumes_once_storage_returns()
     assert_eq!(fixture.attempt().await.last_user(), "Question");
     fixture.engine.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn resuming_a_conversation_with_nothing_waiting_keeps_another_reply_running() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    let idle = fixture.create().await;
+    let busy = fixture.create().await;
+    fixture.send(busy, "Question", InputMode::Queue).await;
+    let attempt = fixture.attempt().await;
+    let journal = database.journal_kinds(idle);
+
+    fixture.engine.resume(idle).await.expect("resume");
+
+    let still = fixture.load(busy).await;
+    assert!(running(&still) && !still.paused);
+    assert_eq!(database.journal_kinds(idle), journal, "nothing journaled");
+    attempt.complete("Answer").await;
+    fixture
+        .wait_for(busy, |state| state.pending.is_empty())
+        .await;
+    fixture.engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn releasing_a_hold_while_another_conversation_replies_pauses_for_resume() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    let held = fixture.create().await;
+    let busy = fixture.create().await;
+    fixture.send(held, "Running", InputMode::Queue).await;
+    let running_attempt = fixture.attempt().await;
+    let waiting = fixture.send(held, "Waiting", InputMode::Queue).await;
+    fixture
+        .engine
+        .hold_pending(held, waiting)
+        .await
+        .expect("hold");
+    running_attempt.complete("Running answer").await;
+    fixture
+        .wait_for(held, |state| state.pending.len() == 1)
+        .await;
+    fixture.send(busy, "Question", InputMode::Queue).await;
+    let busy_attempt = fixture.attempt().await;
+
+    fixture
+        .engine
+        .release_pending(held, waiting)
+        .await
+        .expect("release");
+
+    assert!(fixture.load(held).await.paused, "Resume starts it");
+    assert!(running(&fixture.load(busy).await));
+    busy_attempt.complete("Answer").await;
+    fixture
+        .wait_for(busy, |state| state.pending.is_empty())
+        .await;
+    fixture
+        .assert_no_attempt("the other conversation waits for Resume")
+        .await;
+    fixture.engine.resume(held).await.expect("resume");
+    assert_eq!(fixture.attempt().await.last_user(), "Waiting");
+    fixture.engine.shutdown().await.expect("shutdown");
+}

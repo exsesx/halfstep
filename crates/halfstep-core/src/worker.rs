@@ -1091,6 +1091,10 @@ impl Worker {
 
         let mut session = self.load(id)?;
 
+        if session.pending.is_empty() {
+            return Ok(());
+        }
+
         if self
             .active
             .as_ref()
@@ -1507,7 +1511,11 @@ impl Worker {
     }
 
     fn try_start(&mut self, id: SessionId, batch: Batch) -> Result<(), ChatError> {
-        if self.active.is_some() {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.session.id == id)
+        {
             return Ok(());
         }
 
@@ -1539,6 +1547,13 @@ impl Worker {
             return Ok(());
         }
 
+        // Another conversation is replying, and nothing starts this one after it.
+        if self.active.is_some() {
+            session.paused = true;
+
+            return self.commit(&session, JournalEvent::Paused);
+        }
+
         // Summarizing history cannot make room for what the batch itself carries.
         let attachments = context::attachment_bytes(&session, &inputs);
 
@@ -1553,6 +1568,18 @@ impl Worker {
         }
 
         let budget = self.context_budget(&session.pending[0].selection);
+        let load = context::input_load(&session, &inputs);
+
+        if load > budget {
+            return self.block(
+                session,
+                &ChatError::InputTooLarge {
+                    bytes: load,
+                    budget,
+                },
+            );
+        }
+
         let plan = context::plan(&session, &inputs, &self.instructions);
 
         if let Some(prepared) = plan.compaction(budget) {

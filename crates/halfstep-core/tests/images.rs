@@ -771,3 +771,39 @@ async fn a_steered_batch_too_large_to_send_pauses_without_advising_a_new_convers
     assert!(requests.is_empty(), "nothing was sent");
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_pdf_too_long_for_the_model_pauses_without_advising_a_new_conversation() {
+    let database = TestDb::new();
+    let (backend, requests) = backend();
+    let engine = ChatEngine::open(&database.0, backend, &Handle::current())
+        .await
+        .unwrap();
+    let events = engine.subscribe().await.unwrap();
+    let session = engine.create_session("Long PDF".into()).await.unwrap();
+
+    engine
+        .submit_with_images(
+            session.id,
+            "Summarize this".into(),
+            InputMode::Queue,
+            selection(),
+            vec![ImageInput {
+                mime_type: PDF_MIME_TYPE.into(),
+                data: b"%PDF-1.7 long".to_vec(),
+                name: Some("long.pdf".into()),
+                pages: Some(40),
+            }],
+        )
+        .await
+        .unwrap();
+
+    let blocked = changed(&events, |snapshot| snapshot.last_error.is_some()).await;
+    assert!(blocked.paused);
+    assert_eq!(blocked.pending.len(), 1, "the input stays queued");
+    let error = blocked.last_error.unwrap();
+    assert!(error.contains("message is too large"), "{error}");
+    assert!(!error.contains("new conversation"), "{error}");
+    assert!(requests.is_empty(), "nothing was sent");
+    engine.shutdown().await.unwrap();
+}

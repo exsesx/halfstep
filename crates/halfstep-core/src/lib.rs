@@ -64,10 +64,12 @@
 //! Stop and provider failure leave the unfinished inputs queued and the conversation
 //! paused. Resume retries the same batch; when the earlier attempt left text, the
 //! request includes it with a labeled continuation note. A new input also ends the
-//! pause: with Queue the unfinished batch retries first and the new input follows,
-//! and with Steer both are answered together. Stop with nothing running and nothing
-//! waiting changes nothing, and withdrawing the last waiting input clears the pause
-//! and its error. A reply that cannot start, because its record cannot be written or
+//! pause and, with Queue or Steer, joins the unfinished batch: one run answers both,
+//! and the unfinished inputs adopt the new message's selection. Stop with nothing
+//! running and nothing waiting, or Resume with nothing waiting, changes nothing, and
+//! withdrawing the last waiting input clears the pause and its error. A queue freed
+//! by saving, removing, or releasing a held input while another conversation is
+//! replying pauses until Resume. A reply that cannot start, because its record cannot be written or
 //! a queued file is missing, pauses the queue with that failure until Resume; only
 //! storage errors are also reported as [`EngineEvent::StorageFailed`]. Only
 //! [`StreamEvent::Completed`] ends a run successfully: an error or EOF without it fails
@@ -109,6 +111,8 @@
 //! nothing partial is saved and Resume writes it again. Steering during a summary waits
 //! for it. When even summarizing everything eligible would not fit, the input stays
 //! queued and the conversation pauses with an error that suggests a new conversation.
+//! When the inputs alone would not fit, that error asks for a shorter message or a
+//! model with a larger window instead, before anything is summarized.
 //!
 //! # Storage and recovery
 //!

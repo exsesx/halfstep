@@ -379,24 +379,6 @@ pub struct ContextUsage {
     pub summarized: bool,
 }
 
-impl ContextUsage {
-    /// The fuller of the model window and the image budget, from 0.0 up to and beyond 1.0.
-    #[must_use]
-    pub fn fraction(&self) -> f32 {
-        let ratio = |used: usize, budget: usize| {
-            if budget == 0 {
-                return 0.;
-            }
-
-            // A display ratio needs no more than f32 precision.
-            used as f32 / budget as f32
-        };
-
-        ratio(self.estimated_tokens, self.window_tokens)
-            .max(ratio(self.image_bytes, self.image_budget_bytes))
-    }
-}
-
 /// Conversation picker data, without loading transcript text into the UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
@@ -555,6 +537,14 @@ pub enum ChatError {
         "attachments sent together total {bytes} bytes, over the {maximum}-byte limit for one request; send fewer or smaller files at a time"
     )]
     AttachmentsTooLarge { bytes: usize, maximum: usize },
+    /// Inputs answered together that alone exceed the model's context budget, so
+    /// neither summarizing history nor a new conversation can make them fit.
+    #[error(
+        "message is too large for the model's context limit (about {} of {} tokens); shorten it or choose a model with a larger context window",
+        .bytes / BYTES_PER_TOKEN,
+        .budget / BYTES_PER_TOKEN
+    )]
+    InputTooLarge { bytes: usize, budget: usize },
     #[error("choose a model in Providers before sending")]
     EmptyModel,
     #[error("message is not part of this conversation")]

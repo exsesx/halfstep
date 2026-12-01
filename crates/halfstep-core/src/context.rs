@@ -158,17 +158,17 @@ pub(crate) fn plan<'session>(
             .filter(|message| !message.content.trim().is_empty() || !message.images.is_empty())
     };
     // Only an attempt that left text is continued; an empty one is simply retried.
-    let resumed_partial = session.runs.iter().any(|run| {
-        run.inputs() == batch
-            && run.status != RunStatus::Complete
-            && sendable(run.assistant_id).is_some()
-    });
     // The attempt being continued gets the trailing continuation note instead.
     let resumed_run = session
         .runs
-        .last()
-        .filter(|run| resumed_partial && run.inputs() == batch)
+        .iter()
+        .rfind(|run| {
+            run.inputs() == batch
+                && run.status != RunStatus::Complete
+                && sendable(run.assistant_id).is_some()
+        })
         .map(|run| run.id);
+    let resumed_partial = resumed_run.is_some();
     let pending = session
         .pending
         .iter()
@@ -436,6 +436,17 @@ pub(crate) fn attachment_bytes(session: &SessionSnapshot, inputs: &[MessageId]) 
         .iter()
         .filter(|message| inputs.contains(&message.id))
         .map(image_bytes)
+        .fold(0usize, usize::saturating_add)
+}
+
+/// The budget load the `inputs` themselves carry, text and attachments, apart from
+/// history.
+pub(crate) fn input_load(session: &SessionSnapshot, inputs: &[MessageId]) -> usize {
+    session
+        .messages
+        .iter()
+        .filter(|message| inputs.contains(&message.id))
+        .map(|message| message.content.len().saturating_add(image_load(message)))
         .fold(0usize, usize::saturating_add)
 }
 

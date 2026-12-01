@@ -604,7 +604,7 @@ async fn context_budget_blocks_without_silently_discarding_accepted_history() {
         blocked
             .last_error
             .expect("actionable error")
-            .contains("start a new conversation, your existing history remains saved")
+            .contains("shorten it or choose a model with a larger context window")
     );
     assert!(requests.try_recv().is_err());
     engine.shutdown().await.expect("shutdown");
@@ -3121,6 +3121,49 @@ async fn a_whitespace_only_partial_is_retried_rather_than_continued() {
         vec![user("Question"), reply("Answer"), user("Next")],
         "the blank stopped reply is not replayed"
     );
+    engine.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_partial_continued_after_an_empty_retry_gets_only_the_continuation_note() {
+    let database = TestDb::new();
+    let (backend, requests) = backend();
+    let engine = ChatEngine::open(&database.0, backend, &Handle::current())
+        .await
+        .expect("open");
+    let events = engine.subscribe().await.expect("subscribe");
+    let session = engine
+        .create_session("Two retries".to_owned())
+        .await
+        .expect("create");
+    engine
+        .submit(session.id, "Question".to_owned(), InputMode::Queue, model())
+        .await
+        .expect("send");
+    let first = next_attempt(&requests).await;
+    first
+        .output
+        .send(Ok(StreamEvent::TextDelta("Useful partial".to_owned())))
+        .await
+        .expect("partial");
+    fail(&first).await;
+    wait_for(&events, |session| session.last_error.is_some()).await;
+    engine.resume(session.id).await.expect("first retry");
+    let empty = next_attempt(&requests).await;
+    fail(&empty).await;
+    wait_for(&events, |session| {
+        session.runs.len() == 2 && session.last_error.is_some()
+    })
+    .await;
+
+    engine.resume(session.id).await.expect("second retry");
+
+    let third = next_attempt(&requests).await;
+    let transcript = transcript(&third);
+    assert_eq!(transcript[..2], [user("Question"), reply("Useful partial")]);
+    assert_eq!(transcript.len(), 3);
+    assert_eq!(transcript[2].0, Role::System);
+    assert!(transcript[2].1.contains("prior attempt"));
     engine.shutdown().await.expect("shutdown");
 }
 
