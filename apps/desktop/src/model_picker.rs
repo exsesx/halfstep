@@ -51,11 +51,8 @@ impl ModelChoices {
     }
 
     /// Drops starred models that can no longer be used, for example after a sign-out.
-    pub(crate) fn retain_favorites(&mut self, keep: impl Fn(&ModelSelection) -> bool) -> bool {
-        let before = self.favorites.len();
+    pub(crate) fn retain_favorites(&mut self, keep: impl Fn(&ModelSelection) -> bool) {
         self.favorites.retain(|favorite| keep(favorite));
-
-        self.favorites.len() != before
     }
 
     /// Starred models of enabled providers, grouped in provider order. The current
@@ -416,10 +413,8 @@ mod tests {
 
         assert!(!choices.is_favorite(&second));
 
-        let changed = choices
-            .retain_favorites(|favorite| favorite.account_id.as_deref() == Some("account-b"));
+        choices.retain_favorites(|favorite| favorite.account_id.as_deref() == Some("account-b"));
 
-        assert!(changed);
         assert!(choices.favorites.is_empty());
     }
 

@@ -361,6 +361,9 @@ impl SettingsView {
         if tab == SettingsTab::Providers {
             self.connections_view
                 .update(cx, |view, cx| view.refresh(window, cx));
+        } else if self.tab == SettingsTab::Providers {
+            self.connections_view
+                .update(cx, |view, cx| view.clear_unsaved_key(window, cx));
         }
         self.tab_enter = ui_kit::EnterFrom::between(self.tab.index(), tab.index());
         self.tab = tab;

@@ -347,8 +347,11 @@ impl DiagramView {
                     Ok(image) => {
                         crate::image_preview::show_rendered(title.into(), image, window, cx)
                     }
-                    // The same SVG drew inline, so only an allocation can fail here.
-                    Err(error) => tracing::warn!(%error, "diagram preview not drawn"),
+                    // The same SVG drew inline, so only an allocation can fail here. The
+                    // error can quote the SVG, which holds reply text, so it is not logged.
+                    Err(_) => {
+                        tracing::warn!(target: "halfstep::diagnostics", "diagram preview not drawn")
+                    }
                 }
             });
         }));

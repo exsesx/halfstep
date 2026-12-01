@@ -536,6 +536,14 @@ impl ConnectionsView {
         cx.notify();
     }
 
+    /// Empties the key field once Providers is out of view, so a pasted key that was
+    /// never saved does not stay in memory. The open setup and any running save or
+    /// sign-in carry on.
+    pub(crate) fn clear_unsaved_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.key_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
     fn busy(&self) -> bool {
         self.activity.is_some()
     }

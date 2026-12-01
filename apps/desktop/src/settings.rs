@@ -132,7 +132,14 @@ pub(crate) struct Settings {
     /// Whether Halfstep's menu bar item is hidden. Off by default; the panel,
     /// global shortcuts and relaunching still open Halfstep, and Settings can quit it.
     pub hide_from_menu_bar: bool,
+    /// Keys this build does not know, such as a newer build's, kept so a save
+    /// writes them back.
+    #[serde(flatten)]
+    pub unknown: serde_json::Map<String, serde_json::Value>,
 }
+
+/// Keys earlier builds wrote that no build reads any more, so they are not kept.
+const RETIRED_KEYS: [&str; 1] = ["show_in_dock"];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -158,11 +165,20 @@ impl Default for Settings {
             hide_from_screen_sharing: true,
             standard_pointer: false,
             hide_from_menu_bar: false,
+            unknown: serde_json::Map::new(),
         }
     }
 }
 
 impl Settings {
+    fn without_retired(mut self) -> Self {
+        for key in RETIRED_KEYS {
+            self.unknown.remove(key);
+        }
+
+        self
+    }
+
     fn validate(&self) -> io::Result<()> {
         if !(MIN_OPACITY..=MAX_OPACITY).contains(&self.opacity) {
             return Err(io::Error::new(
@@ -265,7 +281,7 @@ impl SettingsStore {
             && settings.validate().is_ok()
         {
             return Ok(LoadedSettings {
-                settings,
+                settings: settings.without_retired(),
                 problem: None,
             });
         }
@@ -277,7 +293,7 @@ impl SettingsStore {
         }
 
         Ok(LoadedSettings {
-            settings: salvage(&bytes),
+            settings: salvage(&bytes).without_retired(),
             problem: Some(format!(
                 "Some settings could not be read, so their defaults are active. The original file was kept as {}.",
                 self.unreadable_path().display()
@@ -424,6 +440,7 @@ mod tests {
             hide_from_screen_sharing: false,
             standard_pointer: true,
             hide_from_menu_bar: true,
+            unknown: serde_json::Map::new(),
         };
         store.save(&settings).expect("settings save");
 
@@ -497,6 +514,33 @@ mod tests {
 
         assert_eq!(loaded.settings.opacity, 80);
         assert!(loaded.problem.is_none(), "unknown fields are not an error");
+        assert!(
+            loaded.settings.unknown.is_empty(),
+            "the retired option is not written back"
+        );
+        fs::remove_dir_all(store.file.path().parent().expect("test directory"))
+            .expect("test cleanup");
+    }
+
+    #[test]
+    fn a_save_keeps_settings_from_a_newer_build() {
+        let mut store = test_store();
+        store.save(&Settings::default()).expect("create settings");
+        fs::write(
+            store.file.path(),
+            r#"{"opacity":80,"newer_option":{"on":true}}"#,
+        )
+        .expect("write newer settings");
+
+        let mut settings = store.load().expect("newer settings load").settings;
+        settings.opacity = 90;
+        store.save(&settings).expect("save a change");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(store.file.path()).expect("read saved settings"))
+                .expect("saved settings parse");
+
+        assert_eq!(saved["opacity"], 90);
+        assert_eq!(saved["newer_option"], serde_json::json!({"on": true}));
         fs::remove_dir_all(store.file.path().parent().expect("test directory"))
             .expect("test cleanup");
     }

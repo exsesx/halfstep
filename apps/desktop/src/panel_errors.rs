@@ -4,6 +4,8 @@ use halfstep_core::MAX_INSTRUCTIONS_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PanelError {
+    /// The settings file could not be read at startup, or only in part.
+    SettingsLoad(String),
     /// Instructions over the size limit, left unsaved.
     InstructionsTooLong,
     /// A setting that could not be read or applied.
@@ -18,9 +20,10 @@ impl PanelError {
     /// Which error shows first; each rank holds one error, and a newer one replaces it.
     fn rank(&self) -> u8 {
         match self {
-            Self::InstructionsTooLong | Self::Settings(_) => 0,
-            Self::SettingsSave(_) => 1,
-            Self::Shell(_) => 2,
+            Self::SettingsLoad(_) => 0,
+            Self::InstructionsTooLong | Self::Settings(_) => 1,
+            Self::SettingsSave(_) => 2,
+            Self::Shell(_) => 3,
         }
     }
 
@@ -30,9 +33,10 @@ impl PanelError {
                 "Instructions are limited to {} KB and were not saved.",
                 MAX_INSTRUCTIONS_BYTES / 1024
             ),
-            Self::Settings(message) | Self::SettingsSave(message) | Self::Shell(message) => {
-                message.clone()
-            }
+            Self::SettingsLoad(message)
+            | Self::Settings(message)
+            | Self::SettingsSave(message)
+            | Self::Shell(message) => message.clone(),
         }
     }
 }
@@ -122,6 +126,30 @@ mod tests {
         assert_eq!(
             errors.shown(),
             Some(&PanelError::Shell("second".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_settings_error_does_not_replace_the_settings_load_problem() {
+        let mut errors = PanelErrors::default();
+
+        errors.show(PanelError::SettingsLoad(
+            "kept as settings.json.unreadable".to_owned(),
+        ));
+        errors.show(PanelError::Settings("shortcut".to_owned()));
+
+        assert_eq!(
+            errors.shown(),
+            Some(&PanelError::SettingsLoad(
+                "kept as settings.json.unreadable".to_owned()
+            ))
+        );
+
+        errors.dismiss();
+
+        assert_eq!(
+            errors.shown(),
+            Some(&PanelError::Settings("shortcut".to_owned()))
         );
     }
 

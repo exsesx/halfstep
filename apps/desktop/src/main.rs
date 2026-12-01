@@ -87,15 +87,23 @@ async fn shut_down<T>(stop: impl Future<Output = T>, connections: Connections) -
     stopped
 }
 
+/// Stops the engine with `stop`, up to [`STOP_ENGINE_FOR`]; a stalled engine
+/// reads as closed, so quitting can still offer to close without saving.
+async fn stop_engine_in_time(
+    stop: impl Future<Output = Result<(), ChatError>>,
+) -> Result<(), ChatError> {
+    let Ok(stopped) = tokio::time::timeout(STOP_ENGINE_FOR, stop).await else {
+        tracing::warn!(target: "halfstep::diagnostics", "engine stop timed out during quit");
+
+        return Err(ChatError::Closed);
+    };
+
+    stopped
+}
+
 async fn stop_for_committed_quit(stop: impl Future<Output = Result<(), ChatError>>) {
-    match tokio::time::timeout(STOP_ENGINE_FOR, stop).await {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => {
-            tracing::warn!(target: "halfstep::diagnostics", "conversation saving failed during committed quit");
-        }
-        Err(_) => {
-            tracing::warn!(target: "halfstep::diagnostics", "engine stop timed out during committed quit");
-        }
+    if stop_engine_in_time(stop).await.is_err() {
+        tracing::warn!(target: "halfstep::diagnostics", "conversation saving failed during committed quit");
     }
 }
 
@@ -247,7 +255,7 @@ struct Halfstep {
     global_shortcuts_paused: bool,
     pill_pointer: Entity<PillPointerState>,
     settings: Settings,
-    settings_store: Option<SettingsStore>,
+    settings_store: SettingsStore,
     errors: PanelErrors,
     settings_open: bool,
     /// Rechecks that the panel stayed key after opening.
@@ -266,24 +274,17 @@ impl Halfstep {
     fn new(
         connections: Connections,
         runtime: Handle,
+        mut settings_store: SettingsStore,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (settings_store, settings, settings_error) = match SettingsStore::for_user() {
-            Ok(mut store) => match store.load() {
-                Ok(loaded) => (Some(store), loaded.settings, loaded.problem),
-                Err(error) => (
-                    Some(store),
-                    Settings::default(),
-                    Some(format!(
-                        "Could not read settings: {error}. Defaults are active until you quit."
-                    )),
-                ),
-            },
+        let (settings, settings_error) = match settings_store.load() {
+            Ok(loaded) => (loaded.settings, loaded.problem),
             Err(error) => (
-                None,
                 Settings::default(),
-                Some(format!("Settings unavailable: {error}")),
+                Some(format!(
+                    "Could not read settings: {error}. Defaults are active until you quit."
+                )),
             ),
         };
         cx.set_global(UiMetrics {
@@ -294,7 +295,7 @@ impl Halfstep {
         appearance::apply(settings.appearance, window, cx);
         let chat = cx.new(|cx| {
             ChatView::new(
-                settings_store.as_ref().map(SettingsStore::history_path),
+                Some(settings_store.history_path()),
                 connections.clone(),
                 runtime.clone(),
                 &settings,
@@ -311,9 +312,7 @@ impl Halfstep {
                     favorites: settings.favorite_models.clone(),
                     disabled: settings.disabled_providers.clone(),
                 },
-                settings_store
-                    .as_ref()
-                    .map(|store| CatalogCache::new(store.catalog_cache_path())),
+                Some(CatalogCache::new(settings_store.catalog_cache_path())),
                 window,
                 cx,
             )
@@ -375,8 +374,7 @@ impl Halfstep {
         .detach();
         cx.on_app_quit(|this, cx| {
             this.commit_instructions(cx);
-            if let Some(Err(_)) = this.settings_store.as_ref().and_then(SettingsStore::write_queued)
-            {
+            if let Some(Err(_)) = this.settings_store.write_queued() {
                 tracing::warn!(target: "halfstep::diagnostics", "settings saving failed during quit");
             }
             this.connections_view.read(cx).write_queued_catalogs();
@@ -395,7 +393,7 @@ impl Halfstep {
             async {}
         })
         .detach();
-        let data_dir = settings_store.as_ref().and_then(SettingsStore::data_dir);
+        let data_dir = settings_store.data_dir();
         let settings_view = cx
             .new(|cx| SettingsView::new(&settings, connections_view.clone(), data_dir, window, cx));
         cx.subscribe_in(&settings_view, window, |this, _, event, window, cx| {
@@ -404,7 +402,7 @@ impl Halfstep {
         .detach();
         let mut errors = PanelErrors::default();
         if let Some(problem) = settings_error {
-            errors.show(PanelError::Settings(problem));
+            errors.show(PanelError::SettingsLoad(problem));
         }
         if let Err(error) =
             halfstep_macos::configure_panel(window, f64::from(settings.opacity) / 100.)
@@ -619,6 +617,8 @@ impl Halfstep {
     /// a capture was not done.
     fn show_capture_problem(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
+        self.connections_view
+            .update(cx, |view, cx| view.clear_unsaved_key(window, cx));
         if !self.expand(window, cx) {
             return;
         }
@@ -1114,14 +1114,7 @@ impl Halfstep {
         }
 
         self.show_settings(cx);
-        let Some(store) = self.settings_store.clone() else {
-            self.errors.show(PanelError::SettingsSave(
-                "Settings cannot be saved because the home directory is unavailable.".to_owned(),
-            ));
-            cx.notify();
-
-            return;
-        };
+        let store = self.settings_store.clone();
         if let Err(error) = store.queue(&self.settings) {
             self.errors.show(PanelError::SettingsSave(unsaved(&error)));
             cx.notify();
@@ -1167,6 +1160,8 @@ impl Halfstep {
     /// stops it.
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
+        self.connections_view
+            .update(cx, |view, cx| view.clear_unsaved_key(window, cx));
         self.chat
             .update(cx, |chat, cx| chat.focus_input(window, cx));
         cx.notify();
@@ -1217,10 +1212,9 @@ impl Halfstep {
         self.quit_task = Some(cx.spawn_in(window, async move |view, cx| {
             // Settings first, while a failure can still keep Halfstep open; the
             // quit hook retries them when quitting without saving.
-            let settings_saved = match settings {
-                Some(store) => cx.background_spawn(async move { store.write_queued() }).await,
-                None => None,
-            };
+            let settings_saved = cx
+                .background_spawn(async move { settings.write_queued() })
+                .await;
             if !discard && let Some(Err(error)) = settings_saved {
                 let _ = view.update_in(cx, |this, window, cx| {
                     this.quitting = false;
@@ -1237,7 +1231,7 @@ impl Halfstep {
                 return;
             }
             let result = runtime
-                .spawn(shut_down(stop, connections))
+                .spawn(shut_down(stop_engine_in_time(stop), connections))
                 .await
                 .unwrap_or(Err(ChatError::Closed));
             let _ = view.update_in(cx, |this, window, cx| match result {
@@ -1277,7 +1271,7 @@ impl Halfstep {
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        // Settings names itself; otherwise the conversation's title, back button and
+        // Settings names itself; otherwise the conversation's title and
         // buttons share the row, so there is one bar instead of two.
         let chat = (!self.settings_open).then(|| self.chat.update(cx, |chat, cx| chat.header(cx)));
         // Settings' way back sits where the Settings button was, so a second click
@@ -1305,7 +1299,6 @@ impl Halfstep {
         match chat {
             Some(chat) => panel_header_with(
                 Some(chat.title),
-                chat.back,
                 Some(chat.actions),
                 [primary_action, collapse_action],
                 cx,
@@ -1379,21 +1372,13 @@ fn out_of_space(error: &std::io::Error) -> bool {
 }
 
 fn panel_header(title: Option<&'static str>, actions: [AnyElement; 2], cx: &App) -> AnyElement {
-    panel_header_with(
-        title.map(gpui_kit::SharedString::from),
-        None,
-        None,
-        actions,
-        cx,
-    )
+    panel_header_with(title.map(gpui_kit::SharedString::from), None, actions, cx)
 }
 
 /// The panel's header row: the logo and a title, which drag the window, then
-/// `chat_actions` and the window's own two buttons at the trailing end. `back`
-/// sits between the logo and the title.
+/// `chat_actions` and the window's own two buttons at the trailing end.
 fn panel_header_with(
     title: Option<gpui_kit::SharedString>,
-    back: Option<AnyElement>,
     chat_actions: Option<AnyElement>,
     actions: [AnyElement; 2],
     cx: &App,
@@ -1441,7 +1426,6 @@ fn panel_header_with(
                                 .flex_shrink_0(),
                         ),
                 )
-                .children(back)
                 // Fills the rest of the leading side, so the empty space drags too.
                 .child(
                     div()
@@ -1806,6 +1790,15 @@ fn main() {
             return;
         }
     };
+    // Fails only without HOME, which the instance lock above already needs.
+    let Ok(settings_store) = SettingsStore::for_user() else {
+        tracing::error!(target: "halfstep::diagnostics", "settings location unavailable");
+        halfstep_macos::show_startup_error(
+            "Halfstep could not access its application data. Check that your home folder is available and writable, then try again.",
+        );
+
+        return;
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1909,7 +1902,15 @@ fn main() {
 
                     false
                 });
-                cx.new(|cx| Halfstep::new(connections.clone(), runtime_handle.clone(), window, cx))
+                cx.new(|cx| {
+                    Halfstep::new(
+                        connections.clone(),
+                        runtime_handle.clone(),
+                        settings_store,
+                        window,
+                        cx,
+                    )
+                })
             },
         );
 
@@ -1968,6 +1969,17 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(6), stop)
             .await
             .expect("committed quit must stop waiting after five seconds");
+    }
+
+    #[tokio::test]
+    async fn quit_reports_a_stalled_engine_as_a_failed_save() {
+        let stop = super::stop_engine_in_time(std::future::pending());
+
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(6), stop)
+            .await
+            .expect("quit must stop waiting after five seconds");
+
+        assert!(matches!(stopped, Err(halfstep_core::ChatError::Closed)));
     }
 
     #[tokio::test]

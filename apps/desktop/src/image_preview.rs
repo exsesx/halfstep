@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::Arc,
+};
 
 use gpui_kit::component::{
     ActiveTheme, Disableable, Sizable, WindowExt,
@@ -408,7 +411,9 @@ impl ImagePreview {
 
     /// Shows page `number` with its number once drawn, unless a later request moved
     /// on. A page that could not be drawn leaves the shown page in place, and asking
-    /// for it again retries.
+    /// for it again retries. A page drawn twice, when the reader came back to it
+    /// before its first drawing finished, keeps the first image, which may be on
+    /// screen already.
     fn page_drawn(
         &mut self,
         number: usize,
@@ -418,8 +423,13 @@ impl ImagePreview {
         let Some(pdf) = self.pdf.as_mut() else {
             return;
         };
-        if let Some(drawn) = &page {
-            pdf.drawn.insert(number, drawn.clone());
+        if let Some(drawn) = page {
+            match pdf.drawn.entry(number) {
+                Entry::Occupied(_) => release(vec![drawn.0], cx),
+                Entry::Vacant(slot) => {
+                    slot.insert(drawn);
+                }
+            }
         }
         let requested = pdf.requested;
         let far = pdf
@@ -438,7 +448,7 @@ impl ImagePreview {
             return;
         }
 
-        match page {
+        match pdf.drawn.get(&number).cloned() {
             Some((image, image_size)) => {
                 pdf.shown = number;
                 self.show_page(image.into(), image_size);
@@ -1057,6 +1067,26 @@ mod tests {
                 kept,
                 [2, 9],
                 "pages far from the new one are dropped, except the one on screen until now"
+            );
+        });
+
+        let first = page();
+        let twice = update(&mut cx, &|viewer, cx| {
+            viewer.pdf.as_mut().expect("a PDF").requested = 8;
+            viewer.page_drawn(8, Some((first.clone(), page_size)), cx);
+            viewer.page_drawn(8, drawn(), cx);
+        });
+        assert_eq!(twice, (8, 8));
+        viewer.read_with(&cx, |viewer, _| {
+            let (kept, _) = &viewer.pdf.as_ref().expect("a PDF").drawn[&8];
+
+            assert!(
+                Arc::ptr_eq(kept, &first),
+                "a page drawn twice keeps its first image"
+            );
+            assert!(
+                matches!(&viewer.image, ImageSource::Render(shown) if Arc::ptr_eq(shown, &first)),
+                "the kept image is the one shown"
             );
         });
     }
