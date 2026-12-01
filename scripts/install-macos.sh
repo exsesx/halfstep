@@ -26,6 +26,11 @@ is_running() {
     [ "$(/usr/bin/osascript -e "application id \"$bundle_id\" is running")" = true ]
 }
 
+# Copy beside the target first so a failed copy leaves the installed app intact.
+rm -rf "$staging"
+/usr/bin/ditto "$source_bundle" "$staging"
+/usr/bin/codesign --verify --strict "$staging"
+
 # A running copy keeps executing the old binary after its bundle is replaced.
 was_running=0
 if is_running; then
@@ -43,11 +48,6 @@ if is_running; then
         sleep 0.2
     done
 fi
-
-# Copy beside the target first so a failed copy leaves the installed app intact.
-rm -rf "$staging"
-/usr/bin/ditto "$source_bundle" "$staging"
-/usr/bin/codesign --verify --strict "$staging"
 
 rm -rf "$target"
 mv "$staging" "$target"

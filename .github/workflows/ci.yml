@@ -64,7 +64,7 @@ jobs:
 
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
             package=false
-            if ! git --no-pager diff --quiet "$PR_BASE_SHA...$PR_HEAD_SHA" -- scripts/ packaging/ .github/workflows/ci.yml; then
+            if ! git --no-pager diff --quiet "$PR_BASE_SHA...$PR_HEAD_SHA" -- scripts/ packaging/ .github/workflows/ci.yml LICENSE THIRD_PARTY_NOTICES.md mise.toml Cargo.toml; then
               package=true
             fi
           fi

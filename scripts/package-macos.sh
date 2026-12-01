@@ -23,10 +23,16 @@ fi
 metadata=$(cargo metadata --locked --format-version 1 --no-deps)
 target_dir=$(printf '%s' "$metadata" | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 
+notary_profile=${HALFSTEP_NOTARY_PROFILE:-}
 # Keychain and privacy grants follow the designated requirement. Prefer a stable
 # certificate; ad-hoc signatures identify a different app after every rebuild.
 signing_identity=${HALFSTEP_CODESIGN_IDENTITY:-}
 if [ -z "$signing_identity" ]; then
+    if [ -n "$notary_profile" ]; then
+        printf '%s\n' 'Notarization requires a Developer ID Application identity; set HALFSTEP_CODESIGN_IDENTITY.' >&2
+        exit 1
+    fi
+
     identity_listing=$(/usr/bin/security find-identity -v -p codesigning)
     development_identities=$(printf '%s\n' "$identity_listing" |
         awk '/"Apple Development: / { print $2 }' | sort -u)
@@ -35,7 +41,6 @@ if [ -z "$signing_identity" ]; then
         *) signing_identity=- ;;
     esac
 fi
-notary_profile=${HALFSTEP_NOTARY_PROFILE:-}
 if [ "$signing_identity" = - ]; then
     if [ "${HALFSTEP_REQUIRE_SIGNING_IDENTITY:-0}" != 0 ] || [ -n "$notary_profile" ]; then
         printf '%s\n' 'A certificate signing identity is required; set HALFSTEP_CODESIGN_IDENTITY.' >&2
@@ -88,8 +93,10 @@ fi
 cargo build --locked --release --target aarch64-apple-darwin -p halfstep
 
 bundle=dist/Halfstep.app
-# Start clean so files from an earlier build are never signed into the bundle.
+# Start clean so files from an earlier build are never signed into the bundle,
+# and a failed run leaves no earlier zip that looks current.
 rm -rf "$bundle"
+rm -f dist/Halfstep-macos-arm64.zip
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$target_dir/aarch64-apple-darwin/release/halfstep" "$bundle/Contents/MacOS/halfstep"
 cp packaging/macos/Info.plist "$bundle/Contents/Info.plist"
@@ -113,7 +120,13 @@ icon_info="$target_dir/halfstep-icon-info.plist"
 if [ "$signing_identity" = - ]; then
     /usr/bin/codesign --force --sign - "$bundle"
 else
-    /usr/bin/codesign --force --sign "$signing_identity" --options runtime --timestamp \
+    # A secure timestamp needs the network, and only notarization requires one.
+    timestamp=--timestamp=none
+    if [ -n "$notary_profile" ]; then
+        timestamp=--timestamp
+    fi
+
+    /usr/bin/codesign --force --sign "$signing_identity" --options runtime "$timestamp" \
         --entitlements packaging/macos/Halfstep.entitlements.plist "$bundle"
 fi
 /usr/bin/codesign --verify --strict "$bundle"
