@@ -56,9 +56,9 @@
 //!
 //! # Screen capture
 //!
-//! [`capture_main_display`] runs only from the composer's capture button, and
-//! [`capture_display`] with [`display_under_pointer`] only from the Ask about screen
-//! shortcut. Each takes one ScreenCaptureKit image, excludes Halfstep's own windows
+//! [`capture_display`] runs only from the composer's capture button, with
+//! [`display_of_window`], and from the Ask about screen shortcut, with
+//! [`display_under_pointer`]. Each capture takes one ScreenCaptureKit image, excludes Halfstep's own windows
 //! with an `SCContentFilter`, and returns owned JPEG bytes: at most 2576 pixels on the
 //! long edge, sRGB, quality 0.85, and 5 MiB. Nothing is written to disk or sent
 //! anywhere, no `SCStream` starts, no audio is captured, and an unpolled future makes
@@ -109,8 +109,7 @@ mod shell;
 mod system;
 
 pub use capture::{
-    CaptureError, CaptureMetadata, CapturedImage, capture_display, capture_main_display,
-    display_under_pointer,
+    CaptureError, CaptureMetadata, CapturedImage, capture_display, display_under_pointer,
 };
 
 #[cfg(target_os = "macos")]

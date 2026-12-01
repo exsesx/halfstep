@@ -1,4 +1,4 @@
-use std::{error::Error, fmt, time::SystemTime};
+use std::{error::Error, fmt};
 
 /// Metadata describing one completed screenshot and its encoded dimensions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -10,10 +10,6 @@ pub struct CaptureMetadata {
     pub height: usize,
     /// Core Graphics identifier of the display this capture shows.
     pub display_id: u32,
-    /// Local time when ScreenCaptureKit delivered the image, not its presentation timestamp.
-    pub captured_at: SystemTime,
-    /// Process excluded by the application filter, including all of its windows.
-    pub excluded_application_pid: u32,
 }
 
 /// One display screenshot, encoded in memory with Halfstep's windows excluded.
@@ -102,7 +98,8 @@ impl fmt::Display for CaptureError {
 
 impl Error for CaptureError {}
 
-/// Captures the main display once after an explicit user action and returns an owned JPEG.
+/// Captures the display with this Core Graphics identifier once after an explicit
+/// user action and returns an owned JPEG.
 ///
 /// Polling this future may trigger the macOS Screen Recording consent dialog. Call it
 /// only from a user-requested capture action. All windows owned by this process are
@@ -119,26 +116,8 @@ impl Error for CaptureError {}
 ///
 /// Returns a typed error for denied permission, unavailable display or application,
 /// missing native output, failed encoding, oversized output, unsupported platforms,
-/// or other ScreenCaptureKit failures.
-pub async fn capture_main_display() -> Result<CapturedImage, CaptureError> {
-    #[cfg(target_os = "macos")]
-    {
-        crate::screen_capture::capture_main_display().await
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        Err(CaptureError::UnsupportedPlatform)
-    }
-}
-
-/// Captures the display with this Core Graphics identifier once, like
-/// [`capture_main_display`], with the same limits, exclusions, and consent rules.
-///
-/// # Errors
-///
-/// Returns the same typed errors as [`capture_main_display`];
-/// [`CaptureError::DisplayUnavailable`] means the display is not connected.
+/// or other ScreenCaptureKit failures; [`CaptureError::DisplayUnavailable`] means the
+/// display is not connected.
 pub async fn capture_display(display_id: u32) -> Result<CapturedImage, CaptureError> {
     #[cfg(target_os = "macos")]
     {

@@ -1,4 +1,4 @@
-use std::{process, time::SystemTime};
+use std::process;
 
 use async_channel::Sender;
 use block2::RcBlock;
@@ -27,10 +27,6 @@ const MAX_JPEG_BYTES: usize = 5 * 1024 * 1024;
 const JPEG_QUALITY: f64 = 0.85;
 
 type CaptureResult = Result<CapturedImage, CaptureError>;
-
-pub(crate) async fn capture_main_display() -> CaptureResult {
-    capture_display(graphics::CGMainDisplayID()).await
-}
 
 pub(crate) async fn capture_display(display_id: u32) -> CaptureResult {
     let (sender, receiver) = async_channel::bounded(1);
@@ -189,7 +185,7 @@ fn capture_content(
             // SAFETY: ScreenCaptureKit owns these nullable objects throughout this
             // callback. Encoding finishes synchronously before its owned bytes leave it.
             let (image, error) = unsafe { (image.as_ref(), error.as_ref()) };
-            let result = capture_result(image, error, display_id, process_id);
+            let result = capture_result(image, error, display_id);
             let _ = sender.try_send(result);
         });
     });
@@ -211,14 +207,12 @@ fn capture_result(
     image: Option<&CGImage>,
     error: Option<&NSError>,
     display_id: u32,
-    process_id: u32,
 ) -> CaptureResult {
     if let Some(error) = error {
         return Err(native_error(error));
     }
 
     let image = image.ok_or(CaptureError::MissingContent)?;
-    let captured_at = SystemTime::now();
     let (image, width, height) = resized_image(image)?;
     let jpeg = encode_jpeg(&image)?;
 
@@ -227,8 +221,6 @@ fn capture_result(
             width,
             height,
             display_id,
-            captured_at,
-            excluded_application_pid: process_id,
         },
         jpeg,
     })
@@ -357,7 +349,7 @@ mod tests {
     fn encoded_capture_is_a_decodable_bounded_jpeg_with_preserved_image_content() {
         let original = synthetic_image(4096, 1024);
 
-        let captured = capture_result(Some(&original), None, 7, 42).expect("encoded capture");
+        let captured = capture_result(Some(&original), None, 7).expect("encoded capture");
         let data = CFData::from_bytes(&captured.jpeg);
         // SAFETY: The input is immutable owned data and no options are supplied.
         let source = unsafe { CGImageSource::with_data(&data, None) }.expect("JPEG source");
@@ -376,7 +368,6 @@ mod tests {
         assert_eq!(captured.metadata.width, 2576);
         assert_eq!(captured.metadata.height, 644);
         assert_eq!(captured.metadata.display_id, 7);
-        assert_eq!(captured.metadata.excluded_application_pid, 42);
         assert!(captured.jpeg.len() <= MAX_JPEG_BYTES);
         assert!(captured.jpeg.starts_with(&[0xff, 0xd8, 0xff]));
 
@@ -408,7 +399,7 @@ mod tests {
         );
 
         let original = synthetic_image(64, 32);
-        let captured = capture_result(Some(&original), None, 7, 42).expect("small capture");
+        let captured = capture_result(Some(&original), None, 7).expect("small capture");
 
         assert_eq!(
             (captured.metadata.width, captured.metadata.height),
@@ -445,7 +436,7 @@ mod tests {
         };
 
         assert_eq!(
-            capture_result(None, Some(&denied), 1, 42),
+            capture_result(None, Some(&denied), 1),
             Err(CaptureError::PermissionDenied)
         );
 
@@ -455,13 +446,13 @@ mod tests {
             NSError::errorWithDomain_code_userInfo(&domain, SCStreamErrorCode::UserDeclined.0, None)
         };
 
-        let result = capture_result(None, Some(&error), 1, 42);
+        let result = capture_result(None, Some(&error), 1);
 
         assert!(
             matches!(result, Err(CaptureError::Native { domain, code: -3801, .. }) if domain == "test.other-domain")
         );
         assert_eq!(
-            capture_result(None, None, 1, 42),
+            capture_result(None, None, 1),
             Err(CaptureError::MissingContent)
         );
     }
@@ -490,7 +481,7 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
 
         // Constructing and dropping the unpolled future performs no native calls.
-        assert_send(crate::capture_main_display());
+        assert_send(crate::capture_display(1));
         assert_send_sync::<CapturedImage>();
         assert_send_sync::<CaptureMetadata>();
         assert_send_sync::<CaptureError>();
