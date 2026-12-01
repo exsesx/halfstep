@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use gpui_kit::{AppContext as _, ClipboardItem, Context, SharedString, Window};
-use halfstep_core::{Role, SessionSnapshot};
+use halfstep_core::{Role, SessionSnapshot, split_message};
 
 use super::{ChatView, in_transcript, timestamps};
 use crate::files::write_replacing;
@@ -53,14 +53,37 @@ pub(super) fn markdown(session: &SessionSnapshot, clock_24h: bool) -> String {
                 halfstep_macos::local_time(message.created_at_ms),
                 clock_24h,
             );
-            let images = halfstep_core::describe_attachments(&message.images)
-                .map(|attached| format!("\n\n_{attached} attached_"))
-                .unwrap_or_default();
+            let parts = split_message(&message.content);
+            let mut body = parts
+                .attachments
+                .iter()
+                .map(|attachment| {
+                    // Longer than any backtick run inside, so the text cannot close it.
+                    let longest = attachment
+                        .text
+                        .split(|c| c != '`')
+                        .map(str::len)
+                        .max()
+                        .unwrap_or(0);
+                    let fence = "`".repeat(longest.max(2) + 1);
 
-            format!(
-                "**{author}** · {at}\n\n{}{images}",
-                message.content.trim_end()
-            )
+                    format!(
+                        "_{} attached_\n\n{fence}\n{}\n{fence}",
+                        attachment.name,
+                        attachment.text.trim_end()
+                    )
+                })
+                .collect::<Vec<_>>();
+            let typed = parts.typed.trim_end();
+            if !typed.is_empty() {
+                body.push(typed.to_owned());
+            }
+            body.extend(
+                halfstep_core::describe_attachments(&message.images)
+                    .map(|attached| format!("_{attached} attached_")),
+            );
+
+            format!("**{author}** · {at}\n\n{}", body.join("\n\n"))
         })
         .collect::<Vec<_>>();
 
@@ -294,6 +317,33 @@ mod tests {
         assert!(text.starts_with("# Glossary\n\n**You** · "));
         assert!(text.contains("What is SGML?\n\n---\n\n**Halfstep** · "));
         assert!(text.ends_with("A **markup** language.\n"));
+    }
+
+    #[test]
+    fn markdown_fences_attached_text_ahead_of_what_was_typed() {
+        let content = halfstep_core::compose_message(
+            [("notes.md", "# Notes\n\n```sh\nls\n```\n")],
+            "Sum it up",
+        );
+        let session: SessionSnapshot = crate::test_support::snapshot(serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000001",
+            "title": "Notes",
+            "messages": [{
+                "id": "00000000-0000-0000-0000-000000000002",
+                "role": "User",
+                "content": content,
+                "status": "Complete",
+                "created_at_ms": 0,
+                "run_id": null
+            }],
+        }));
+
+        let text = markdown(&session, true);
+
+        assert!(!text.contains("<attachment"), "no internal framing: {text}");
+        assert!(text.ends_with(
+            "_notes.md attached_\n\n````\n# Notes\n\n```sh\nls\n```\n````\n\nSum it up\n"
+        ));
     }
 
     #[test]

@@ -88,7 +88,6 @@ const CAPTURE_STUCK_AFTER: Duration = Duration::from_secs(5);
 /// What the conversation puts in the panel header; see [`ChatView::header`].
 pub(crate) struct ChatHeader {
     pub title: SharedString,
-    pub back: Option<AnyElement>,
     pub actions: AnyElement,
 }
 
@@ -677,6 +676,13 @@ impl ChatView {
                 self.sessions.retain(|session| session.id != id);
                 self.forget_chat_context(id);
                 if self
+                    .replying
+                    .as_ref()
+                    .is_some_and(|(replying, _)| *replying == id)
+                {
+                    self.replying = None;
+                }
+                if self
                     .snapshot
                     .as_ref()
                     .is_some_and(|current| current.id == id)
@@ -779,7 +785,16 @@ impl ChatView {
                     });
                 }
                 if view.id != message.id || view.content == message.content {
+                    let settled = view.revealing && !paces(message) && view.id == message.id;
                     view.revealing &= paces(message);
+                    // Everything was shown while more was expected, which held back
+                    // an unfinished citation group or treated a lone backtick as code.
+                    if settled {
+                        view.show(&message.content, false, cx);
+                        self.scroller.update(cx, |scroller, cx| {
+                            scroller.remeasure_items(index..index + 1, cx)
+                        });
+                    }
                     continue;
                 }
 
@@ -1354,7 +1369,7 @@ impl ChatView {
         if self.busy {
             return;
         }
-        self.cancel_queued_edit(cx);
+        self.leave_queued_edit(window, cx);
         if self.open_conversation_is_new(cx) {
             self.back_to_conversation(window, cx);
 
@@ -1388,7 +1403,7 @@ impl ChatView {
         if self.busy {
             return;
         }
-        self.cancel_queued_edit(cx);
+        self.leave_queued_edit(window, cx);
         self.busy = true;
         // A reply keeps running in the conversation left behind; only sending here
         // pauses it.
@@ -1649,7 +1664,7 @@ impl ChatView {
                                 if in_context {
                                     this.back_to_conversation(window, cx);
                                 } else {
-                                    this.cancel_queued_edit(cx);
+                                    this.leave_queued_edit(window, cx);
                                     this.open_context(window, cx);
                                 }
                             },
@@ -1671,7 +1686,6 @@ impl ChatView {
 
         ChatHeader {
             title: SharedString::from(title.to_owned()),
-            back: None,
             actions,
         }
     }
@@ -2927,8 +2941,6 @@ impl Render for ChatView {
     }
 }
 
-/// How long a brief message stays: long enough to read one word, and about
-/// 15 characters a second for longer text, up to 8 seconds.
 /// A shimmering status line in a message, such as "Thinking…" or a web search.
 fn status_marker(
     index: usize,
@@ -2978,6 +2990,8 @@ fn day_rule(index: usize, label: String, metrics: UiMetrics, cx: &App) -> impl I
         .child(rule())
 }
 
+/// How long a brief message stays: long enough to read one word, and about
+/// 15 characters a second for longer text, up to 8 seconds.
 fn reading_time(text: &str) -> Duration {
     let characters = text.chars().count() as u64;
 
@@ -3333,8 +3347,8 @@ fn compact_count(count: usize) -> String {
 
     match count {
         0..1_000 => count.to_string(),
-        1_000..1_000_000 => format!("{}K", count.div_ceil(1_000)),
-        _ => scaled(count, 1_000_000, "M"),
+        1_000..=999_000 => format!("{}K", count.div_ceil(1_000)),
+        _ => scaled(count.max(1_000_000), 1_000_000, "M"),
     }
 }
 
@@ -4168,6 +4182,8 @@ mod alignment_tests {
         assert_eq!(counted(2, "message", "messages"), "2 messages");
         assert_eq!(compact_count(850), "850");
         assert_eq!(compact_count(42_100), "43K");
+        assert_eq!(compact_count(999_000), "999K");
+        assert_eq!(compact_count(999_001), "1M", "never 1000K");
         assert_eq!(compact_count(1_000_000), "1M");
         assert_eq!(compact_count(1_050_000), "1.05M");
         assert_eq!(compact_count(1_500_000), "1.5M");
@@ -4421,6 +4437,168 @@ mod alignment_tests {
     }
 
     #[gpui::test]
+    fn opening_conversations_keeps_a_changed_queued_edit(cx: &mut TestAppContext) {
+        let (mut window_cx, view) = open_queue_fixture(cx);
+        let third = view.read_with(&window_cx, |chat, _| {
+            chat.snapshot.as_ref().expect("fixture session").messages[2].id
+        });
+
+        window_cx.update(|window, cx| {
+            view.update(cx, |chat, cx| {
+                chat.begin_queued_edit(third, window, cx);
+                let input = chat.queued_edit.as_ref().expect("editing").input.clone();
+                input.update(cx, |input, cx| input.set_value("Changed", window, cx));
+                chat.show_history(window, cx);
+            })
+        });
+
+        assert!(
+            view.read_with(&window_cx, |chat, _| chat.queued_edit.is_some()),
+            "Cmd-Y saves the changed text instead of dropping it"
+        );
+    }
+
+    #[gpui::test]
+    fn deleting_the_replying_conversation_forgets_its_reply(cx: &mut TestAppContext) {
+        let (window_cx, view) = open_queue_fixture(cx);
+        let here = view.read_with(&window_cx, |chat, _| {
+            chat.snapshot.as_ref().expect("fixture session").id
+        });
+        let deleted: SessionId =
+            serde_json::from_value(serde_json::json!("00000000-0000-0000-0000-0000000000ff"))
+                .expect("session id");
+
+        view.update(&mut window_cx.clone(), |chat, cx| {
+            chat.replying = Some((deleted, "Trip plans".to_owned()));
+            chat.handle_event(EngineEvent::SessionDeleted(deleted), cx);
+        });
+
+        assert_eq!(
+            view.read_with(&window_cx, |chat, _| chat.reply_paused_by(here)),
+            None,
+            "no notice about a conversation that is gone"
+        );
+    }
+
+    /// Answers every request with "Hi." at once.
+    struct HiBackend;
+
+    impl halfstep_core::Backend for HiBackend {
+        fn stream(&self, _: halfstep_core::ChatRequest) -> halfstep_core::BackendFuture<'_> {
+            Box::pin(async {
+                let (events, stream) = async_channel::unbounded();
+                let _ = events.try_send(Ok(halfstep_core::StreamEvent::TextDelta("Hi.".into())));
+                let _ = events.try_send(Ok(halfstep_core::StreamEvent::Completed {
+                    finish_reason: None,
+                }));
+
+                Ok(Box::pin(stream) as halfstep_core::ChatStream)
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn sends_switches_and_deletes_through_a_real_engine(cx: &mut TestAppContext) {
+        // The engine wakes the view from its own threads.
+        cx.executor().allow_parking();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let database =
+            std::env::temp_dir().join(format!("halfstep-chat-view-{}.sqlite", std::process::id()));
+        let engine = runtime
+            .block_on(ChatEngine::open(
+                &database,
+                Arc::new(HiBackend),
+                runtime.handle(),
+            ))
+            .expect("open engine");
+        let first = runtime
+            .block_on(engine.create_session("First".to_owned()))
+            .expect("first conversation");
+        let first_id = first.id;
+        let events = runtime.block_on(engine.subscribe()).expect("events");
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(UiMetrics::default());
+        });
+        let (window, view) = cx.update(|cx| {
+            let engine = engine.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut chat = fixture_with(first, window, cx);
+                    chat.engine = Some(engine);
+                    chat.events_task = Some(cx.spawn(async move |view, cx| {
+                        while let Ok(event) = events.recv().await {
+                            let _ = view.update(cx, |this, cx| this.handle_event(event, cx));
+                        }
+                    }));
+                    chat
+                })
+            })
+            .expect("open engine fixture")
+        });
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+        // The engine answers on its own threads, so wait for what it sends back.
+        let wait_until =
+            |window_cx: &mut VisualTestContext, what: &str, done: &dyn Fn(&ChatView) -> bool| {
+                for _ in 0..500 {
+                    window_cx.run_until_parked();
+                    if view.read_with(window_cx, |chat, _| done(chat)) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                panic!("timed out waiting for {what}");
+            };
+
+        window_cx.update(|window, cx| {
+            view.update(cx, |chat, cx| {
+                chat.input
+                    .update(cx, |input, cx| input.set_value("Hello", window, cx));
+                chat.submit(ChordRole::Primary, window, cx);
+            })
+        });
+        wait_until(&mut window_cx, "the reply", &|chat| {
+            chat.snapshot.as_ref().is_some_and(|session| {
+                session.messages.len() == 2
+                    && session.messages[1].content == "Hi."
+                    && session.messages[1].status == MessageStatus::Complete
+            })
+        });
+
+        let second = runtime
+            .block_on(engine.create_session("Second".to_owned()))
+            .expect("second conversation")
+            .id;
+        window_cx.update(|window, cx| {
+            view.update(cx, |chat, cx| chat.select_conversation(second, window, cx))
+        });
+        wait_until(&mut window_cx, "the switch", &|chat| {
+            !chat.busy && chat.snapshot.as_ref().is_some_and(|open| open.id == second)
+        });
+
+        window_cx.update(|_, cx| view.update(cx, |chat, cx| chat.delete_conversation(second, cx)));
+        wait_until(&mut window_cx, "the replacement", &|chat| {
+            !chat.busy
+                && chat
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|open| open.id == first_id)
+                && chat.sessions.iter().all(|session| session.id != second)
+        });
+
+        let _ = runtime.block_on(engine.close());
+        runtime.shutdown_background();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", database.display()));
+        }
+    }
+
+    #[gpui::test]
     fn a_send_names_the_other_conversation_whose_reply_it_pauses(cx: &mut TestAppContext) {
         let (window_cx, view) = open_queue_fixture(cx);
         let mut elsewhere = pending_tray::tests::queued_session();
@@ -4518,8 +4696,14 @@ mod alignment_tests {
         let consumed_png = paste(ClipboardItem::new_image(&png), &mut window_cx);
         let consumed_tiff = paste(ClipboardItem::new_image(&tiff), &mut window_cx);
         let consumed_text = paste(ClipboardItem::new_string("hello".into()), &mut window_cx);
+        let decoded_inline = view.read_with(&window_cx, |chat, _| chat.pending_images.len());
+        window_cx.run_until_parked();
         let drafts = view.read_with(&window_cx, |chat, _| chat.pending_images.len());
 
+        assert_eq!(
+            decoded_inline, 0,
+            "pasted images decode off the main thread"
+        );
         assert!(
             consumed_png && consumed_tiff,
             "image pastes never insert text"

@@ -352,7 +352,7 @@ impl ChatView {
         let mut paths = Vec::new();
         for entry in item.entries() {
             match entry {
-                ClipboardEntry::Image(image) => images.push(image_intake::from_clipboard(image)),
+                ClipboardEntry::Image(image) => images.push(image.clone()),
                 ClipboardEntry::ExternalPaths(external) => {
                     paths.extend(external.paths().iter().cloned())
                 }
@@ -363,12 +363,7 @@ impl ChatView {
             return self.paste_long_text(item, window, cx);
         }
 
-        if !images.is_empty() {
-            self.accept_intakes(images, window, cx);
-        }
-        if !paths.is_empty() {
-            self.attach_paths(paths, window, cx);
-        }
+        self.read_attachments(images, paths, window, cx);
 
         true
     }
@@ -406,14 +401,27 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() || self.busy {
+        self.read_attachments(Vec::new(), paths, window, cx);
+    }
+
+    /// Decodes pasted images and reads files off the main thread, then adds
+    /// them in that order.
+    fn read_attachments(
+        &mut self,
+        images: Vec<Image>,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if (images.is_empty() && paths.is_empty()) || self.busy {
             return;
         }
 
         let reading = cx.background_spawn(async move {
-            paths
+            images
                 .iter()
-                .map(|path| image_intake::read_file(path))
+                .map(image_intake::from_clipboard)
+                .chain(paths.iter().map(|path| image_intake::read_file(path)))
                 .collect::<Vec<_>>()
         });
         cx.spawn_in(window, async move |view, cx| {

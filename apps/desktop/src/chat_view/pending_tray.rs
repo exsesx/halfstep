@@ -14,7 +14,8 @@ use gpui_kit::{
     prelude::*,
 };
 use halfstep_core::{
-    ChatError, Message, MessageId, SessionId, SessionSnapshot, compose_message, split_message,
+    ChatError, Message, MessageId, SessionId, SessionSnapshot, compose_message,
+    describe_attachments, split_message,
 };
 
 use super::{ChatView, attachments::PendingText, is_queued};
@@ -41,6 +42,9 @@ pub(super) struct QueuedEdit {
     original: String,
     /// The message's attached text as (name, text); the edit changes only what was typed.
     attached: Vec<(String, String)>,
+    /// Set while the edit is being saved, so the field's blur after a screen change
+    /// does not save it again.
+    saving: bool,
     _events: Subscription,
 }
 
@@ -82,8 +86,12 @@ fn preview(message: &Message) -> String {
     ) {
         (false, _, _) => text.chars().take(PREVIEW_CHARACTERS).collect(),
         (true, [only], 0) => only.name.clone().into_owned(),
+        (true, [], 1) if message.images[0].is_pdf() => message.images[0]
+            .name
+            .clone()
+            .unwrap_or_else(|| "PDF".to_owned()),
         (true, [], 1) => "Image".to_owned(),
-        (true, [], count) => format!("{count} images"),
+        (true, [], _) => describe_attachments(&message.images).unwrap_or_default(),
         (true, texts, images) => format!("{} attachments", texts.len() + images),
     }
 }
@@ -145,6 +153,7 @@ impl ChatView {
             input: input.clone(),
             original: text,
             attached,
+            saving: false,
             _events: events,
         });
         if let Some(engine) = self.engine.clone() {
@@ -210,12 +219,16 @@ impl ChatView {
 
     fn save_queued_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(edit), Some(engine), Some(session)) = (
-            self.queued_edit.as_ref(),
+            self.queued_edit.as_mut(),
             self.engine.clone(),
             self.snapshot.as_ref(),
         ) else {
             return;
         };
+        if edit.saving {
+            return;
+        }
+        edit.saving = true;
         let id = session.id;
         let message = edit.message;
         let typed = edit.input.read(cx).value().to_string();
@@ -242,7 +255,12 @@ impl ChatView {
                         }
                         this.keep_unsent_edit(&text, window, cx);
                     }
-                    Err(error) => this.error = Some(error.to_string()),
+                    Err(error) => {
+                        if let Some(edit) = this.queued_edit.as_mut().filter(|_| current) {
+                            edit.saving = false;
+                        }
+                        this.error = Some(error.to_string());
+                    }
                 }
                 cx.notify();
             });
@@ -583,8 +601,19 @@ pub(super) mod tests {
         assert_eq!(preview(&session.messages[2]), "First queued message");
         assert_eq!(preview(&image_only), "Image");
 
-        image_only.images.push(image);
+        image_only.images.push(image.clone());
         assert_eq!(preview(&image_only), "2 images");
+
+        let pdf = ImageAttachment {
+            mime_type: halfstep_core::PDF_MIME_TYPE.to_owned(),
+            name: Some("report.pdf".to_owned()),
+            ..image.clone()
+        };
+        image_only.images = vec![pdf.clone()];
+        assert_eq!(preview(&image_only), "report.pdf", "a PDF is not an image");
+
+        image_only.images.push(image);
+        assert_eq!(preview(&image_only), "1 image and 1 PDF");
     }
 
     #[test]

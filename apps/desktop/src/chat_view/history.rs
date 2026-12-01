@@ -38,7 +38,7 @@ pub(super) struct DayGroup<'a> {
 /// new chats do not pile up. A written-in conversation always shows, even one renamed
 /// to the placeholder.
 pub(super) fn day_groups<'a>(
-    sessions: &'a [SessionSummary],
+    sessions: impl IntoIterator<Item = &'a SessionSummary>,
     kept: &[SessionId],
     now: LocalTime,
 ) -> Vec<DayGroup<'a>> {
@@ -63,11 +63,24 @@ pub(super) fn day_groups<'a>(
     groups
 }
 
+/// The conversations whose title contains `query`, ignoring case and the
+/// query's surrounding spaces; an empty query keeps them all.
+pub(super) fn matching<'a>(
+    sessions: &'a [SessionSummary],
+    query: &str,
+) -> impl Iterator<Item = &'a SessionSummary> {
+    let query = query.trim().to_lowercase();
+
+    sessions
+        .iter()
+        .filter(move |session| session.title.to_lowercase().contains(&query))
+}
+
 impl ChatView {
     /// Shows the list with an empty search, ready for typing, and no row
     /// highlighted until the pointer or the arrow keys pick one.
     pub(super) fn show_history(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
-        self.cancel_queued_edit(cx);
+        self.leave_queued_edit(window, cx);
         self.stop_dictation(cx);
         self.screen = Screen::History;
         self.history
@@ -234,7 +247,8 @@ impl ChatView {
             .into_iter()
             .chain(self.unsaved_context_sessions(cx))
             .collect();
-        let groups = day_groups(&self.sessions, &kept, now);
+        let query = self.history.query.read(cx).value();
+        let groups = day_groups(matching(&self.sessions, &query), &kept, now);
         let ids: Vec<Vec<SessionId>> = groups
             .iter()
             .map(|group| group.sessions.iter().map(|session| session.id).collect())
@@ -449,14 +463,11 @@ impl ChatView {
     }
 }
 
-/// The list, its search field and the rename dialog's field, created with the
-/// view. Typing in the search filters the list; Return in the rename field
-/// renames, as the dialog's button does.
 /// The Conversations screen's fields, and the rename dialog's.
 pub(super) struct History {
     /// The list's search, kept so reopening starts empty and focused.
     pub search: Entity<CommandState>,
-    /// The search field, which filters `search`.
+    /// The search field, which filters the list by title.
     pub query: Entity<InputState>,
     /// The rename dialog's field, and the conversation it renames.
     pub rename_input: Entity<InputState>,
@@ -565,6 +576,31 @@ mod tests {
             titles[1].1,
             [sessions[3].id, sessions[4].id, sessions[5].id],
             "a written-in conversation shows whatever its title, and saved context counts"
+        );
+    }
+
+    #[test]
+    fn search_keeps_titles_containing_the_query_in_any_case() {
+        let sessions = [
+            summary(1, "Rust lifetimes", 3, 2),
+            summary(2, "Postgres migration", 2, 4),
+            summary(3, "Trusting RUSTC", 1, 1),
+        ];
+
+        let titles = |query: &str| {
+            matching(&sessions, query)
+                .map(|session| session.title.as_str())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(titles(" rust "), ["Rust lifetimes", "Trusting RUSTC"]);
+        assert_eq!(
+            titles(""),
+            ["Rust lifetimes", "Postgres migration", "Trusting RUSTC"]
+        );
+        assert!(
+            titles("python").is_empty(),
+            "nothing matches, so the list is empty"
         );
     }
 }

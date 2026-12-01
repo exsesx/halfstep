@@ -805,6 +805,33 @@ mod view_tests {
     }
 
     #[gpui::test]
+    fn a_reply_stopped_inside_a_citation_group_shows_the_group(cx: &mut TestAppContext) {
+        let (mut window_cx, view) = open(cx, 1200.);
+        let reply = "Text ([a.com](https://a.com/x), ";
+        let displayed = |window_cx: &mut VisualTestContext| {
+            view.read_with(window_cx, |chat, _| chat.message_views[1].displayed.clone())
+        };
+        draw(&mut window_cx);
+
+        receive(&mut window_cx, &view, reply, MessageStatus::Streaming);
+        let mut ticks = 0;
+        while shown(&mut window_cx, &view) != reply {
+            tick(&mut window_cx);
+            ticks += 1;
+            assert!(ticks < 60, "the text drains");
+        }
+        assert_eq!(
+            displayed(&mut window_cx),
+            "Text ",
+            "held while more may come"
+        );
+
+        receive(&mut window_cx, &view, reply, MessageStatus::Interrupted);
+
+        assert_eq!(displayed(&mut window_cx), reply, "nothing more is coming");
+    }
+
+    #[gpui::test]
     fn paced_markdown_only_ever_extends_what_was_rendered(cx: &mut TestAppContext) {
         // Each stream once flashed raw markup or changed an earlier line's shape.
         let streams: &[&[&str]] = &[
