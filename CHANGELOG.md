@@ -2,6 +2,36 @@
 
 Generated from [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.2.4 (2026-12-01)
+
+### Documentation
+
+- Add replies in several conversations at once to later (6cebef3)
+
+- Add the review fixes to 0.2.4 (ca813bb)
+
+### Fixes
+
+- **core:** Say when a message is too large for the model, and keep held and retried work moving (b5f67a7)
+
+- **providers:** End a declined sign-in at once and keep renewed tokens (f86cc3d)
+
+- **macos:** Draw PDF pages at the preview's resolution (02dd778)
+
+- **desktop:** Stop Quit from waiting forever and keep settings a newer build wrote (fd5e151)
+
+- **desktop:** Filter Conversations by the search and keep a queued edit when leaving it (5e2e693)
+
+### Maintenance
+
+- Use the stable Rust toolchain (afe8e54)
+
+- Verify the install before quitting Halfstep and tighten packaging (53d2cdb)
+
+### Refactoring
+
+- **macos:** Remove the unused main-display capture (18c0b4a)
+
 ## 0.2.3 (2026-11-17)
 
 ### Documentation
