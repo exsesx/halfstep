@@ -67,7 +67,7 @@ pub fn pdf_page_image(
 ) -> Option<PdfPageImage> {
     let document = open(data).ok()?;
     let page = CGPDFDocument::page(Some(&document), number)?;
-    let (width, height) = thumbnail_size(&page, long_edge)?;
+    let (width, height, scale) = thumbnail_size(&page, long_edge)?;
     let context = crate::bitmap::rgb_context(width, height)?;
     let bounds = CGRect::new(
         CGPoint::new(0., 0.),
@@ -77,8 +77,15 @@ pub fn pdf_page_image(
     CGContext::set_rgb_fill_color(Some(&context), 1., 1., 1., 1.);
     CGContext::fill_rect(Some(&context), bounds);
     CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
+    // The transform only shrinks a page to fit, so a smaller page is enlarged here.
+    let scale = scale.max(1.);
+    CGContext::scale_ctm(Some(&context), scale, scale);
+    let fit = CGRect::new(
+        CGPoint::new(0., 0.),
+        CGSize::new(width as CGFloat / scale, height as CGFloat / scale),
+    );
     // The transform applies the page's own rotation and keeps its aspect ratio.
-    let transform = CGPDFPage::drawing_transform(Some(&page), CGPDFBox::CropBox, bounds, 0, true);
+    let transform = CGPDFPage::drawing_transform(Some(&page), CGPDFBox::CropBox, fit, 0, true);
     CGContext::concat_ctm(Some(&context), transform);
     CGContext::draw_pdf_page(Some(&context), Some(&page));
     let area = trim
@@ -171,8 +178,9 @@ fn open(data: &[u8]) -> Result<CFRetained<CGPDFDocument>, PdfError> {
     Ok(document)
 }
 
-/// The page's visible size as shown, turned for a quarter rotation, scaled to `long_edge`.
-fn thumbnail_size(page: &CGPDFPage, long_edge: usize) -> Option<(usize, usize)> {
+/// The page's visible size as shown, turned for a quarter rotation, scaled to `long_edge`,
+/// and the scale from points to those pixels.
+fn thumbnail_size(page: &CGPDFPage, long_edge: usize) -> Option<(usize, usize, CGFloat)> {
     let crop = CGPDFPage::box_rect(Some(page), CGPDFBox::CropBox);
     let (mut width, mut height) = (crop.size.width.abs(), crop.size.height.abs());
     if CGPDFPage::rotation_angle(Some(page)).rem_euclid(180) == 90 {
@@ -185,7 +193,7 @@ fn thumbnail_size(page: &CGPDFPage, long_edge: usize) -> Option<(usize, usize)> 
     let scale = long_edge as CGFloat / width.max(height);
     let size = |side: CGFloat| ((side * scale).round() as usize).max(1);
 
-    Some((size(width), size(height)))
+    Some((size(width), size(height), scale))
 }
 
 #[cfg(test)]
@@ -246,6 +254,16 @@ trailer << /Root 1 0 R >>
 
         // 40 pixels of content and 6 of margin on each side.
         assert_eq!((page.width, page.height), (52, 52));
+    }
+
+    #[test]
+    fn a_page_smaller_than_the_long_edge_is_enlarged_to_fill_it() {
+        let pdf = with_content(b"0 g 80 80 40 40 re f");
+
+        let page = pdf_page_image(&pdf, 1, 400, true).expect("a page");
+
+        // 80 pixels of content and 12 of margin on each side.
+        assert_eq!((page.width, page.height), (104, 104));
     }
 
     #[test]
