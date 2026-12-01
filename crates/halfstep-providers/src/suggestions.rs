@@ -22,7 +22,10 @@ pub(crate) const MAX_OUTPUT_TOKENS: u64 = 256;
 /// Returns `chat` itself when the connection has no known fast model, such as an
 /// OpenRouter model from a vendor without one.
 #[must_use]
-pub fn suggestion_model(chat: &ModelSelection, models: &[crate::AvailableModel]) -> ModelSelection {
+pub(crate) fn suggestion_model(
+    chat: &ModelSelection,
+    models: &[crate::AvailableModel],
+) -> ModelSelection {
     let prefix = match chat.provider {
         Provider::Anthropic => "claude-haiku-",
         Provider::ChatGpt | Provider::OpenAi => "gpt-",
@@ -55,10 +58,12 @@ pub fn suggestion_model(chat: &ModelSelection, models: &[crate::AvailableModel])
             } else {
                 1
             };
+            // A date suffix ends the version: `gpt-5-nano-2025-08-07` is version 5.
             let version: Vec<u32> = model
                 .id
                 .split(['-', '.', '/'])
                 .filter_map(|part| part.parse().ok())
+                .take_while(|number| *number <= reasoning::MAX_SIBLING_VERSION)
                 .collect();
 
             (rank, version)
@@ -181,6 +186,18 @@ mod tests {
         assert_eq!(fast.provider, chat.provider);
         let other = selection(Provider::OpenAi, "gpt-6-astra");
         assert_eq!(suggestion_model(&other, &models), other);
+    }
+
+    #[test]
+    fn a_date_suffix_does_not_outrank_a_newer_version() {
+        let chat = selection(Provider::OpenAi, "gpt-5.4");
+        let models = ["gpt-5-nano-2025-08-07", "gpt-5.4-nano"].map(|id| crate::AvailableModel {
+            id: id.into(),
+            name: id.into(),
+            metadata: Default::default(),
+        });
+
+        assert_eq!(suggestion_model(&chat, &models).model, "gpt-5.4-nano");
     }
 
     #[test]

@@ -13,9 +13,9 @@ use rig_core::completion::options::{Effort, Reasoning};
 use crate::ModelMetadata;
 use crate::context_windows::{catalog_entry, listed_entry};
 
-/// Highest version number walked down when looking for an older sibling; larger
-/// numbers are dates or build numbers, not versions.
-const MAX_SIBLING_VERSION: u32 = 99;
+/// Highest number read as a model version; larger numbers are dates or build
+/// numbers, not versions.
+pub(crate) const MAX_SIBLING_VERSION: u32 = 99;
 
 /// The effort levels a model accepts on its connection, lightest first.
 #[derive(Debug, Clone, PartialEq, Eq)]

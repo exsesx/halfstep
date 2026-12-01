@@ -480,7 +480,7 @@ impl Backend for Connections {
                 return self.stream_fast_suggestion(request).await;
             }
 
-            self.open_stream(request)
+            self.send_request(&request, false)
                 .await
                 .map_err(|error| error.during(Operation::Inference))
         })
@@ -502,13 +502,6 @@ impl Backend for Connections {
 }
 
 impl Connections {
-    async fn open_stream(
-        &self,
-        request: ChatRequest,
-    ) -> Result<halfstep_core::ChatStream, BackendError> {
-        self.send_request(&request, false).await
-    }
-
     async fn send_request(
         &self,
         request: &ChatRequest,
@@ -617,7 +610,10 @@ fn prepare_completion(
     };
     let short_auxiliary =
         auxiliary && completion.max_tokens == Some(suggestions::MAX_OUTPUT_TOKENS);
-    if !short_auxiliary && let Some(limit) = metadata.max_output_tokens {
+    // Only Anthropic requires a cap; elsewhere the model's whole limit can push the
+    // request past its context window or the account's credit check.
+    let needs_cap = request.selection.provider == Provider::Anthropic && !short_auxiliary;
+    if needs_cap && let Some(limit) = metadata.max_output_tokens {
         completion = completion.max_tokens(limit);
     }
 
@@ -721,13 +717,16 @@ mod tests {
                 .max_tokens,
             Some(256_000)
         );
-        request.selection.provider = Provider::OpenRouter;
-        assert_eq!(
-            prepare_completion(&request, false, &metadata)
-                .unwrap()
-                .max_tokens,
-            Some(256_000)
-        );
+        for provider in [Provider::OpenRouter, Provider::OpenAi] {
+            request.selection.provider = provider;
+            assert_eq!(
+                prepare_completion(&request, false, &metadata)
+                    .unwrap()
+                    .max_tokens,
+                None,
+                "{provider:?} needs no output cap"
+            );
+        }
         request.selection.provider = Provider::Anthropic;
 
         request.selection.account_id = Some("different-account".into());

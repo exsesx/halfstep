@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     fmt,
     str::FromStr,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -151,9 +152,6 @@ impl PendingLogin {
         }).await
     }
 
-    /// Close the callback listener without changing any saved account.
-    pub fn cancel(self) {}
-
     async fn callback(&self) -> Result<Callback, BackendError> {
         loop {
             let (mut socket, peer) = self.listener.accept().await.map_err(|_| {
@@ -162,7 +160,8 @@ impl PendingLogin {
                     "The sign-in callback listener stopped. Try again.",
                 )
             })?;
-            let parsed = tokio::time::timeout(Duration::from_secs(10), async {
+            // Short, because a silent connection such as a browser preconnect blocks the next one.
+            let parsed = tokio::time::timeout(Duration::from_secs(2), async {
                 if !peer.ip().is_loopback() {
                     return None;
                 }
@@ -186,21 +185,23 @@ impl PendingLogin {
                         .as_ref()
                         .map(|account| account.client_id.as_str()),
                 )
-                .ok()
             })
             .await
             .ok()
             .flatten();
-            let (status, body) = if parsed.is_some() {
-                (
+            let (status, body) = match &parsed {
+                Some(Ok(_)) => (
                     "200 OK",
                     "Sign-in received. Return to Halfstep to finish connecting.",
-                )
-            } else {
-                (
+                ),
+                Some(Err(_)) => (
+                    "200 OK",
+                    "Sign-in did not finish. Return to Halfstep for details.",
+                ),
+                None => (
                     "400 Bad Request",
                     "Sign-in could not be verified. Return to Halfstep and try again.",
-                )
+                ),
             };
             let reply = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
@@ -210,8 +211,8 @@ impl PendingLogin {
                 tokio::time::timeout(Duration::from_secs(1), socket.write_all(reply.as_bytes()))
                     .await;
             let _ = socket.shutdown().await;
-            if let Some(callback) = parsed {
-                return Ok(callback);
+            if let Some(result) = parsed {
+                return result;
             }
         }
     }
@@ -322,69 +323,53 @@ struct Callback {
     client_id: String,
 }
 
+/// Reads one loopback request. `None` means it does not carry this attempt's state, so it
+/// is ignored; once the state matches, the request is the provider's answer and an error
+/// ends the attempt.
 fn parse_callback(
     request: &str,
     redirect_uri: &str,
     state: &str,
     previous_client: Option<&str>,
-) -> Result<Callback, BackendError> {
-    let mut line = request
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .split_whitespace();
+) -> Option<Result<Callback, BackendError>> {
+    let mut line = request.lines().next()?.split_whitespace();
     if line.next() != Some("GET") {
-        return Err(failure(
-            FailureKind::Authentication,
-            "The sign-in callback method was invalid.",
-        ));
+        return None;
     }
-    let target = line.next().ok_or_else(|| {
-        failure(
-            FailureKind::Authentication,
-            "The sign-in callback was incomplete.",
-        )
-    })?;
-    let base = Url::parse(redirect_uri).map_err(|_| {
-        failure(
-            FailureKind::Authentication,
-            "The sign-in callback address was invalid.",
-        )
-    })?;
-    let url = base.join(target).map_err(|_| {
-        failure(
-            FailureKind::Authentication,
-            "The sign-in callback address was invalid.",
-        )
-    })?;
+    let base = Url::parse(redirect_uri).ok()?;
+    let url = base.join(line.next()?).ok()?;
     if url.origin() != base.origin() || url.path() != "/auth/callback" {
-        return Err(failure(
-            FailureKind::Authentication,
-            "The sign-in callback address did not match.",
-        ));
+        return None;
     }
     let pairs = url.query_pairs().collect::<Vec<_>>();
-    let field = |name: &str| -> Result<Option<String>, BackendError> {
-        let values = pairs
-            .iter()
-            .filter(|(key, _)| key == name)
-            .map(|(_, value)| value.to_string())
-            .collect::<Vec<_>>();
-        if values.len() > 1 {
-            return Err(failure(
-                FailureKind::Authentication,
-                "The sign-in callback contained duplicate fields.",
-            ));
-        }
+    if query_field(&pairs, "state").ok()?.as_deref() != Some(state) {
+        return None;
+    }
 
-        Ok(values.into_iter().next())
-    };
-    if field("state")?.as_deref() != Some(state) {
+    Some(matched_callback(&pairs, previous_client))
+}
+
+fn query_field(pairs: &[(Cow<str>, Cow<str>)], name: &str) -> Result<Option<String>, BackendError> {
+    let values = pairs
+        .iter()
+        .filter(|(key, _)| key == name)
+        .map(|(_, value)| value.to_string())
+        .collect::<Vec<_>>();
+    if values.len() > 1 {
         return Err(failure(
             FailureKind::Authentication,
-            "The sign-in callback did not match this attempt. Try again.",
+            "The sign-in callback contained duplicate fields.",
         ));
     }
+
+    Ok(values.into_iter().next())
+}
+
+fn matched_callback(
+    pairs: &[(Cow<str>, Cow<str>)],
+    previous_client: Option<&str>,
+) -> Result<Callback, BackendError> {
+    let field = |name| query_field(pairs, name);
     if field("error")?.is_some() {
         return Err(failure(
             FailureKind::Authentication,
@@ -742,7 +727,16 @@ async fn renew_access_token(
     })
     .await;
     let _guard = connections.inner.credentials.lock().await;
-    let mut saved = credentials::load(&connections.inner.vault).await?;
+    let mut saved = match credentials::load(&connections.inner.vault).await {
+        Ok(saved) => saved,
+        Err(error) => {
+            // The old refresh token may be spent, so this request still gets the renewed one.
+            let tokens = result?;
+            tracing::warn!(diagnostic = ?error.diagnostic(), "renewed credentials could not be saved");
+
+            return usable_token(&tokens);
+        }
+    };
     let current = saved
         .accounts
         .iter_mut()
@@ -776,20 +770,24 @@ async fn renew_access_token(
             return Err(error);
         }
     };
-    let token = tokens.access_token.clone();
-    let permitted = tokens.plan_enabled();
+    let token = usable_token(&tokens);
     current.tokens = Some(tokens);
     if let Err(error) = credentials::save(&connections.inner.vault, saved).await {
         tracing::warn!(diagnostic = ?error.diagnostic(), "renewed credentials could not be saved");
     }
-    if !permitted {
+
+    token
+}
+
+fn usable_token(tokens: &Tokens) -> Result<String, BackendError> {
+    if !tokens.plan_enabled() {
         return Err(failure(
             FailureKind::Permission,
             "ChatGPT plan permission was removed. Continue with ChatGPT again.",
         ));
     }
 
-    Ok(token)
+    Ok(tokens.access_token.clone())
 }
 
 pub(crate) async fn models(
@@ -939,49 +937,53 @@ mod tests {
 
     #[test]
     fn callback_binds_state_registration_and_path() {
-        let accepted = parse_callback(
-            "GET /auth/callback?state=expected&code=abc&client_id=oaiapp_new HTTP/1.1\r\n\r\n",
-            CALLBACK,
-            "expected",
-            None,
-        )
-        .unwrap();
+        let parse = |target: &str| {
+            parse_callback(
+                &format!("GET {target} HTTP/1.1\r\n\r\n"),
+                CALLBACK,
+                "expected",
+                None,
+            )
+        };
+        let accepted = parse("/auth/callback?state=expected&code=abc&client_id=oaiapp_new")
+            .unwrap()
+            .unwrap();
         assert_eq!(accepted.client_id, "oaiapp_new");
         assert_eq!(accepted.code, "abc");
 
-        for target in [
+        for unrelated in [
             "/auth/callback?state=wrong&code=abc&client_id=oaiapp_new",
-            "/auth/callback?state=expected&code=abc",
-            "/auth/callback?state=expected&code=abc&client_id=dynamic_agent_client",
             "/auth/callback?state=expected&state=expected&code=abc&client_id=oaiapp_new",
             "/callback?state=expected&code=abc&client_id=oaiapp_new",
             "http://evil.example/auth/callback?state=expected&code=abc&client_id=oaiapp_new",
+        ] {
+            assert!(parse(unrelated).is_none(), "answered {unrelated}");
+        }
+
+        for failed in [
+            "/auth/callback?state=expected&code=abc",
+            "/auth/callback?state=expected&code=abc&client_id=dynamic_agent_client",
+            "/auth/callback?state=expected&code=abc&code=abc&client_id=oaiapp_new",
             "/auth/callback?state=expected&error=access_denied&code=abc&client_id=oaiapp_new",
         ] {
             assert!(
-                parse_callback(
-                    &format!("GET {target} HTTP/1.1\r\n\r\n"),
-                    CALLBACK,
-                    "expected",
-                    None
-                )
-                .is_err(),
-                "accepted {target}"
+                matches!(parse(failed), Some(Err(_))),
+                "did not end on {failed}"
             );
         }
     }
 
     #[test]
     fn returning_registration_cannot_be_replaced() {
-        assert!(
+        assert!(matches!(
             parse_callback(
                 "GET /auth/callback?state=s&code=c&client_id=other HTTP/1.1",
                 CALLBACK,
                 "s",
                 Some("original")
-            )
-            .is_err()
-        );
+            ),
+            Some(Err(_))
+        ));
         assert_eq!(
             parse_callback(
                 "GET /auth/callback?state=s&code=c HTTP/1.1",
@@ -990,9 +992,34 @@ mod tests {
                 Some("original")
             )
             .unwrap()
+            .unwrap()
             .client_id,
             "original"
         );
+    }
+
+    #[test]
+    fn identity_urls_must_stay_on_the_identity_server() {
+        let connections = Connections::with_vault(Arc::new(MemoryVault::default()))
+            .unwrap()
+            .with_auth_origin("https://auth.example".into());
+
+        assert!(trusted_identity_url(
+            &connections,
+            "https://auth.example/.well-known/jwks.json"
+        ));
+        for untrusted in [
+            "https://keys.example/.well-known/jwks.json",
+            "https://auth.example.evil/oauth/revoke",
+            "http://auth.example/oauth/revoke",
+            "https://auth.example:8443/oauth/revoke",
+            "https://user:secret@auth.example/oauth/revoke",
+        ] {
+            assert!(
+                !trusted_identity_url(&connections, untrusted),
+                "trusted {untrusted}"
+            );
+        }
     }
 
     #[test]
@@ -1162,8 +1189,6 @@ mod tests {
         assert_ne!(query["state"], second_query["state"]);
         assert_ne!(query["nonce"], second_query["nonce"]);
         assert!(!second_query.contains_key("prompt"));
-        login.cancel();
-        second.cancel();
     }
 
     fn test_key() -> openidconnect::core::CoreRsaPrivateSigningKey {
@@ -1345,6 +1370,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rotated_access_token_is_usable_when_the_vault_reload_fails() {
+        struct Unreadable {
+            memory: MemoryVault,
+            loads: std::sync::atomic::AtomicUsize,
+        }
+        impl credentials::Vault for Unreadable {
+            fn load(&self) -> Result<credentials::Credentials, BackendError> {
+                if self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                    return Err(failure(FailureKind::Credentials, "test load failure"));
+                }
+
+                self.memory.load()
+            }
+            fn save(&self, credentials: &credentials::Credentials) -> Result<(), BackendError> {
+                self.memory.save(credentials)
+            }
+        }
+        let server = identity_server(true, rotation("subject-account-a")).await;
+        let (_, vault) = expired_account(&server).await;
+        let connections = Connections::with_vault(Arc::new(Unreadable {
+            memory: MemoryVault(std::sync::Mutex::new(vault.0.lock().unwrap().clone())),
+            loads: Default::default(),
+        }))
+        .unwrap()
+        .with_auth_origin(server.origin);
+
+        assert_eq!(
+            access_token(&connections, "account-a").await.unwrap(),
+            "access-new"
+        );
+    }
+
+    #[tokio::test]
     async fn missing_token_type_after_rotation_clears_the_spent_session() {
         let mut token = rotation("subject-account-a");
         token.1.as_object_mut().unwrap().remove("token_type");
@@ -1378,6 +1436,121 @@ mod tests {
         }
 
         assert_eq!(task.await.unwrap().unwrap().code, "valid");
+    }
+
+    async fn send_callback(address: std::net::SocketAddr, target: &str) -> String {
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket
+            .write_all(format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).await.unwrap();
+
+        response
+    }
+
+    #[tokio::test]
+    async fn a_declined_sign_in_ends_the_attempt() {
+        let connections = Connections::with_vault(Arc::new(MemoryVault::default())).unwrap();
+        let login = begin(&connections, LoginChoice::New).await.unwrap();
+        let address = login.listener.local_addr().unwrap();
+        let target = format!(
+            "/auth/callback?state={}&error=access_denied",
+            login.state.secret()
+        );
+        let task = tokio::spawn(async move { login.callback().await });
+
+        assert!(
+            send_callback(address, &target)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        let Err(error) = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the attempt ends")
+            .unwrap()
+        else {
+            panic!("a declined sign-in must fail");
+        };
+        assert_eq!(error.kind(), FailureKind::Authentication);
+        assert!(error.message().contains("declined"));
+    }
+
+    #[tokio::test]
+    async fn sign_in_exchanges_the_code_verifies_identity_and_saves_the_account() {
+        use openidconnect::core::{CoreIdTokenClaims, CoreJwsSigningAlgorithm};
+
+        let claims: CoreIdTokenClaims = serde_json::from_value(serde_json::json!({
+            "iss": ISSUER, "aud": ["issued-client"], "sub": "new-subject",
+            "exp": now() + 3600, "iat": now(), "nonce": "login-nonce",
+            "email": "test@example.invalid"
+        }))
+        .unwrap();
+        let id_token = CoreIdToken::new(
+            claims,
+            &test_key(),
+            CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+            None,
+            None,
+        )
+        .unwrap()
+        .to_string();
+        let server = identity_server(
+            true,
+            (
+                200,
+                serde_json::json!({
+                    "access_token": "access-login",
+                    "refresh_token": "refresh-login",
+                    "id_token": id_token,
+                    "token_type": "Bearer",
+                    "scope": format!("openid email {PLAN_SCOPE}"),
+                }),
+            ),
+        )
+        .await;
+        let vault = Arc::new(MemoryVault::default());
+        let connections = Connections::with_vault(vault.clone())
+            .unwrap()
+            .with_auth_origin(server.origin.clone());
+        let mut login = begin(&connections, LoginChoice::New).await.unwrap();
+        login.nonce = Nonce::new("login-nonce".into());
+        let address = login.listener.local_addr().unwrap();
+        let target = format!(
+            "/auth/callback?state={}&code=issued-code&client_id=issued-client",
+            login.state.secret()
+        );
+        let task = tokio::spawn(login.complete());
+
+        assert!(
+            send_callback(address, &target)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        let ConnectionStatus::ChatGpt {
+            account,
+            plan_enabled,
+        } = task.await.unwrap().unwrap()
+        else {
+            panic!("sign-in must connect ChatGPT");
+        };
+        assert_eq!(account.id, "issued-client");
+        assert!(plan_enabled);
+
+        let saved = vault.0.lock().unwrap().clone();
+        assert_eq!(saved.active_client_id.as_deref(), Some("issued-client"));
+        assert_eq!(saved.accounts[0].subject, "new-subject");
+        let tokens = saved.accounts[0].tokens.as_ref().unwrap();
+        assert_eq!(tokens.access_token, "access-login");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("refresh-login"));
+        assert_eq!(tokens.nonce, "login-nonce");
+        assert_eq!(
+            server
+                .token_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 
     #[tokio::test]

@@ -1,4 +1,10 @@
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
@@ -18,6 +24,13 @@ use crate::{
 const IDLE_TIMEOUT: Duration = crate::network::STREAM_IDLE_TIMEOUT;
 #[cfg(test)]
 const IDLE_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Most bytes received while no stream event has finished; a full reply's
+/// `response.completed` stays far below it. Tests use less.
+#[cfg(not(test))]
+const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(test)]
+const MAX_EVENT_BYTES: usize = 64 * 1024;
 
 pub(crate) fn body(request: &ChatRequest) -> Result<Value, BackendError> {
     images::validate_roles(request)?;
@@ -127,9 +140,18 @@ pub(crate) async fn stream_body(
     }
 
     let mut bytes = response.bytes_stream();
+    let unparsed = Arc::new(AtomicUsize::new(0));
+    let received = Arc::clone(&unparsed);
     let timed = async_stream::try_stream! {
         while let Some(chunk) = tokio::time::timeout(IDLE_TIMEOUT, bytes.next()).await.map_err(|_| unreachable_provider(Transport::Timeout))? {
-            yield chunk.map_err(|error| network_failure(&error))?;
+            let chunk = chunk.map_err(|error| network_failure(&error))?;
+            if received.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len() > MAX_EVENT_BYTES {
+                Err(failure(
+                    FailureKind::MalformedResponse,
+                    "ChatGPT sent a stream event that is too large. Try again.",
+                ))?;
+            }
+            yield chunk;
         }
     };
     let mut events = Box::pin(timed.eventsource());
@@ -138,6 +160,7 @@ pub(crate) async fn stream_body(
         let mut completed = false;
         loop {
             let next = events.next().await;
+            unparsed.store(0, Ordering::Relaxed);
             let Some(event) = next else {
                 break;
             };
@@ -894,6 +917,45 @@ pub(crate) mod tests {
         assert_eq!(error.kind(), FailureKind::Network);
         assert_eq!(error.diagnostic().transport, Some(Transport::Timeout));
         assert!(error.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn an_event_that_never_ends_fails_before_it_grows_without_bound() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut chunk = [0; 4096];
+            let _ = socket.read(&mut chunk).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: ")
+                .await
+                .unwrap();
+            let _ = socket.write_all(&vec![b'a'; MAX_EVENT_BYTES + 1]).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            stream(
+                &crate::network::stream_client().unwrap(),
+                &endpoint,
+                "fake-token",
+                &request(),
+            )
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+        })
+        .await
+        .expect("the stream ends");
+        server.abort();
+
+        let error = events.last().unwrap().as_ref().unwrap_err();
+        assert_eq!(error.kind(), FailureKind::MalformedResponse);
     }
 
     /// Serves one canned HTTP reply on loopback and returns its endpoint.

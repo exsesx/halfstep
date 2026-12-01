@@ -110,7 +110,6 @@ pub use fast_mode::supports_fast_mode;
 pub use favicons::Favicons;
 pub use oauth::PendingLogin;
 pub use reasoning::{ReasoningLevels, reasoning_levels};
-pub use suggestions::suggestion_model;
 
 use halfstep_core::{BackendError, FailureKind, Transport};
 
