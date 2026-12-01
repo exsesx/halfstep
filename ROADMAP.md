@@ -35,6 +35,9 @@ plan, not a promise. Items move between releases, and some will be dropped.
   sends nothing, so you can add several and write your own question.
 - 0.2.3: choose how hard a model thinks from the model menu, per model, with the
   level shown beside the model name.
+- 0.2.4: fixes from a review of the whole app. Search in Conversations filters the
+  list, an edited queued message is kept when you leave it, PDF previews are sharp,
+  a declined sign-in ends at once, and a file too large for the model says so.
 
 ## 0.3 (next)
 
