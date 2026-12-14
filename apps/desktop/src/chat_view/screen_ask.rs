@@ -43,10 +43,7 @@ impl ChatView {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{
-        AppContext, Bounds, Point, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
-        px, size,
-    };
+    use gpui_kit::{TestAppContext, VisualTestContext, px, size};
 
     use super::*;
     use crate::{appearance::UiMetrics, chat_view::alignment_tests::fixture};
@@ -57,27 +54,13 @@ mod tests {
             gpui_kit::init(cx);
             cx.set_global(UiMetrics::default());
         });
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(440.), px(600.)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| {
-                    cx.new(|cx| {
-                        let mut view = fixture(window, cx);
-                        view.busy = true;
+        let (window, view) =
+            crate::test_support::open_window(cx, Some(size(px(440.), px(600.))), |window, cx| {
+                let mut view = fixture(window, cx);
+                view.busy = true;
 
-                        view
-                    })
-                },
-            )
-            .expect("open screen ask fixture")
-        });
+                view
+            });
         let mut window_cx = VisualTestContext::from_window(window, cx);
 
         let started =

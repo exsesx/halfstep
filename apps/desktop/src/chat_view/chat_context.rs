@@ -298,7 +298,7 @@ mod tests {
     use super::*;
     use crate::chat_view::alignment_tests::fixture;
     use gpui::{TestAppContext, VisualTestContext};
-    use gpui_kit::{AppContext, Bounds, Point, WindowBounds, WindowOptions, px, size};
+    use gpui_kit::{px, size};
 
     #[gpui::test]
     fn the_context_screen_shows_the_saved_chat_context(cx: &mut TestAppContext) {
@@ -306,29 +306,15 @@ mod tests {
             gpui_kit::init(cx);
             cx.set_global(UiMetrics::default());
         });
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(440.), px(800.)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| {
-                    cx.new(|cx| {
-                        let mut view = fixture(window, cx);
-                        if let Some(session) = &mut view.snapshot {
-                            session.chat_context = Some("Postgres 17 migration".to_owned());
-                        }
+        let (window, view) =
+            crate::test_support::open_window(cx, Some(size(px(440.), px(800.))), |window, cx| {
+                let mut view = fixture(window, cx);
+                if let Some(session) = &mut view.snapshot {
+                    session.chat_context = Some("Postgres 17 migration".to_owned());
+                }
 
-                        view
-                    })
-                },
-            )
-            .expect("open chat context fixture")
-        });
+                view
+            });
         let mut window_cx = VisualTestContext::from_window(window, cx);
 
         window_cx.update(|window, cx| {
@@ -394,12 +380,7 @@ mod tests {
             gpui_kit::init(cx);
             cx.set_global(UiMetrics::default());
         });
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| fixture(window, cx))
-            })
-            .expect("open chat context fixture")
-        });
+        let (window, view) = crate::test_support::open_window(cx, None, fixture);
         let mut window_cx = VisualTestContext::from_window(window, cx);
         let long = "x".repeat(MAX_INSTRUCTIONS_BYTES + 1);
 
@@ -444,12 +425,7 @@ mod tests {
             gpui_kit::init(cx);
             cx.set_global(UiMetrics::default());
         });
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| fixture(window, cx))
-            })
-            .expect("open chat context fixture")
-        });
+        let (window, view) = crate::test_support::open_window(cx, None, fixture);
         let mut window_cx = VisualTestContext::from_window(window, cx);
         let long = "x".repeat(MAX_INSTRUCTIONS_BYTES + 1);
         let first =
@@ -514,19 +490,14 @@ mod tests {
             gpui_kit::init(cx);
             cx.set_global(UiMetrics::default());
         });
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let mut view = fixture(window, cx);
-                    if let Some(session) = &mut view.snapshot {
-                        session.messages.clear();
-                        session.pending.clear();
-                    }
+        let (window, view) = crate::test_support::open_window(cx, None, |window, cx| {
+            let mut view = fixture(window, cx);
+            if let Some(session) = &mut view.snapshot {
+                session.messages.clear();
+                session.pending.clear();
+            }
 
-                    view
-                })
-            })
-            .expect("open chat context fixture")
+            view
         });
         let mut window_cx = VisualTestContext::from_window(window, cx);
 

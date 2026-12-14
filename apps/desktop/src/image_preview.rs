@@ -824,7 +824,7 @@ impl Render for ImagePreview {
 }
 
 /// The four regions between a rectangle's corners and its rounded outline.
-fn corner_masks(bounds: Bounds<Pixels>, radius: Pixels) -> Vec<Path<Pixels>> {
+fn corner_masks(bounds: Bounds<Pixels>, radius: Pixels) -> Vec<Path> {
     let radius = radius
         .min(bounds.size.width / 2.)
         .min(bounds.size.height / 2.);
@@ -898,7 +898,6 @@ mod tests {
     }
     use gpui_kit::{
         ImageFormat, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext, VisualTestContext,
-        WindowBounds, WindowOptions,
     };
 
     fn test_image() -> Arc<Image> {
@@ -917,42 +916,30 @@ mod tests {
 
     #[gpui::test]
     fn a_pdf_keeps_its_frame_across_pages_and_centers_its_zoom(cx: &mut TestAppContext) {
-        let (window, viewer) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_global(UiMetrics::default());
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(500.), px(600.)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| {
-                    cx.new(|cx| {
-                        let mut preview = ImagePreview::new(
-                            "report.pdf".into(),
-                            test_image().into(),
-                            size(px(1700.), px(2000.)),
-                            cx,
-                        );
-                        preview.viewport = ImageViewport::page(size(px(1700.), px(2000.)));
-                        preview.pdf = Some(PdfPages {
-                            data: Arc::new(Vec::new()),
-                            count: 2,
-                            shown: 1,
-                            requested: 1,
-                            frame: size(px(1700.), px(2000.)),
-                            drawn: HashMap::new(),
-                        });
-
-                        preview
-                    })
-                },
-            )
-            .expect("open preview fixture")
         });
+        let (window, viewer) =
+            crate::test_support::open_window(cx, Some(size(px(500.), px(600.))), |_, cx| {
+                let mut preview = ImagePreview::new(
+                    "report.pdf".into(),
+                    test_image().into(),
+                    size(px(1700.), px(2000.)),
+                    cx,
+                );
+                preview.viewport = ImageViewport::page(size(px(1700.), px(2000.)));
+                preview.pdf = Some(PdfPages {
+                    data: Arc::new(Vec::new()),
+                    count: 2,
+                    shown: 1,
+                    requested: 1,
+                    frame: size(px(1700.), px(2000.)),
+                    drawn: HashMap::new(),
+                });
+
+                preview
+            });
         let mut cx = VisualTestContext::from_window(window, cx);
         draw(&mut cx);
         let first = cx
@@ -982,26 +969,23 @@ mod tests {
     fn a_pdf_names_the_page_it_shows(cx: &mut TestAppContext) {
         let page_size = size(px(1700.), px(2000.));
         let page = || bgra_image(vec![u8::MAX; 4], 1, 1).expect("a one-pixel page");
-        let (window, viewer) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_global(UiMetrics::default());
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|cx| {
-                    let mut preview =
-                        ImagePreview::new("report.pdf".into(), test_image().into(), page_size, cx);
-                    preview.pdf = Some(PdfPages {
-                        data: Arc::new(Vec::new()),
-                        count: 3,
-                        shown: 1,
-                        requested: 1,
-                        frame: page_size,
-                        drawn: HashMap::from([(1, (page(), page_size))]),
-                    });
+        });
+        let (window, viewer) = crate::test_support::open_window(cx, None, |_, cx| {
+            let mut preview =
+                ImagePreview::new("report.pdf".into(), test_image().into(), page_size, cx);
+            preview.pdf = Some(PdfPages {
+                data: Arc::new(Vec::new()),
+                count: 3,
+                shown: 1,
+                requested: 1,
+                frame: page_size,
+                drawn: HashMap::from([(1, (page(), page_size))]),
+            });
 
-                    preview
-                })
-            })
-            .expect("open preview fixture")
+            preview
         });
         let mut cx = VisualTestContext::from_window(window, cx);
         let drawn = || Some((page(), page_size));
@@ -1093,31 +1077,19 @@ mod tests {
 
     #[gpui::test]
     fn rendered_controls_and_native_gestures_update_the_same_viewport(cx: &mut TestAppContext) {
-        let (window, viewer) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_global(UiMetrics::default());
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(400.), px(600.)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| {
-                    cx.new(|cx| {
-                        ImagePreview::new(
-                            "Screenshot".into(),
-                            test_image().into(),
-                            size(px(1000.), px(1000.)),
-                            cx,
-                        )
-                    })
-                },
-            )
-            .expect("open preview fixture")
         });
+        let (window, viewer) =
+            crate::test_support::open_window(cx, Some(size(px(400.), px(600.))), |_, cx| {
+                ImagePreview::new(
+                    "Screenshot".into(),
+                    test_image().into(),
+                    size(px(1000.), px(1000.)),
+                    cx,
+                )
+            });
         let mut cx = VisualTestContext::from_window(window, cx);
         draw(&mut cx);
         let zoom_in = cx
@@ -1348,6 +1320,8 @@ mod tests {
 
     #[test]
     fn corner_masks_cover_only_what_lies_outside_the_rounded_outline() {
+        use gpui_kit::{ContentMask, PaintedPath, rgb};
+
         let bounds = Bounds {
             origin: point(px(10.), px(20.)),
             size: size(px(300.), px(200.)),
@@ -1355,32 +1329,33 @@ mod tests {
         let radius = px(12.);
 
         let masks = corner_masks(bounds, radius);
-        let areas: Vec<f32> = masks
-            .iter()
-            .map(|mask| {
-                mask.vertices
-                    .chunks(3)
-                    .map(|triangle| {
-                        let [a, b, c] = [0, 1, 2].map(|i| {
-                            let position = triangle[i].xy_position;
-                            (f32::from(position.x), f32::from(position.y))
-                        });
-
-                        ((b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1)).abs() / 2.
-                    })
-                    .sum()
-            })
-            .collect();
-        let inside_corner_square = masks.iter().all(|mask| {
-            mask.bounds.size.width <= radius + px(0.01)
-                && mask.bounds.size.height <= radius + px(0.01)
-        });
-
-        // A square minus a quarter disc, not the quarter disc itself.
+        // Each mask fills a square minus a quarter disc.
         let expected = 12f32.powi(2) * (1. - std::f32::consts::FRAC_PI_4);
         assert_eq!(masks.len(), 4);
-        assert!(inside_corner_square);
-        for area in areas {
+        for mask in masks {
+            let path = PaintedPath::new(mask, 1., ContentMask { bounds }, rgb(0).into());
+            let mut paints = Vec::new();
+            let mut curves = Vec::new();
+            path.append_to(&mut paints, &mut curves, &mut Vec::new());
+
+            let size = paints[0].bounds.size;
+            assert!(size.width.0 <= 12.01 && size.height.0 <= 12.01);
+
+            // Integrate x dy along each quadratic, restoring the original
+            // direction. A curve can be listed in more than one render tile.
+            let area = curves
+                .iter()
+                .enumerate()
+                .filter(|(i, curve)| !curves[..*i].contains(curve))
+                .map(|(_, curve)| {
+                    let chord = (curve.p0.x + curve.p1.x) * (curve.p1.y - curve.p0.y) / 2.;
+                    let bend = (curve.b.x * curve.a.y - curve.a.x * curve.b.y) / 6.;
+
+                    curve.sign * (chord + bend)
+                })
+                .sum::<f32>()
+                .abs();
+
             assert!(
                 (area - expected).abs() < 1.5,
                 "mask area {area}, expected {expected}"

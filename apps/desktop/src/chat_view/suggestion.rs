@@ -346,7 +346,7 @@ mod tests {
     use super::*;
     use crate::chat_view::alignment_tests::fixture_with;
     use gpui::{TestAppContext, VisualTestContext};
-    use gpui_kit::{AppContext, Bounds, Point, WindowBounds, WindowOptions, px, size};
+    use gpui_kit::{px, size};
 
     /// A conversation whose last reply finished in a completed run.
     fn finished_conversation() -> SessionSnapshot {
@@ -395,26 +395,12 @@ mod tests {
             cx.set_global(UiMetrics::default());
             cx.bind_keys(crate::composer_bindings());
         });
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(520.), px(900.)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| {
-                    cx.new(|cx| {
-                        let mut view = fixture_with(finished_conversation(), window, cx);
-                        view.suggestions = Suggestions::new(true, SuggestionModel::Fast, None);
-                        view
-                    })
-                },
-            )
-            .expect("open suggestion fixture")
-        });
+        let (window, view) =
+            crate::test_support::open_window(cx, Some(size(px(520.), px(900.))), |window, cx| {
+                let mut view = fixture_with(finished_conversation(), window, cx);
+                view.suggestions = Suggestions::new(true, SuggestionModel::Fast, None);
+                view
+            });
         let mut window_cx = VisualTestContext::from_window(window, cx);
         draw(&mut window_cx);
 

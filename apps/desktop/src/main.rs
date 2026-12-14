@@ -1866,12 +1866,13 @@ fn main() {
             MenuItem::action("Quit Halfstep", Quit),
         ])]);
 
-        let result = open_window(
+        let opening = open_window(
             WindowOptions {
                 kind: WindowKind::PopUp,
                 window_background: WindowBackgroundAppearance::Transparent,
                 focus: false,
                 window_bounds: Some(WindowBounds::centered(
+                    None,
                     size(px(PANEL_WIDTH), px(PANEL_HEIGHT)),
                     cx,
                 )),
@@ -1892,7 +1893,7 @@ fn main() {
                 ..Default::default()
             },
             cx,
-            |window, cx| {
+            move |window, cx| {
                 window.set_window_title("Halfstep");
                 window.on_window_should_close(cx, |window, cx| {
                     if let Some(desktop) = cx.try_global::<Desktop>() {
@@ -1902,45 +1903,41 @@ fn main() {
 
                     false
                 });
-                cx.new(|cx| {
-                    Halfstep::new(
-                        connections.clone(),
-                        runtime_handle.clone(),
-                        settings_store,
-                        window,
-                        cx,
-                    )
-                })
+                cx.new(|cx| Halfstep::new(connections, runtime_handle, settings_store, window, cx))
             },
         );
 
-        match result {
-            Ok((window, view)) => {
-                let result = window.update(cx, |_, window, cx| {
-                    gpui_kit::base::Root::update(window, cx, |root, _, cx| {
-                        // Kit's default root surface would otherwise cover the native material.
-                        root.style().background = Some(transparent_black().into());
-                        cx.notify();
-                    });
-                });
-                if let Err(error) = result {
-                    view.update(cx, |view, cx| {
-                        view.errors.show(PanelError::Shell(format!(
-                            "Could not prepare the panel surface: {error}"
-                        )));
-                        cx.notify();
-                    });
-                }
-                cx.set_global(Desktop(view));
-            }
-            Err(_) => {
+        cx.spawn(async move |cx| {
+            let Ok((window, view)) = opening.await else {
                 tracing::error!(target: "halfstep::diagnostics", "main window startup failed");
                 halfstep_macos::show_startup_error(
                     "Halfstep could not open its panel. Quit and try again, or restart your Mac.",
                 );
-                cx.quit();
+                cx.update(|cx| cx.quit());
+
+                return;
+            };
+
+            let result = window.update(cx, |_, window, cx| {
+                gpui_kit::base::Root::update(window, cx, |root, _, cx| {
+                    // Kit's default root surface would otherwise cover the native material.
+                    root.style().background = Some(transparent_black().into());
+                    cx.notify();
+                });
+            });
+
+            if let Err(error) = result {
+                view.update(cx, |view, cx| {
+                    view.errors.show(PanelError::Shell(format!(
+                        "Could not prepare the panel surface: {error}"
+                    )));
+                    cx.notify();
+                });
             }
-        }
+
+            cx.update(|cx| cx.set_global(Desktop(view)));
+        })
+        .detach();
     });
     // A timed-out engine or Keychain task must not block Runtime's Drop forever.
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
@@ -2209,8 +2206,8 @@ mod header_layout_tests {
     use crate::settings::Density;
     use gpui_kit::component::{Theme, v_flex};
     use gpui_kit::{
-        AppContext, Bounds, Context, FontWeight, Pixels, Point, Render, TestAppContext,
-        VisualTestContext, Window, WindowBounds, WindowOptions, assets, div, prelude::*, px, size,
+        Bounds, Context, FontWeight, Pixels, Render, TestAppContext, VisualTestContext, Window,
+        assets, div, prelude::*, px, size,
     };
 
     struct HeaderHarness {
@@ -2268,32 +2265,22 @@ mod header_layout_tests {
 
         for density in [Density::Comfortable, Density::Compact] {
             for body_font_size in [14., 32.] {
-                let (window, view) = cx.update(|cx| {
+                cx.update(|cx| {
                     cx.set_global(UiMetrics {
                         density,
                         body_font_size,
                         ..UiMetrics::default()
                     });
                     Theme::update(cx, |theme| theme.font_size = px(body_font_size));
-                    gpui_kit::open_window(
-                        WindowOptions {
-                            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                                origin: Point::default(),
-                                size: size(px(440.), px(460.)),
-                            })),
-                            ..Default::default()
-                        },
-                        cx,
-                        |_, cx| {
-                            cx.new(|_| HeaderHarness {
-                                title: None,
-                                content_height: px(80.),
-                                surrounding_font_size: px(14.),
-                            })
-                        },
-                    )
-                    .expect("open header layout fixture")
                 });
+                let (window, view) =
+                    crate::test_support::open_window(cx, Some(size(px(440.), px(460.))), |_, _| {
+                        HeaderHarness {
+                            title: None,
+                            content_height: px(80.),
+                            surrounding_font_size: px(14.),
+                        }
+                    });
                 let mut window_cx = VisualTestContext::from_window(window, cx);
                 window_cx.update(|window, cx| window.draw(cx).clear(cx));
                 let header = bounds(&mut window_cx, "panel-header");
@@ -2354,8 +2341,7 @@ mod pill_layout_tests {
     use super::{UiMetrics, collapsed_pill};
     use gpui_kit::component::button::Button;
     use gpui_kit::{
-        AppContext, Bounds, Context, Point, Render, TestAppContext, VisualTestContext, Window,
-        WindowBounds, WindowOptions, prelude::*, px, size,
+        Context, Render, TestAppContext, VisualTestContext, Window, prelude::*, px, size,
     };
     use halfstep_macos::PanelSize;
 
@@ -2381,21 +2367,9 @@ mod pill_layout_tests {
                 px(PanelSize::COLLAPSED.width as f32 * scale),
                 px(PanelSize::COLLAPSED.height as f32 * scale),
             );
-            let (window, _) = cx.update(|cx| {
-                cx.set_global(metrics);
-                gpui_kit::open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds {
-                            origin: Point::default(),
-                            size: overlay,
-                        })),
-                        ..Default::default()
-                    },
-                    cx,
-                    |_, cx| cx.new(|_| PillHarness),
-                )
-                .expect("open pill layout fixture")
-            });
+            cx.set_global(metrics);
+            let (window, _) =
+                crate::test_support::open_window(cx, Some(overlay), |_, _| PillHarness);
             let mut window_cx = VisualTestContext::from_window(window, cx);
             window_cx.update(|window, cx| window.draw(cx).clear(cx));
 

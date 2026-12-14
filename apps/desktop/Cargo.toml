@@ -21,8 +21,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-# Use Kit's pinned engine harness without enabling its optional Fast test backend.
-gpui = { package = "gpui-pre", version = "=0.3.11", features = ["test-support"] }
+# Match GPUI Kit's engine for the headless window tests.
+gpui = { version = "=0.3.0", features = ["test-support"] }
 markdown.workspace = true
 
 [lints]

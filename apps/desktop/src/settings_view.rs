@@ -1043,8 +1043,8 @@ mod advanced_layout_tests {
     use super::{UiMetrics, compaction_setting};
     use gpui_kit::component::{button::Button, h_flex, v_flex};
     use gpui_kit::{
-        AppContext, Bounds, Context, Point, Render, TestAppContext, VisualTestContext, Window,
-        WindowBounds, WindowOptions, assets, div, prelude::*, px, size,
+        Context, Render, TestAppContext, VisualTestContext, Window, assets, div, prelude::*, px,
+        size,
     };
 
     struct AdvancedHarness;
@@ -1075,22 +1075,11 @@ mod advanced_layout_tests {
     #[gpui::test]
     fn the_compaction_row_shows_the_whole_threshold_control(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (window, _) = cx
-            .update(|cx| {
-                cx.set_global(UiMetrics::default());
-                gpui_kit::open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds {
-                            origin: Point::default(),
-                            size: size(px(380.), px(600.)),
-                        })),
-                        ..Default::default()
-                    },
-                    cx,
-                    |_, cx| cx.new(|_| AdvancedHarness),
-                )
-            })
-            .expect("open advanced layout fixture");
+        cx.set_global(UiMetrics::default());
+        let (window, _) =
+            crate::test_support::open_window(cx, Some(size(px(380.), px(600.))), |_, _| {
+                AdvancedHarness
+            });
         let mut cx = VisualTestContext::from_window(window, cx);
         cx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -1119,8 +1108,7 @@ mod setting_row_layout_tests {
     use crate::ui_kit::{segmented, setting_row};
     use gpui_kit::component::{button::Button, v_flex};
     use gpui_kit::{
-        AppContext, Bounds, Context, Point, Render, TestAppContext, VisualTestContext, Window,
-        WindowBounds, WindowOptions, div, prelude::*, px, size,
+        Context, Render, TestAppContext, VisualTestContext, Window, div, prelude::*, px, size,
     };
 
     struct RowHarness;
@@ -1157,25 +1145,14 @@ mod setting_row_layout_tests {
             (Density::Compact, 380.),
             (Density::Compact, 520.),
         ] {
-            let (window, _) = cx
-                .update(|cx| {
-                    cx.set_global(UiMetrics {
-                        density,
-                        ..UiMetrics::default()
-                    });
-                    gpui_kit::open_window(
-                        WindowOptions {
-                            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                                origin: Point::default(),
-                                size: size(px(width), px(400.)),
-                            })),
-                            ..Default::default()
-                        },
-                        cx,
-                        |_, cx| cx.new(|_| RowHarness),
-                    )
-                })
-                .expect("open setting row fixture");
+            cx.set_global(UiMetrics {
+                density,
+                ..UiMetrics::default()
+            });
+            let (window, _) =
+                crate::test_support::open_window(cx, Some(size(px(width), px(400.))), |_, _| {
+                    RowHarness
+                });
             let mut cx = VisualTestContext::from_window(window, cx);
             cx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -1205,8 +1182,7 @@ mod screen_sharing_layout_tests {
     use super::{UiMetrics, screen_sharing_setting};
     use gpui_kit::component::{Sizable, switch::Switch, v_flex};
     use gpui_kit::{
-        AppContext, Bounds, Context, Point, Render, TestAppContext, VisualTestContext, Window,
-        WindowBounds, WindowOptions, prelude::*, px, size,
+        Context, Render, TestAppContext, VisualTestContext, Window, prelude::*, px, size,
     };
 
     struct ScreenSharingHarness;
@@ -1235,22 +1211,11 @@ mod screen_sharing_layout_tests {
     #[gpui::test]
     fn screen_sharing_switch_stays_inside_the_panel(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (window, _) = cx
-            .update(|cx| {
-                cx.set_global(UiMetrics::default());
-                gpui_kit::open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds {
-                            origin: Point::default(),
-                            size: size(px(380.), px(600.)),
-                        })),
-                        ..Default::default()
-                    },
-                    cx,
-                    |_, cx| cx.new(|_| ScreenSharingHarness),
-                )
-            })
-            .expect("open screen sharing layout fixture");
+        cx.set_global(UiMetrics::default());
+        let (window, _) =
+            crate::test_support::open_window(cx, Some(size(px(380.), px(600.))), |_, _| {
+                ScreenSharingHarness
+            });
         let mut cx = VisualTestContext::from_window(window, cx);
         cx.update(|window, cx| window.draw(cx).clear(cx));
 

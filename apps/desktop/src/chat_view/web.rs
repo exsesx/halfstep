@@ -628,10 +628,7 @@ fn cut(text: &str, limit: usize) -> String {
 mod tests {
     use super::*;
     use crate::chat_view::{ChatView, alignment_tests::fixture_with};
-    use gpui_kit::{
-        AppContext, Bounds, Point, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
-        size,
-    };
+    use gpui_kit::{Bounds, TestAppContext, VisualTestContext, size};
     use halfstep_core::SessionSnapshot;
 
     const CITED_URL: &str =
@@ -898,20 +895,11 @@ mod tests {
             gpui_kit::init(cx);
             cx.set_global(UiMetrics::default());
         });
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(WINDOW_WIDTH), px(480.)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| cx.new(|cx| fixture_with(session, window, cx)),
-            )
-            .expect("open sources fixture")
-        });
+        let (window, view) = crate::test_support::open_window(
+            cx,
+            Some(size(px(WINDOW_WIDTH), px(480.))),
+            |window, cx| fixture_with(session, window, cx),
+        );
         let mut window_cx = VisualTestContext::from_window(window, cx);
         draw(&mut window_cx);
 

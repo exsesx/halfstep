@@ -617,10 +617,7 @@ impl ChatView {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{
-        AppContext, Bounds, Modifiers, Point, TestAppContext, VisualTestContext, WindowBounds,
-        WindowOptions, size,
-    };
+    use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, size};
 
     use super::*;
     use crate::chat_view::alignment_tests::fixture_with;
@@ -708,20 +705,10 @@ mod tests {
         height: f32,
         cx: &mut TestAppContext,
     ) -> (VisualTestContext, gpui_kit::Entity<ChatView>) {
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(440.), px(height)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| cx.new(|cx| fixture_with(session, window, cx)),
-            )
-            .expect("open outline fixture")
-        });
+        let (window, view) =
+            crate::test_support::open_window(cx, Some(size(px(440.), px(height))), |window, cx| {
+                fixture_with(session, window, cx)
+            });
         let mut window_cx = VisualTestContext::from_window(window, cx);
         draw(&mut window_cx);
 

@@ -16,15 +16,14 @@ publish = false
 
 [workspace.dependencies]
 # Exact pins on gpui-kit and bezel-mermaid: layout and rendering tests depend on
-# their output, so upgrades are deliberate. resvg matches gpui-pre's copy;
-# gpui-component still brings resvg 0.45, a duplicate only upstream can drop.
+# their output, so upgrades are deliberate. Keep resvg aligned with GPUI.
 async-channel = "2.5"
 base64 = "0.23"
 bezel-mermaid = "=0.2.24"
 block2 = "0.6.2"
 futures-util = "0.3"
 global-hotkey = "0.9"
-gpui-kit = "=0.9.0"
+gpui-kit = "=1.0.0"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 markdown = "1.0"
 objc2 = "0.6.3"
@@ -36,7 +35,7 @@ objc2-image-io = { version = "0.3.2", default-features = false }
 objc2-quartz-core = { version = "0.3.2", default-features = false }
 objc2-screen-capture-kit = { version = "0.3.2", default-features = false }
 raw-window-handle = "0.6.2"
-resvg = { version = "=0.46.0", default-features = false }
+resvg = { version = "=0.49.0", default-features = false }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

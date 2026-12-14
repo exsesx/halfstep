@@ -242,10 +242,7 @@ mod tests {
         AudioFormat, AudioInput, AudioSink, RecognitionSession, SpeechRecognizer, SpeechSink,
         SpeechStatus,
     };
-    use gpui_kit::{
-        App, AppContext, Bounds, Point, TestAppContext, VisualTestContext, WindowBounds,
-        WindowOptions, px, size,
-    };
+    use gpui_kit::{App, AppContext, TestAppContext, VisualTestContext, px, size};
 
     use super::*;
     use crate::{appearance::UiMetrics, chat_view::alignment_tests::fixture};
@@ -315,32 +312,17 @@ mod tests {
             cx.set_global(UiMetrics::default());
         });
         let recognizer = FakeRecognizer::default();
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(440.), px(600.)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| {
-                    let recognizer = recognizer.clone();
-                    cx.new(|cx| {
-                        let mut chat = fixture(window, cx);
-                        let state = cx.new(|cx| {
-                            SpeechState::new(cx)
-                                .recognizer(recognizer)
-                                .input(SilentInput)
-                        });
-                        chat.dictation = Dictation::new(state, &chat.input, window, cx);
-                        chat
-                    })
-                },
-            )
-            .expect("open dictation fixture")
-        });
+        let (window, view) =
+            crate::test_support::open_window(cx, Some(size(px(440.), px(600.))), |window, cx| {
+                let mut chat = fixture(window, cx);
+                let state = cx.new(|cx| {
+                    SpeechState::new(cx)
+                        .recognizer(recognizer.clone())
+                        .input(SilentInput)
+                });
+                chat.dictation = Dictation::new(state, &chat.input, window, cx);
+                chat
+            });
 
         (VisualTestContext::from_window(window, cx), view, recognizer)
     }

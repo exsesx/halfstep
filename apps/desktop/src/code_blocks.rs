@@ -532,8 +532,8 @@ mod tests {
     use super::*;
     use gpui_kit::component::WindowExt;
     use gpui_kit::{
-        AnyWindowHandle, AppContext, Bounds, InputEvent, Modifiers, Pixels, Point, ScrollDelta,
-        ScrollEvent, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px,
+        AnyWindowHandle, AppContext, InputEvent, Modifiers, Pixels, ScrollDelta, ScrollEvent,
+        TestAppContext, VisualTestContext, point, px,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -579,37 +579,27 @@ mod tests {
             language: "rust".to_owned(),
             code: code.to_owned(),
         };
-        let (window, harness) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_global(UiMetrics::default());
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(400.), px(1400.)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| {
-                    cx.new(|cx| CodeBlockHarness {
-                        block: cx.new(|cx| {
-                            CodeBlockView::new(
-                                &content,
-                                Arc::new(move |_| {
-                                    resize_count.fetch_add(1, Ordering::Relaxed);
-                                }),
-                                window,
-                                cx,
-                            )
-                        }),
-                        width: px(360.),
-                        vertical_scrolls: 0,
-                    })
-                },
-            )
-            .expect("open code-block test window")
         });
+        let (window, harness) =
+            crate::test_support::open_window(cx, Some(size(px(400.), px(1400.))), |window, cx| {
+                CodeBlockHarness {
+                    block: cx.new(|cx| {
+                        CodeBlockView::new(
+                            &content,
+                            Arc::new(move |_| {
+                                resize_count.fetch_add(1, Ordering::Relaxed);
+                            }),
+                            window,
+                            cx,
+                        )
+                    }),
+                    width: px(360.),
+                    vertical_scrolls: 0,
+                }
+            });
         settle_layout(cx, window);
 
         (window, harness, resizes)
@@ -802,34 +792,24 @@ mod tests {
             language: language.to_owned(),
             code: code.to_owned(),
         };
-        let (window, harness) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_global(UiMetrics::default());
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(480.), px(1400.)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| {
-                    let block = cx.new(|cx| {
-                        let mut block = CodeBlockView::new(&content, Arc::new(|_| {}), window, cx);
-                        block.sync(&content, window, cx);
-                        block
-                    });
-
-                    cx.new(|_| CodeBlockHarness {
-                        block,
-                        width: px(440.),
-                        vertical_scrolls: 0,
-                    })
-                },
-            )
-            .expect("open diagram test window")
         });
+        let (window, harness) =
+            crate::test_support::open_window(cx, Some(size(px(480.), px(1400.))), |window, cx| {
+                let block = cx.new(|cx| {
+                    let mut block = CodeBlockView::new(&content, Arc::new(|_| {}), window, cx);
+                    block.sync(&content, window, cx);
+                    block
+                });
+
+                CodeBlockHarness {
+                    block,
+                    width: px(440.),
+                    vertical_scrolls: 0,
+                }
+            });
 
         (window, harness)
     }

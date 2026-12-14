@@ -201,8 +201,7 @@ mod layout_tests {
     use crate::appearance::UiMetrics;
     use gpui_kit::component::v_flex;
     use gpui_kit::{
-        AppContext, Bounds, Context, Point, Render, TestAppContext, VisualTestContext, Window,
-        WindowBounds, WindowOptions, prelude::*, px, size,
+        Context, Render, TestAppContext, VisualTestContext, Window, prelude::*, px, size,
     };
 
     const WIDTH: f32 = 380.;
@@ -228,22 +227,11 @@ mod layout_tests {
     }
 
     fn draw(notices: Option<PathBuf>, cx: &mut TestAppContext) -> VisualTestContext {
-        let (window, _) = cx
-            .update(|cx| {
-                cx.set_global(UiMetrics::default());
-                gpui_kit::open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds {
-                            origin: Point::default(),
-                            size: size(px(WIDTH), px(600.)),
-                        })),
-                        ..Default::default()
-                    },
-                    cx,
-                    move |_, cx| cx.new(|_| AboutHarness { notices }),
-                )
-            })
-            .expect("open about layout fixture");
+        cx.set_global(UiMetrics::default());
+        let (window, _) =
+            crate::test_support::open_window(cx, Some(size(px(WIDTH), px(600.))), |_, _| {
+                AboutHarness { notices }
+            });
         let mut cx = VisualTestContext::from_window(window, cx);
         cx.update(|window, cx| window.draw(cx).clear(cx));
 

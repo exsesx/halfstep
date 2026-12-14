@@ -17,8 +17,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Animation, AnimationExt, AnyElement, App, ClickEvent, ClipboardItem, ElementId, Entity,
-    FocusHandle, FontWeight, Half, Hsla, Keystroke, Pixels, SharedString, Transformation, Window,
-    assets, div, hsla, prelude::*, px, relative, size,
+    FocusHandle, FontWeight, Half, Hsla, IntoElement, Keystroke, Pixels, SharedString,
+    Transformation, Window, assets, div, hsla, prelude::*, px, relative, size,
 };
 
 use crate::{

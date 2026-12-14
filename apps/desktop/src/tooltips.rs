@@ -22,8 +22,9 @@ use gpui_kit::base::{
 use gpui_kit::component::{ActiveTheme, tooltip::Tooltip};
 use gpui_kit::{
     Animation, AnimationExt, AnyElement, AnyView, App, AppContext, Bounds, Context, Div, ElementId,
-    Entity, EntityId, Global, Pixels, Render, RenderOnce, SharedString, Stateful, StyleRefinement,
-    Subscription, Task, Window, WindowId, canvas, deferred, div, prelude::*, px, rems,
+    Entity, EntityId, Global, IntoElement, Pixels, Render, RenderOnce, SharedString, Stateful,
+    StyleRefinement, Subscription, Task, Window, WindowId, canvas, deferred, div, prelude::*, px,
+    rems,
 };
 
 /// How long after a tooltip hides that a neighbor still shows without delay.
@@ -505,9 +506,8 @@ mod tests {
     use crate::{appearance::UiMetrics, icon_button, panel_header};
     use gpui_kit::component::{h_flex, v_flex};
     use gpui_kit::{
-        AppContext, Bounds, Context, Entity, Pixels, Point, Render, TestAppContext,
-        VisualTestContext, Window, WindowBounds, WindowOptions, assets, div, point, prelude::*, px,
-        size,
+        Bounds, Context, Entity, Pixels, Point, Render, TestAppContext, VisualTestContext, Window,
+        assets, div, point, prelude::*, px, size,
     };
 
     const LONG_TEXT: &str = "1,234 of 1,000,000 tokens used in this conversation, \
@@ -553,20 +553,10 @@ mod tests {
             cx.set_global(UiMetrics::default());
             cx.set_reduce_motion(true);
         });
-        let (window, harness) = cx.update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(440.), px(460.)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| cx.new(|_| Harness { shows_back: true }),
-            )
-            .expect("open tooltip fixture")
-        });
+        let (window, harness) =
+            crate::test_support::open_window(cx, Some(size(px(440.), px(460.))), |_, _| Harness {
+                shows_back: true,
+            });
         let mut cx = VisualTestContext::from_window(window, cx);
         draw(&mut cx);
 

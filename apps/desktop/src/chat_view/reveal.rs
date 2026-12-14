@@ -521,8 +521,8 @@ mod tests {
 #[cfg(test)]
 mod view_tests {
     use gpui_kit::{
-        AppContext, Bounds, Entity, Modifiers, Point, ScrollDelta, ScrollEvent, TestAppContext,
-        VisualTestContext, WindowBounds, WindowOptions, point, px, size,
+        Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
+        size,
     };
     use halfstep_core::{EngineEvent, MessageStatus, SessionSnapshot};
 
@@ -568,27 +568,13 @@ mod view_tests {
             gpui_kit::init(cx);
             cx.set_global(UiMetrics::default());
         });
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(440.), px(height)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| {
-                    cx.new(|cx| {
-                        let mut chat = fixture_with(streaming_session(), window, cx);
-                        // The fixture shows content as is; this reply is still arriving.
-                        chat.message_views[1].revealing = true;
-                        chat
-                    })
-                },
-            )
-            .expect("open streaming fixture")
-        });
+        let (window, view) =
+            crate::test_support::open_window(cx, Some(size(px(440.), px(height))), |window, cx| {
+                let mut chat = fixture_with(streaming_session(), window, cx);
+                // The fixture shows content as is; this reply is still arriving.
+                chat.message_views[1].revealing = true;
+                chat
+            });
 
         (VisualTestContext::from_window(window, cx), view)
     }
