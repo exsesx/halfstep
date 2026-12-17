@@ -15,15 +15,17 @@ pub enum Provider {
     ChatGpt,
     OpenAi,
     Anthropic,
+    Gemini,
     OpenRouter,
 }
 
 impl Provider {
     /// Every provider, in the order connection lists and model menus show them.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::ChatGpt,
         Self::OpenAi,
         Self::Anthropic,
+        Self::Gemini,
         Self::OpenRouter,
     ];
 
@@ -34,6 +36,7 @@ impl Provider {
             Self::ChatGpt => "ChatGPT",
             Self::OpenAi => "OpenAI API",
             Self::Anthropic => "Anthropic",
+            Self::Gemini => "Gemini",
             Self::OpenRouter => "OpenRouter",
         }
     }

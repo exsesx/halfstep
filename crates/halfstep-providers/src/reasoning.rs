@@ -48,6 +48,13 @@ pub fn reasoning_levels(
             ..
         }) => (portable(levels), *default, Some(*can_disable)),
         _ => {
+            if selection.provider == Provider::Gemini
+                && metadata.effort_levels.is_none()
+                && let Some((levels, default)) = gemini_family_levels(&selection.model)
+            {
+                return Some(ReasoningLevels { levels, default });
+            }
+
             let sibling_needed = metadata.effort_levels.is_none()
                 || support.and_then(ReasoningSupport::default_effort).is_none();
             let sibling = sibling_needed.then(|| older_sibling(selection)).flatten();
@@ -76,11 +83,13 @@ pub fn reasoning_levels(
         return None;
     }
 
-    // Rig refuses `Off` for a model its catalog says cannot turn thinking off.
-    let off = match metadata.can_disable_thinking {
-        Some(live) => live && catalog_off != Some(false),
-        None => catalog_off == Some(true),
-    };
+    // Rig refuses `Off` for a model its catalog says cannot turn thinking off, and
+    // Gemini's Interactions API takes only thinking levels (never Off).
+    let off = selection.provider != Provider::Gemini
+        && match metadata.can_disable_thinking {
+            Some(live) => live && catalog_off != Some(false),
+            None => catalog_off == Some(true),
+        };
 
     if off {
         efforts.insert(0, ReasoningEffort::Off);
@@ -90,6 +99,38 @@ pub fn reasoning_levels(
         levels: efforts,
         default: default.and_then(from_rig),
     })
+}
+
+/// Thinking levels for Gemini 4 models released after Rig's bundled catalog snapshot.
+fn gemini_family_levels(model: &str) -> Option<(Vec<ReasoningEffort>, Option<ReasoningEffort>)> {
+    if model == "gemini-4-neon"
+        || model.starts_with("gemini-4-neon-")
+        || model == "gemini-4-hydrogen"
+        || model.starts_with("gemini-4-hydrogen-")
+    {
+        return Some((
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::XHigh,
+            ],
+            Some(ReasoningEffort::High),
+        ));
+    }
+
+    if model.starts_with("gemini-4-") {
+        return Some((
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+            ],
+            Some(ReasoningEffort::Medium),
+        ));
+    }
+
+    None
 }
 
 /// The effort a reply asks for: the request's chosen level when it is a reply and
@@ -365,6 +406,8 @@ mod tests {
             (Provider::OpenAi, "fixture-model"),
             (Provider::Anthropic, "fixture-model"),
             (Provider::Anthropic, "claude-haiku-4-5"),
+            (Provider::Gemini, "gemini-2.5-flash"),
+            (Provider::Gemini, "fixture-model"),
         ] {
             assert_eq!(
                 reasoning_levels(&selection(provider, model), &live(Some(true))),
@@ -372,6 +415,41 @@ mod tests {
                 "{model}"
             );
         }
+    }
+
+    #[test]
+    fn gemini_reasoning_levels_cover_catalog_and_gemini_4_models() {
+        let flash = reasoning_levels(
+            &selection(Provider::Gemini, "gemini-3.8-flash"),
+            &ModelMetadata::default(),
+        )
+        .expect("gemini-3.8-flash is listed");
+        assert_eq!(flash.levels, [Low, Medium, High]);
+        assert_eq!(flash.default, Some(Medium));
+
+        let lite = reasoning_levels(
+            &selection(Provider::Gemini, "gemini-3.5-flash-lite"),
+            &ModelMetadata::default(),
+        )
+        .expect("gemini-3.5-flash-lite is listed");
+        assert_eq!(lite.levels, [Minimal, Low, Medium, High]);
+        assert_eq!(lite.default, Some(Minimal));
+
+        let neon = reasoning_levels(
+            &selection(Provider::Gemini, "gemini-4-neon"),
+            &ModelMetadata::default(),
+        )
+        .expect("gemini-4-neon fallback");
+        assert_eq!(neon.levels, [Low, Medium, High, XHigh]);
+        assert_eq!(neon.default, Some(High));
+
+        let carbon = reasoning_levels(
+            &selection(Provider::Gemini, "gemini-4-carbon"),
+            &ModelMetadata::default(),
+        )
+        .expect("gemini-4-carbon fallback");
+        assert_eq!(carbon.levels, [Low, Medium, High]);
+        assert_eq!(carbon.default, Some(Medium));
     }
 
     #[test]

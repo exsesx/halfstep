@@ -674,9 +674,9 @@ impl SettingsView {
             cx,
         );
         let web_search_description = if self.settings.web_search {
-            "Replies can search and read pages, with sources. ChatGPT, OpenAI and Anthropic only. The provider runs the search, not this Mac; API searches cost about $10 per 1,000, ChatGPT uses your plan."
+            "Replies can search and read pages, with sources. ChatGPT, OpenAI, Anthropic and Gemini only. The provider runs the search, not this Mac; API searches cost about $10–$14 per 1,000, ChatGPT uses your plan."
         } else {
-            "Replies can search and read pages, with sources. ChatGPT, OpenAI and Anthropic only."
+            "Replies can search and read pages, with sources. ChatGPT, OpenAI, Anthropic and Gemini only."
         };
 
         vec![

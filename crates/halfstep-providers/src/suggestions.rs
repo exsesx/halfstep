@@ -29,13 +29,25 @@ pub(crate) fn suggestion_model(
     let prefix = match chat.provider {
         Provider::Anthropic => "claude-haiku-",
         Provider::ChatGpt | Provider::OpenAi => "gpt-",
+        Provider::Gemini => "gemini-",
         Provider::OpenRouter if chat.model.starts_with("anthropic/") => "anthropic/claude-haiku-",
         Provider::OpenRouter if chat.model.starts_with("openai/") => "openai/gpt-",
+        Provider::OpenRouter if chat.model.starts_with("google/gemini-") => "google/gemini-",
         Provider::OpenRouter => return chat.clone(),
     };
     let fast = models
         .iter()
         .filter(|model| {
+            if prefix.contains("gemini-") {
+                let id = model.id.as_str();
+
+                return id.starts_with(prefix)
+                    && id.split('-').any(|part| part == "flash")
+                    && !["image", "tts", "live", "audio", "omni", "transcribe"]
+                        .iter()
+                        .any(|kind| id.split('-').any(|part| part == *kind));
+            }
+
             (if chat.provider == Provider::Anthropic {
                 model
                     .metadata
@@ -51,7 +63,13 @@ pub(crate) fn suggestion_model(
                     .any(|part| matches!(part, "luna" | "nano" | "mini")))
         })
         .max_by_key(|model| {
-            let rank = if model.id.contains("luna") {
+            let rank = if prefix.contains("gemini-") {
+                if model.id.split('-').any(|part| part == "lite") {
+                    2
+                } else {
+                    1
+                }
+            } else if model.id.contains("luna") {
                 3
             } else if model.id.contains("nano") {
                 2
@@ -108,10 +126,14 @@ pub(crate) fn completion(
 ) -> Result<CompletionRequest, BackendError> {
     let mut completion = rig_backend::request(request)?;
 
-    let reasoning = match metadata.can_disable_thinking {
-        Some(true) => Some(Reasoning::Off),
-        Some(false) => None,
-        None => lightest_reasoning(&request.selection),
+    let reasoning = if request.selection.provider == Provider::Gemini {
+        lightest_reasoning(&request.selection)
+    } else {
+        match metadata.can_disable_thinking {
+            Some(true) => Some(Reasoning::Off),
+            Some(false) => None,
+            None => lightest_reasoning(&request.selection),
+        }
     };
     match reasoning {
         Some(Reasoning::Off) => {
@@ -129,6 +151,17 @@ pub(crate) fn completion(
 /// The least reasoning `selection` accepts, or `None` to leave the model's default
 /// when the catalog does not list its controls.
 fn lightest_reasoning(selection: &ModelSelection) -> Option<Reasoning> {
+    if selection.provider == Provider::Gemini {
+        // Gemini's Interactions API accepts thinking levels, never Off or budgets.
+        let levels = reasoning::reasoning_levels(selection, &crate::ModelMetadata::default())?;
+
+        return levels
+            .levels
+            .into_iter()
+            .find(|effort| matches!(effort, ReasoningEffort::Minimal | ReasoningEffort::Low))
+            .map(reasoning::to_rig);
+    }
+
     const LIGHTEST_FIRST: [Effort; 6] = [
         Effort::Minimal,
         Effort::Low,
@@ -288,6 +321,77 @@ mod tests {
             "thinking would count against a short limit"
         );
         assert_eq!(nano["reasoning"]["effort"], "minimal");
+
+        input.selection.provider = Provider::Gemini;
+        input.selection.model = "gemini-3.5-flash-lite".to_owned();
+        let gemini_lite = encoded(
+            rig_core::providers::gemini::GeminiConfig::new("test-key")
+                .connect(rig_core::test_utils::SilentStreamingClient)
+                .interactions("gemini-3.5-flash-lite")
+                .wire
+                .encode(
+                    completion(&input, &Default::default()).unwrap(),
+                    Mode::Streaming,
+                )
+                .unwrap(),
+        );
+        assert_eq!(
+            gemini_lite["generation_config"]["thinking_level"],
+            "minimal"
+        );
+
+        input.selection.model = "gemini-2.5-flash".to_owned();
+        let gemini_25 = encoded(
+            rig_core::providers::gemini::GeminiConfig::new("test-key")
+                .connect(rig_core::test_utils::SilentStreamingClient)
+                .interactions("gemini-2.5-flash")
+                .wire
+                .encode(
+                    completion(&input, &Default::default()).unwrap(),
+                    Mode::Streaming,
+                )
+                .unwrap(),
+        );
+        assert!(
+            gemini_25
+                .pointer("/generation_config/thinking_level")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn gemini_suggestions_prefer_flash_lite_over_flash_and_skip_media_variants() {
+        let chat = selection(Provider::Gemini, "gemini-4-neon");
+        let models = [
+            "gemini-4-neon",
+            "gemini-3.8-flash",
+            "gemini-3.8-flash-tts",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite-image",
+        ]
+        .map(|id| crate::AvailableModel {
+            id: id.into(),
+            name: id.into(),
+            metadata: Default::default(),
+        });
+
+        assert_eq!(
+            suggestion_model(&chat, &models).model,
+            "gemini-3.5-flash-lite"
+        );
+
+        let router_chat = selection(Provider::OpenRouter, "google/gemini-4-neon");
+        let router_models = ["google/gemini-3.8-flash", "google/gemini-3.5-flash-lite"].map(|id| {
+            crate::AvailableModel {
+                id: id.into(),
+                name: id.into(),
+                metadata: Default::default(),
+            }
+        });
+        assert_eq!(
+            suggestion_model(&router_chat, &router_models).model,
+            "google/gemini-3.5-flash-lite"
+        );
     }
 
     #[test]

@@ -23,7 +23,7 @@ pub fn supports_fast_mode(selection: &ModelSelection) -> bool {
                 at_least(id, "claude-fable-", (5, 2)) || at_least(id, "claude-opus-", (5, 5))
             }
             Provider::OpenAi | Provider::ChatGpt => at_least(id, "gpt-", (6, 0)),
-            Provider::OpenRouter => false,
+            Provider::Gemini | Provider::OpenRouter => false,
         };
     };
 
@@ -168,6 +168,8 @@ mod tests {
             (Provider::OpenAi, "gpt-5-nano"),
             (Provider::OpenRouter, "anthropic/claude-opus-5.5"),
             (Provider::OpenRouter, "openai/gpt-6.1-sol"),
+            (Provider::Gemini, "gemini-4-neon"),
+            (Provider::Gemini, "gemini-3.8-flash"),
             (Provider::OpenAi, "fixture-model"),
         ];
 

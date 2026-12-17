@@ -34,10 +34,19 @@ pub(crate) fn openai_tool() -> ProviderToolDefinition {
     ProviderToolDefinition::new("web_search")
 }
 
+/// Gemini's hosted Google Search grounding and URL reading.
+pub(crate) fn gemini_tools() -> Vec<ProviderToolDefinition> {
+    vec![
+        ProviderToolDefinition::new("google_search"),
+        ProviderToolDefinition::new("url_context"),
+    ]
+}
+
 /// The web step a provider stream item starts, if it is one.
 ///
-/// Reads a Claude `server_tool_use` block or an OpenAI `web_search_call` item. Results
-/// and every other item are not steps.
+/// Reads a Claude `server_tool_use` block, an OpenAI `web_search_call` item, or a
+/// Gemini `google_search_call` / `url_context_call` step. Results and every other
+/// item are not steps.
 pub(crate) fn activity(item: &Value) -> Option<WebActivity> {
     match item.get("type")?.as_str()? {
         "server_tool_use" => {
@@ -67,21 +76,74 @@ pub(crate) fn activity(item: &Value) -> Option<WebActivity> {
                 _ => None,
             }
         }
+        "google_search_call" => {
+            let arguments = item.get("arguments");
+            let query = arguments
+                .and_then(|args| args.get("query").and_then(Value::as_str))
+                .or_else(|| {
+                    arguments
+                        .and_then(|args| args.pointer("/queries/0"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::to_owned);
+
+            Some(WebActivity::Searching { query })
+        }
+        "url_context_call" => {
+            let arguments = item.get("arguments");
+            let url = arguments
+                .and_then(|args| args.pointer("/urls/0").and_then(Value::as_str))
+                .or_else(|| arguments.and_then(|args| args.get("url").and_then(Value::as_str)))?;
+
+            page(url.to_owned())
+        }
         _ => None,
     }
 }
 
-/// A successfully fetched page is a source even when the answer has no URL citation.
-pub(crate) fn fetched(item: &Value) -> Option<WebSource> {
-    if item["type"] != "web_fetch_tool_result" || item["content"]["type"] != "web_fetch_result" {
-        return None;
-    }
+/// Successfully fetched pages are sources even when the answer has no URL citation.
+pub(crate) fn fetched_sources(item: &Value) -> Vec<WebSource> {
+    match item.get("type").and_then(Value::as_str) {
+        Some("web_fetch_tool_result") => {
+            if item["content"]["type"] != "web_fetch_result" {
+                return Vec::new();
+            }
 
-    source(
-        item["content"]["url"].as_str()?,
-        item.pointer("/content/content/title")
-            .and_then(Value::as_str),
-    )
+            item["content"]["url"]
+                .as_str()
+                .and_then(|url| {
+                    source(
+                        url,
+                        item.pointer("/content/content/title")
+                            .and_then(Value::as_str),
+                    )
+                })
+                .into_iter()
+                .collect()
+        }
+        Some("url_context_result") => item
+            .get("result")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|entry| {
+                !matches!(
+                    entry.get("status").and_then(Value::as_str),
+                    Some("unsafe" | "error" | "failed")
+                )
+            })
+            .filter_map(|entry| {
+                let url = entry
+                    .get("url")
+                    .or_else(|| entry.get("retrieved_url"))
+                    .and_then(Value::as_str)?;
+                let title = entry.get("title").and_then(Value::as_str);
+
+                source(url, title)
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Separates text around provider-run web steps for both stream adapters.
@@ -266,6 +328,48 @@ mod tests {
             })
         );
         assert_eq!(activity(&unknown_page), None);
+    }
+
+    #[test]
+    fn gemini_web_steps_and_fetched_pages_map_cleanly() {
+        let search_single =
+            json!({"type": "google_search_call", "arguments": {"query": "rust 1.99"}});
+        let search_many =
+            json!({"type": "google_search_call", "arguments": {"queries": ["halfstep", "gpui"]}});
+        let url_call = json!({"type": "url_context_call", "arguments": {"urls": ["https://aistudio.google.com/docs"]}});
+        let url_result = json!({
+            "type": "url_context_result",
+            "result": [
+                {"url": "https://aistudio.google.com/docs", "title": "Gemini API", "status": "success"},
+                {"url": "https://blocked.example/x", "status": "unsafe"}
+            ]
+        });
+
+        assert_eq!(
+            activity(&search_single),
+            Some(WebActivity::Searching {
+                query: Some("rust 1.99".into())
+            })
+        );
+        assert_eq!(
+            activity(&search_many),
+            Some(WebActivity::Searching {
+                query: Some("halfstep".into())
+            })
+        );
+        assert_eq!(
+            activity(&url_call),
+            Some(WebActivity::Reading {
+                url: "https://aistudio.google.com/docs".into()
+            })
+        );
+        assert_eq!(
+            fetched_sources(&url_result),
+            vec![WebSource {
+                url: "https://aistudio.google.com/docs".into(),
+                title: Some("Gemini API".into()),
+            }]
+        );
     }
 
     #[test]

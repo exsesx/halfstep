@@ -20,6 +20,7 @@ pub(crate) fn display_name_cow(selection: &ModelSelection) -> Cow<'_, str> {
 
     claude_name(id)
         .or_else(|| gpt_name(id))
+        .or_else(|| gemini_name(id))
         .map(Cow::Owned)
         .unwrap_or(Cow::Borrowed(selection.model.as_str()))
 }
@@ -83,6 +84,34 @@ fn gpt_name(id: &str) -> Option<String> {
     Some(format!("GPT {version}{variant}"))
 }
 
+fn gemini_name(id: &str) -> Option<String> {
+    let suffix = id.strip_prefix("gemini-")?;
+    let mut parts = suffix.split('-');
+    let version = parts.next()?;
+    if !version
+        .split('.')
+        .all(|segment| !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+
+    let variant = match (parts.next(), parts.next(), parts.next()) {
+        (Some("argon"), None, None) => " Argon",
+        (Some("carbon"), None, None) => " Carbon",
+        (Some("neon"), None, None) => " Neon",
+        (Some("hydrogen"), None, None) => " Hydrogen",
+        (Some("pro"), None, None) => " Pro",
+        (Some("pro"), Some("preview"), None) => " Pro Preview",
+        (Some("flash"), None, None) => " Flash",
+        (Some("flash"), Some("preview"), None) => " Flash Preview",
+        (Some("flash"), Some("lite"), None) => " Flash-Lite",
+        (Some("flash"), Some("lite"), Some("preview")) => " Flash-Lite Preview",
+        _ => return None,
+    };
+
+    Some(format!("Gemini {version}{variant}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +166,10 @@ mod tests {
             ("gpt-4o", "gpt-4o"),
             ("openai/gpt-6.1-sol", "GPT 6.1 Sol"),
             ("claude-sonnet-4-6", "Sonnet 4.6"),
+            ("gemini-4-neon", "Gemini 4 Neon"),
+            ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+            ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite"),
+            ("google/gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview"),
         ] {
             let selection = ModelSelection {
                 model: id.into(),

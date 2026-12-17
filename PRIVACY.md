@@ -69,15 +69,15 @@ conversation never sends one, and nothing is requested while the panel is
 collapsed.
 
 **Conversation titles.** When a conversation's first reply finishes, Halfstep asks
-a fast model from the same connection and account's model list (a Claude Haiku or
-GPT-6 Luna model when the account offers one, else the chat model itself) for a
-short title. The
+a fast model from the same connection and account's model list (a Claude Haiku,
+GPT-6 Luna, or Gemini Flash-Lite model when the account offers one, else the chat
+model itself) for a short title. The
 request carries the typed text of the first four messages at most; attached files
 and images are named but not sent. Regenerate title sends the same request again. A
 conversation you renamed is never retitled automatically.
 
-**Search the web** (Settings, off by default) lets replies on ChatGPT, OpenAI and
-Anthropic connections use the provider's own web search and page reading.
+**Search the web** (Settings, off by default) lets replies on ChatGPT, OpenAI,
+Anthropic and Gemini connections use the provider's own web search and page reading.
 OpenRouter replies never do. While it is on, the provider decides during a reply
 whether to search, sends the search queries to its search service, and opens pages
 itself: the site sees the provider's request, not this Mac's, and the provider
@@ -85,7 +85,8 @@ receives the queries, the addresses and the page text under that account's data
 policy. Claude can open a page only if its address appeared in your message or in
 an earlier search or page result, at most three searches and three pages per
 reply. API searches are billed by the provider (about $10 per 1,000 on OpenAI and
-Anthropic); ChatGPT plan searches use the plan. Halfstep shows each search or page
+Anthropic; Gemini includes a free monthly allowance and then about $14 per 1,000 on
+Gemini 3 and newer models); ChatGPT plan searches use the plan. Halfstep shows each search or page
 while it runs, and keeps the reply's text, its source links and the list of cited
 pages; search results and page text are not stored or sent again, so a follow-up
 question may search again. Summaries and next-message suggestions never search.

@@ -41,6 +41,9 @@ fn family_limits(selection: &ModelSelection) -> (usize, u64) {
     if id.starts_with("gpt-6-") || id.starts_with("gpt-6.") {
         return (922_000, 128_000);
     }
+    if id.starts_with("gemini-") {
+        return (1_048_576, 65_536);
+    }
 
     (128_000, 128_000)
 }
@@ -65,6 +68,7 @@ fn vendor(provider: Provider) -> &'static str {
         Provider::ChatGpt => "chatgpt",
         Provider::OpenAi => "openai",
         Provider::Anthropic => "anthropic",
+        Provider::Gemini => "gcp.gemini",
         Provider::OpenRouter => "openrouter",
     }
 }
@@ -107,6 +111,14 @@ mod tests {
         assert_eq!(
             output_limit(&selection(Provider::Anthropic, "claude-fable-5-2")),
             Some(128_000)
+        );
+        assert_eq!(
+            context_window(&selection(Provider::Gemini, "gemini-4-argon")),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            context_window(&selection(Provider::Gemini, "gemini-4-neon")),
+            Some(1_048_576)
         );
         assert_eq!(
             context_window(&selection(Provider::OpenAi, "fixture-model")),

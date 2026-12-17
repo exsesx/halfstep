@@ -32,6 +32,7 @@ pub(crate) async fn models(
     let endpoint = match provider {
         Provider::Anthropic => "https://api.anthropic.com/v1/models",
         Provider::OpenAi => "https://api.openai.com/v1/models",
+        Provider::Gemini => "https://generativelanguage.googleapis.com/v1beta/models",
         Provider::OpenRouter => "https://openrouter.ai/api/v1/models",
         Provider::ChatGpt => {
             return Err(failure(
@@ -59,8 +60,17 @@ async fn fetch(
             if let Some(after) = &after {
                 url.query_pairs_mut().append_pair("after_id", after);
             }
+        } else if provider == Provider::Gemini {
+            url.query_pairs_mut().append_pair("pageSize", "1000");
+            if let Some(after) = &after {
+                url.query_pairs_mut().append_pair("pageToken", after);
+            }
         }
-        let mut request = http.get(url).bearer_auth(key);
+        let mut request = if provider == Provider::Gemini {
+            http.get(url).header("x-goog-api-key", key)
+        } else {
+            http.get(url).bearer_auth(key)
+        };
         if provider == Provider::Anthropic {
             request = request.header("anthropic-version", "2026-10-21");
         }
@@ -71,24 +81,43 @@ async fn fetch(
         let status = response.status();
         if !status.is_success() {
             let body = response.json::<Value>().await.unwrap_or(Value::Null);
+            let code = body
+                .pointer("/error/details")
+                .and_then(Value::as_array)
+                .and_then(|details| {
+                    details
+                        .iter()
+                        .find_map(|item| item.get("reason").and_then(Value::as_str))
+                })
+                .or_else(|| body.pointer("/error/code").and_then(Value::as_str))
+                .or_else(|| body.pointer("/error/type").and_then(Value::as_str))
+                .or_else(|| body.pointer("/error/status").and_then(Value::as_str));
 
-            return Err(responses::api_error(
-                Some(status.as_u16()),
-                body.pointer("/error/code")
-                    .or_else(|| body.pointer("/error/type"))
-                    .and_then(Value::as_str),
-            ));
+            return Err(responses::api_error(Some(status.as_u16()), code));
         }
         let body = response.json::<Value>().await.map_err(|_| malformed())?;
-        let data = body["data"].as_array().ok_or_else(malformed)?;
+        let list_key = if provider == Provider::Gemini {
+            "models"
+        } else {
+            "data"
+        };
+        let data = body[list_key].as_array().ok_or_else(malformed)?;
         models.extend(data.iter().filter_map(|model| parse(provider, model)));
-        if provider != Provider::Anthropic || body["has_more"] != true {
+        let next_cursor = match provider {
+            Provider::Anthropic if body["has_more"] == true => Some(
+                body["last_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(malformed)?,
+            ),
+            Provider::Gemini => body["nextPageToken"]
+                .as_str()
+                .filter(|token| !token.is_empty()),
+            _ => None,
+        };
+        let Some(cursor) = next_cursor else {
             break;
-        }
-        let cursor = body["last_id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(malformed)?;
+        };
         if after.as_deref() == Some(cursor) {
             return Err(malformed());
         }
@@ -106,6 +135,10 @@ fn malformed() -> BackendError {
 }
 
 pub(crate) fn parse(provider: Provider, model: &Value) -> Option<AvailableModel> {
+    if provider == Provider::Gemini {
+        return parse_gemini(model);
+    }
+
     let id = model["id"].as_str()?;
     if provider == Provider::OpenAi && !chat_model(id) {
         return None;
@@ -130,7 +163,7 @@ pub(crate) fn parse(provider: Provider, model: &Value) -> Option<AvailableModel>
             max_output_tokens: positive(model.pointer("/top_provider/max_completion_tokens")),
             ..ModelMetadata::default()
         },
-        Provider::OpenAi | Provider::ChatGpt => ModelMetadata::default(),
+        Provider::OpenAi | Provider::ChatGpt | Provider::Gemini => ModelMetadata::default(),
     };
 
     Some(AvailableModel {
@@ -142,6 +175,85 @@ pub(crate) fn parse(provider: Provider, model: &Value) -> Option<AvailableModel>
             .to_owned(),
         metadata,
     })
+}
+
+fn parse_gemini(model: &Value) -> Option<AvailableModel> {
+    let raw_name = model["name"].as_str().map(str::trim).unwrap_or_default();
+    let stripped = raw_name.strip_prefix("models/").unwrap_or(raw_name);
+    let id = (!stripped.is_empty()).then_some(stripped).or_else(|| {
+        model["baseModelId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    })?;
+
+    let supports_generate = model["supportedGenerationMethods"]
+        .as_array()
+        .is_some_and(|methods| {
+            methods
+                .iter()
+                .any(|method| method.as_str() == Some("generateContent"))
+        });
+    if !supports_generate || !gemini_chat_model(id) {
+        return None;
+    }
+
+    let metadata = ModelMetadata {
+        context_window: positive(model.get("inputTokenLimit"))
+            .and_then(|value| usize::try_from(value).ok()),
+        max_output_tokens: positive(model.get("outputTokenLimit")),
+        ..ModelMetadata::default()
+    };
+    let name = model["displayName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(id);
+
+    Some(AvailableModel {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        metadata,
+    })
+}
+
+/// Gemini's Models API includes embeddings, media, audio, and specialized agent endpoints;
+/// keep general text/multimodal chat models.
+fn gemini_chat_model(id: &str) -> bool {
+    let family = id.starts_with("gemini-") || id.starts_with("gemma-4-");
+    if !family {
+        return false;
+    }
+
+    if [
+        "nano-banana",
+        "computer-use",
+        "deep-research",
+        "native-audio",
+    ]
+    .iter()
+    .any(|needle| id.contains(needle))
+    {
+        return false;
+    }
+
+    ![
+        "tts",
+        "image",
+        "live",
+        "audio",
+        "transcribe",
+        "robotics",
+        "embedding",
+        "aqa",
+        "veo",
+        "lyria",
+        "imagen",
+        "omni",
+        "antigravity",
+    ]
+    .iter()
+    .any(|kind| id.split('-').any(|part| part == *kind))
 }
 
 /// The levels Anthropic's `capabilities.effort` marks supported, lightest first.
@@ -230,6 +342,146 @@ mod tests {
         assert_eq!(models.len(), 2);
         assert_eq!(models[1].metadata.max_output_tokens, Some(256_000));
         assert_eq!(models[1].metadata.context_window, Some(2_000_000));
+    }
+
+    #[tokio::test]
+    async fn gemini_catalog_follows_pages_uses_api_key_header_and_filters_non_chat_models() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1beta/models", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let pages = [
+                json!({
+                    "models": [
+                        {
+                            "name": "models/gemini-3.8-flash",
+                            "displayName": "Gemini 3.8 Flash",
+                            "inputTokenLimit": 1_048_576,
+                            "outputTokenLimit": 65_536,
+                            "supportedGenerationMethods": ["generateContent", "countTokens"]
+                        },
+                        {
+                            "name": "models/gemini-embedding-001",
+                            "displayName": "Gemini Embedding",
+                            "supportedGenerationMethods": ["embedContent"]
+                        },
+                        {
+                            "name": "models/gemini-3.8-flash-tts",
+                            "displayName": "Gemini 3.8 Flash TTS",
+                            "supportedGenerationMethods": ["generateContent"]
+                        },
+                        {
+                            "name": "models/gemini-nano-banana-2.1",
+                            "displayName": "Nano Banana 2.1",
+                            "supportedGenerationMethods": ["generateContent"]
+                        }
+                    ],
+                    "nextPageToken": "page-2"
+                }),
+                json!({
+                    "models": [
+                        {
+                            "name": "models/gemini-4-neon",
+                            "displayName": "Gemini 4 Neon",
+                            "inputTokenLimit": 1_048_576,
+                            "outputTokenLimit": 65_536,
+                            "supportedGenerationMethods": ["generateContent"]
+                        }
+                    ]
+                }),
+            ];
+
+            for (page, body) in pages.into_iter().enumerate() {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0; 8192];
+                let count = socket.read(&mut buffer).await.unwrap();
+                let request = String::from_utf8_lossy(&buffer[..count]);
+                assert!(request.contains("x-goog-api-key: gemini-fixture-key"));
+                assert!(!request.contains("key=gemini-fixture-key"));
+                assert!(!request.to_ascii_lowercase().contains("authorization:"));
+                if page == 1 {
+                    assert!(request.contains("pageToken=page-2"));
+                }
+                let body = body.to_string();
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let models = fetch(
+            Provider::Gemini,
+            "gemini-fixture-key",
+            &crate::network::client().unwrap(),
+            &endpoint,
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-3.8-flash");
+        assert_eq!(models[0].name, "Gemini 3.8 Flash");
+        assert_eq!(models[0].metadata.context_window, Some(1_048_576));
+        assert_eq!(models[0].metadata.max_output_tokens, Some(65_536));
+        assert_eq!(models[1].id, "gemini-4-neon");
+        assert_eq!(models[1].name, "Gemini 4 Neon");
+    }
+
+    #[tokio::test]
+    async fn gemini_invalid_key_maps_to_authentication() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1beta/models", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            let _ = socket.read(&mut buffer).await.unwrap();
+            let body = json!({
+                "error": {
+                    "code": 400,
+                    "message": "API key not valid.",
+                    "status": "INVALID_ARGUMENT",
+                    "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "API_KEY_INVALID"}]
+                }
+            })
+            .to_string();
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let error = fetch(
+            Provider::Gemini,
+            "bad-key",
+            &crate::network::client().unwrap(),
+            &endpoint,
+        )
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+
+        assert_eq!(error.kind(), FailureKind::Authentication);
     }
 
     #[test]

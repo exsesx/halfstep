@@ -184,7 +184,9 @@ fn fast_mode_tooltip(provider: Provider) -> &'static str {
     match provider {
         Provider::ChatGpt => "1.5x speed\nMore usage",
         Provider::Anthropic => "Up to 2.5x speed\nHigher price",
-        Provider::OpenAi | Provider::OpenRouter => "Faster replies\nHigher price",
+        Provider::OpenAi | Provider::Gemini | Provider::OpenRouter => {
+            "Faster replies\nHigher price"
+        }
     }
 }
 

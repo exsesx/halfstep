@@ -2,8 +2,8 @@
 //!
 //! ChatGPT plan usage is the default, through the documented
 //! [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source)
-//! flow and direct Responses requests. OpenAI, Anthropic, and OpenRouter API keys are
-//! explicit alternatives through Rig. A failed sign-in, missing key, unavailable model,
+//! flow and direct Responses requests. OpenAI, Anthropic, Gemini, and OpenRouter API keys
+//! are explicit alternatives through Rig. A failed sign-in, missing key, unavailable model,
 //! or usage limit never switches to another, separately billed provider; changing
 //! providers is always the user's choice. Models come from each account's live
 //! catalog, and no entitlement is assumed at startup.
@@ -53,23 +53,25 @@
 //!   current Claude models reject; OpenRouter uses the same shape.
 //! - Only replies use prompt caching. Anthropic and OpenRouter send a five-minute
 //!   `cache_control`; the OpenAI API caches automatically with the conversation ID as
-//!   `prompt_cache_key`; ChatGPT caches automatically and is sent neither field.
+//!   `prompt_cache_key`; ChatGPT and Gemini cache automatically and are sent neither field.
 //!   Anthropic message threads are not used: compaction, pins, and resume rewrite the
 //!   request. Each reply logs its token counts, including cached input, to diagnostics.
 //! - Search the web attaches the provider's own tools to replies only: Anthropic
 //!   `web_search` and `web_fetch` (three uses each, pages capped at 20,000 tokens),
-//!   OpenAI and ChatGPT `web_search`, nothing for OpenRouter. The definitions never
-//!   change between replies, so they keep the cached prefix stable. Anthropic's
-//!   `pause_turn` fails the reply as incomplete rather than reading as a stop.
+//!   OpenAI and ChatGPT `web_search`, Gemini `google_search` and `url_context`, nothing
+//!   for OpenRouter. The definitions never change between replies, so they keep the cached
+//!   prefix stable. Anthropic's `pause_turn` fails the reply as incomplete rather than
+//!   reading as a stop.
 //! - Fast mode, offered by [`supports_fast_mode`] for documented supported families
 //!   and bundled models, adds `service_tier: "priority"` for OpenAI and ChatGPT and `speed: "fast"`
 //!   for current Claude Fable and Opus models. Only replies run fast, and different speeds do not share a
 //!   prompt cache.
 //! - A reply's thinking effort, from the levels [`reasoning_levels`] offers, goes as
-//!   Rig's reasoning option for the API providers and as `reasoning.effort` for
-//!   ChatGPT, with Off spelled `none`. A level the model no longer accepts sends
-//!   nothing, and only replies carry one.
-//! - PDFs go natively, as text and page images the model reads: an Anthropic
+//!   Rig's reasoning option for the API providers (with Gemini 4's `xhigh` forwarded in
+//!   `generation_config.thinking_level`) and as `reasoning.effort` for ChatGPT, with Off
+//!   spelled `none`. A level the model no longer accepts sends nothing, and only replies
+//!   carry one.
+//! - PDFs go natively, as text and page images the model reads: an Anthropic or Gemini
 //!   `document` block, or an OpenAI and ChatGPT `input_file` named `document.pdf`, so
 //!   the user's file name stays local as image names do. OpenRouter gets the file and
 //!   picks its own engine: the model reads it natively where it can, and otherwise

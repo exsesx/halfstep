@@ -64,7 +64,7 @@ pub enum ConnectionStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionOverview {
     /// Local status of each supported provider, without a network validity check.
-    pub statuses: [(Provider, ConnectionStatus); 4],
+    pub statuses: [(Provider, ConnectionStatus); Provider::ALL.len()],
     /// Saved ChatGPT registrations associated with these statuses.
     pub accounts: Vec<SavedAccount>,
 }
@@ -726,6 +726,7 @@ fn api_key_name(provider: Provider) -> Result<&'static str, BackendError> {
     match provider {
         Provider::OpenAi => Ok("openai"),
         Provider::Anthropic => Ok("anthropic"),
+        Provider::Gemini => Ok("gemini"),
         Provider::OpenRouter => Ok("openrouter"),
         Provider::ChatGpt => Err(failure(
             FailureKind::Configuration,

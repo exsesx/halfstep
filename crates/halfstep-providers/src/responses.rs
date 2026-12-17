@@ -354,6 +354,10 @@ pub(crate) fn api_error(status: Option<u16>, code: Option<&str>) -> BackendError
                     | "rate_limit_error"
                     | "rate_limit_exceeded"
                     | "server_error"
+                    | "RESOURCE_EXHAUSTED"
+                    | "UNAVAILABLE"
+                    | "INTERNAL"
+                    | "DEADLINE_EXCEEDED"
                     | "subscription_sharing_usage_unavailable"
                     | "subscription_sharing_user_unavailable"
                     | "subscription_sharing_usage_limit_exceeded"
@@ -406,16 +410,35 @@ pub(crate) fn classify(status: Option<u16>, code: Option<&str>) -> BackendError 
     use ProviderCode::*;
 
     let (kind, message) = match code {
-        Some("model_not_found" | "model_not_available") => (
+        Some("API_KEY_INVALID" | "UNAUTHENTICATED") => (
+            FailureKind::Authentication,
+            "The provider rejected these credentials. Reconnect or save a valid API key.",
+        ),
+        Some("PERMISSION_DENIED") => (
+            FailureKind::Permission,
+            "This connection cannot access the selected model. Check access or select another model.",
+        ),
+        Some("model_not_found" | "model_not_available" | "NOT_FOUND") => (
             FailureKind::ModelUnavailable,
             "The selected model is unavailable. Refresh models or select another model.",
         ),
-        Some("overloaded_error" | "server_error" | "subscription_sharing_user_unavailable") => (
+        Some(
+            "overloaded_error"
+            | "server_error"
+            | "UNAVAILABLE"
+            | "INTERNAL"
+            | "DEADLINE_EXCEEDED"
+            | "subscription_sharing_user_unavailable",
+        ) => (
             FailureKind::ProviderUnavailable,
             "The provider is temporarily unavailable. Try again later.",
         ),
         Some(
-            "rate_limit_error" | "rate_limit_exceeded" | "insufficient_quota" | "billing_error",
+            "rate_limit_error"
+            | "rate_limit_exceeded"
+            | "insufficient_quota"
+            | "billing_error"
+            | "RESOURCE_EXHAUSTED",
         ) => (
             FailureKind::UsageLimit,
             "The provider's usage or rate limit was reached. Check usage and billing before trying again.",
