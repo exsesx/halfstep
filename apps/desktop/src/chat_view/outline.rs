@@ -562,12 +562,17 @@ impl ChatView {
     }
 
     fn hover_outline_tick(&mut self, position: usize, hovered: bool, cx: &mut Context<Self>) {
-        if hovered {
-            self.outline.hover = Some(position);
+        let next = if hovered {
+            Some(position)
         } else if self.outline.hover == Some(position) {
-            self.outline.hover = None;
+            None
+        } else {
+            return;
+        };
+        if next != self.outline.hover {
+            self.outline.hover = next;
+            cx.notify();
         }
-        cx.notify();
     }
 
     /// Moves the rail's chosen tick, or goes to its turn. `cursor` is the tick

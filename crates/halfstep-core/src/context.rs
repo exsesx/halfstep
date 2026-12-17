@@ -1,7 +1,7 @@
 //! Builds requests from retained history, and measures them for the usage readout.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use crate::compaction::{self, Exchange};
 use crate::store::Store;
@@ -34,25 +34,78 @@ const INSTRUCTIONS_PREAMBLE: &str =
 const CHAT_CONTEXT_PREAMBLE: &str =
     "What the user said this conversation is for. Keep it in mind in every reply:\n\n";
 
+/// Text for one planned message, kept borrowed until [`Plan::materialize`] needs an
+/// owned string so measuring context usage never copies instructions, summaries, or
+/// unfinished replies.
+enum DraftContent<'a> {
+    Borrowed(&'a str),
+    Prefixed(&'static str, &'a str),
+    WithNote(&'a str, &'static str),
+    Owned(String),
+}
+
+impl DraftContent<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Borrowed(text) => text.len(),
+            Self::Prefixed(prefix, text) => prefix.len() + text.len(),
+            Self::WithNote(text, note) => text.len() + 2 + note.len(),
+            Self::Owned(text) => text.len(),
+        }
+    }
+
+    fn into_string(self) -> String {
+        match self {
+            Self::Borrowed(text) => text.to_owned(),
+            Self::Prefixed(prefix, text) => {
+                let mut out = String::with_capacity(prefix.len() + text.len());
+                out.push_str(prefix);
+                out.push_str(text);
+
+                out
+            }
+            Self::WithNote(text, note) => {
+                let mut out = String::with_capacity(text.len() + 2 + note.len());
+                out.push_str(text);
+                out.push_str("\n\n");
+                out.push_str(note);
+
+                out
+            }
+            Self::Owned(text) => text,
+        }
+    }
+
+    #[cfg(test)]
+    fn render(&self) -> String {
+        match self {
+            Self::Borrowed(text) => (*text).to_owned(),
+            Self::Prefixed(prefix, text) => format!("{prefix}{text}"),
+            Self::WithNote(text, note) => format!("{text}\n\n{note}"),
+            Self::Owned(text) => text.clone(),
+        }
+    }
+}
+
 /// One request message before its image bytes are loaded. History text is borrowed,
 /// so measuring a request copies none of it.
-struct Draft<'session> {
+struct Draft<'a> {
     role: Role,
-    content: Cow<'session, str>,
+    content: DraftContent<'a>,
     /// The history message this draft sends, which owns any images.
-    source: Option<&'session Message>,
+    source: Option<&'a Message>,
 }
 
 /// The exact request a run would send, without image bytes.
-pub(crate) struct Plan<'session> {
-    drafts: Vec<Draft<'session>>,
+pub(crate) struct Plan<'a> {
+    drafts: Vec<Draft<'a>>,
     working_state_sources: Vec<MessageId>,
     resumed_partial: bool,
     /// The summary sent in place of earlier exchanges, with its framed size.
-    summary: Option<(&'session str, usize)>,
+    summary: Option<(&'a str, usize)>,
     summarized_through: Option<RunId>,
     /// Verbatim exchanges after the latest summary, oldest first.
-    exchanges: Vec<Exchange<'session>>,
+    exchanges: Vec<Exchange<'a>>,
     instructions_bytes: usize,
     chat_context_bytes: usize,
 }
@@ -63,13 +116,13 @@ pub(crate) struct Plan<'session> {
 ///
 /// The leading system messages are ordered from least to most often changed, so an
 /// edit to a later one keeps the provider's cached prefix up to it.
-pub(crate) fn plan<'session>(
-    session: &'session SessionSnapshot,
+pub(crate) fn plan<'a>(
+    session: &'a SessionSnapshot,
     batch: &[MessageId],
-    instructions: &str,
-) -> Plan<'session> {
-    let mut drafts = Vec::new();
-    let mut framed = |preamble: &str, text: &str| {
+    instructions: &'a str,
+) -> Plan<'a> {
+    let mut drafts = Vec::with_capacity(session.messages.len().saturating_add(5));
+    let mut framed = |preamble: &'static str, text: &'a str| {
         let text = text.trim();
 
         if text.is_empty() {
@@ -78,7 +131,7 @@ pub(crate) fn plan<'session>(
 
         drafts.push(Draft {
             role: Role::System,
-            content: Cow::Owned(format!("{preamble}{text}")),
+            content: DraftContent::Prefixed(preamble, text),
             source: None,
         });
 
@@ -102,20 +155,27 @@ pub(crate) fn plan<'session>(
         .collect::<Vec<_>>();
 
     if !pins.is_empty() {
-        let mut instructions =
-            String::from("Explicit user-maintained working state, with source message IDs:\n");
+        const HEADER: &str = "Explicit user-maintained working state, with source message IDs:\n";
+        let capacity = HEADER.len()
+            + pins
+                .iter()
+                .map(|record| record.content.len() + 48)
+                .sum::<usize>();
+        let mut instructions = String::with_capacity(capacity);
+        instructions.push_str(HEADER);
 
         for record in pins {
-            instructions.push_str(&format!(
-                "{:?} [{}]: {}\n",
+            let _ = writeln!(
+                instructions,
+                "{:?} [{}]: {}",
                 record.kind, record.source_message_id, record.content
-            ));
+            );
             working_state_sources.push(record.source_message_id);
         }
 
         drafts.push(Draft {
             role: Role::System,
-            content: Cow::Owned(instructions),
+            content: DraftContent::Owned(instructions),
             source: None,
         });
     }
@@ -131,11 +191,11 @@ pub(crate) fn plan<'session>(
     let mut included_inputs = HashSet::new();
     let mut summary = None;
     let first_verbatim = compaction.map_or(0, |(compaction, first)| {
-        let message = compaction::summary_message(&compaction.summary);
-        summary = Some((compaction.summary.as_str(), message.content.len()));
+        let content = DraftContent::Prefixed(compaction::SUMMARY_PREAMBLE, &compaction.summary);
+        summary = Some((compaction.summary.as_str(), content.len()));
         drafts.push(Draft {
-            role: message.role,
-            content: Cow::Owned(message.content),
+            role: Role::System,
+            content,
             source: None,
         });
 
@@ -174,7 +234,7 @@ pub(crate) fn plan<'session>(
         .iter()
         .map(|pending| pending.message_id)
         .collect::<HashSet<_>>();
-    let mut exchanges = Vec::new();
+    let mut exchanges = Vec::with_capacity(session.runs.len().saturating_sub(first_verbatim));
 
     for run in &session.runs[first_verbatim..] {
         let mut exchange = Exchange {
@@ -185,10 +245,10 @@ pub(crate) fn plan<'session>(
             request_bytes: 0,
             image_bytes: 0,
         };
-        let mut send = |message: &'session Message, note: Option<&str>| {
+        let mut send = |message: &'a Message, note: Option<&'static str>| {
             let content = match note {
-                Some(note) => Cow::Owned(format!("{}\n\n{note}", message.content)),
-                None => Cow::Borrowed(message.content.as_str()),
+                Some(note) => DraftContent::WithNote(message.content.as_str(), note),
+                None => DraftContent::Borrowed(message.content.as_str()),
             };
             exchange.messages.push(message);
             exchange.request_bytes += content.len() + image_load(message);
@@ -227,7 +287,7 @@ pub(crate) fn plan<'session>(
         {
             drafts.push(Draft {
                 role: message.role,
-                content: Cow::Borrowed(message.content.as_str()),
+                content: DraftContent::Borrowed(message.content.as_str()),
                 source: Some(message),
             });
         }
@@ -236,7 +296,7 @@ pub(crate) fn plan<'session>(
     if resumed_partial {
         drafts.push(Draft {
             role: Role::System,
-            content: Cow::Borrowed(RESUMED_NOTE),
+            content: DraftContent::Borrowed(RESUMED_NOTE),
             source: None,
         });
     }
@@ -335,7 +395,7 @@ impl<'session> Plan<'session> {
                 .collect::<Result<Vec<_>, _>>()?;
             messages.push(ContextMessage {
                 role: draft.role,
-                content: draft.content.into_owned(),
+                content: draft.content.into_string(),
                 images,
             });
         }
@@ -503,7 +563,11 @@ mod tests {
 
         assert_eq!(plan.working_state_sources.len(), 1);
         assert_eq!(
-            plan.drafts[0].content.matches("Halfstep is ready").count(),
+            plan.drafts[0]
+                .content
+                .render()
+                .matches("Halfstep is ready")
+                .count(),
             1
         );
     }
@@ -526,7 +590,7 @@ mod tests {
         let contents = layered
             .drafts
             .iter()
-            .map(|draft| &*draft.content)
+            .map(|draft| draft.content.render())
             .collect::<Vec<_>>();
         assert_eq!(
             contents[0],

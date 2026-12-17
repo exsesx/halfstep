@@ -143,7 +143,17 @@ pub(crate) async fn stream_body(
     let unparsed = Arc::new(AtomicUsize::new(0));
     let received = Arc::clone(&unparsed);
     let timed = async_stream::try_stream! {
-        while let Some(chunk) = tokio::time::timeout(IDLE_TIMEOUT, bytes.next()).await.map_err(|_| unreachable_provider(Transport::Timeout))? {
+        let sleep = tokio::time::sleep(IDLE_TIMEOUT);
+        tokio::pin!(sleep);
+        loop {
+            sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
+            let next = tokio::select! {
+                chunk = bytes.next() => Ok(chunk),
+                () = &mut sleep => Err(unreachable_provider(Transport::Timeout)),
+            }?;
+            let Some(chunk) = next else {
+                break;
+            };
             let chunk = chunk.map_err(|error| network_failure(&error))?;
             if received.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len() > MAX_EVENT_BYTES {
                 Err(failure(
@@ -174,14 +184,7 @@ pub(crate) async fn stream_body(
                 break;
             }
 
-            let value: Value = serde_json::from_str(&event.data).map_err(|error| {
-                failure(
-                    FailureKind::MalformedResponse,
-                    "ChatGPT returned an unreadable stream event. Try again.",
-                )
-                .with_json(&error)
-            })?;
-            if let Some(event) = decode_event(&value)? {
+            if let Some(event) = decode_event_str(&event.data)? {
                 completed = matches!(event, StreamEvent::Completed { .. });
                 yield event;
                 if completed {
@@ -197,6 +200,86 @@ pub(crate) async fn stream_body(
             ))?;
         }
     })))
+}
+
+#[derive(serde::Deserialize)]
+struct SseEnvelope<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<std::borrow::Cow<'a, str>>,
+    delta: Option<String>,
+    response: Option<CompletedResponse>,
+}
+
+#[derive(serde::Deserialize)]
+struct CompletedResponse {
+    usage: Option<CompletedUsage>,
+}
+
+#[derive(serde::Deserialize)]
+struct CompletedUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    input_tokens_details: Option<CompletedUsageDetails>,
+}
+
+#[derive(serde::Deserialize)]
+struct CompletedUsageDetails {
+    cached_tokens: Option<u64>,
+}
+
+fn decode_event_str(raw: &str) -> Result<Option<StreamEvent>, BackendError> {
+    let parse_error = |error: serde_json::Error| {
+        failure(
+            FailureKind::MalformedResponse,
+            "ChatGPT returned an unreadable stream event. Try again.",
+        )
+        .with_json(&error)
+    };
+    let envelope: SseEnvelope<'_> = serde_json::from_str(raw).map_err(parse_error)?;
+
+    match envelope.kind.as_deref() {
+        Some("response.output_text.delta" | "response.refusal.delta") => {
+            let delta = envelope.delta.ok_or_else(|| {
+                failure(
+                    FailureKind::MalformedResponse,
+                    "ChatGPT returned a malformed text event.",
+                )
+            })?;
+
+            Ok(Some(StreamEvent::TextDelta(delta)))
+        }
+        Some("response.completed") => {
+            let usage = envelope.response.and_then(|response| response.usage);
+            emit_usage(TokenUsage {
+                input: usage.as_ref().and_then(|u| u.input_tokens),
+                cached_input: usage
+                    .as_ref()
+                    .and_then(|u| u.input_tokens_details.as_ref())
+                    .and_then(|details| details.cached_tokens),
+                cache_writes: None,
+                output: usage.as_ref().and_then(|u| u.output_tokens),
+            });
+
+            Ok(Some(StreamEvent::Completed {
+                finish_reason: Some("completed".into()),
+            }))
+        }
+        Some("response.incomplete") => Err(failure(
+            FailureKind::IncompleteResponse,
+            "ChatGPT stopped before completing this reply. Try again.",
+        )),
+        Some(
+            "response.output_item.added"
+            | "response.output_item.done"
+            | "response.output_text.annotation.added"
+            | "response.failed"
+            | "error",
+        ) => {
+            let value: Value = serde_json::from_str(raw).map_err(parse_error)?;
+            decode_event(&value)
+        }
+        _ => Ok(None),
+    }
 }
 
 fn decode_event(value: &Value) -> Result<Option<StreamEvent>, BackendError> {

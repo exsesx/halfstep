@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 async-channel.workspace = true
 bezel-mermaid.workspace = true
-gpui-kit = { workspace = true, features = ["speech", "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-python", "tree-sitter-go", "tree-sitter-bash"] }
+gpui-kit = { workspace = true, features = ["gpui-fast", "component", "assets", "speech", "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-python", "tree-sitter-go", "tree-sitter-bash"] }
 halfstep-core = { path = "../../crates/halfstep-core" }
 halfstep-macos = { path = "../../crates/halfstep-macos" }
 halfstep-providers = { path = "../../crates/halfstep-providers" }
@@ -22,7 +22,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 # Match GPUI Kit's engine for the headless window tests.
-gpui = { version = "=0.3.0", features = ["test-support"] }
+gpui = { package = "gpui-fast", version = "=0.1.23", features = ["test-support"] }
 markdown.workspace = true
 
 [lints]

@@ -174,7 +174,7 @@ impl ChatView {
     /// and not busy with dictation or a queued edit.
     fn composer_is_free(&self, cx: &Context<Self>) -> bool {
         matches!(self.screen, Screen::Conversation)
-            && self.input.read(cx).value().is_empty()
+            && self.input.read(cx).text().len() == 0
             && self.pending_images.is_empty()
             && self.pending_texts.is_empty()
             && self.queued_edit.is_none()
@@ -286,17 +286,18 @@ impl ChatView {
         }
     }
 
-    /// The key hint while a suggestion shows: accepting it, before the send keys.
-    pub(super) fn suggestion_hint(&self, items: &mut Vec<HintItem>, cx: &Context<Self>) {
-        if self.visible_suggestion(cx).is_some() {
-            items.insert(0, ACCEPT_HINT);
-        }
+    /// Prepends the Tab-accept hint ahead of the send keys while a suggestion shows.
+    pub(super) fn push_accept_hint(items: &mut Vec<HintItem>) {
+        items.insert(0, ACCEPT_HINT);
     }
 
     /// The ghost text, laid over the editor where its placeholder would be, fainter
     /// than the placeholder and in the editor's type. It never takes clicks.
-    pub(super) fn render_suggestion(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let text = self.visible_suggestion(cx)?;
+    pub(super) fn render_suggestion_text(
+        &self,
+        text: SharedString,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let anchor = self.suggestions.target.as_ref()?.anchor;
         let metrics = UiMetrics::read(cx);
         let size = metrics.control_size();

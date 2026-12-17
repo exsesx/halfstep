@@ -281,15 +281,20 @@ pub(super) struct PendingText {
     pub name: String,
     /// What the card calls it: the file's name, or the paste's first line.
     title: String,
+    /// Precomputed byte/line summary so rendering never rescans large attachments.
+    description: SharedString,
     pub text: String,
 }
 
 impl PendingText {
     fn new(name: String, title: String, text: String) -> Self {
+        let description = SharedString::from(text_description(&text));
+
         Self {
             key: next_draft_key(),
             name,
             title,
+            description,
             text,
         }
     }
@@ -698,7 +703,7 @@ impl ChatView {
                     .content(
                         AttachmentContent::new()
                             .title(AttachmentTitle::new(text.title.clone()))
-                            .description(AttachmentDescription::new(text_description(&text.text))),
+                            .description(AttachmentDescription::new(text.description.clone())),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.preview_draft_text(key, window, cx)

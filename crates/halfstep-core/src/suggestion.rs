@@ -67,7 +67,7 @@ fn finished_reply(session: &SessionSnapshot) -> Option<(&Message, &Run)> {
     let run = session
         .runs
         .iter()
-        .find(|run| run.id == run_id && run.status == RunStatus::Complete)?;
+        .rfind(|run| run.id == run_id && run.status == RunStatus::Complete)?;
 
     Some((last, run))
 }
@@ -92,7 +92,14 @@ pub fn next_message_request(session: &SessionSnapshot, instructions: &str) -> Op
 
     let instructions = instructions.trim();
     let chat_context = session.chat_context.as_deref().map_or("", str::trim);
-    let mut system = INSTRUCTIONS.to_owned();
+    let capacity = INSTRUCTIONS.len()
+        + BACKGROUND_PREAMBLE.len()
+        + STANDING_INSTRUCTIONS_LABEL.len()
+        + instructions.len()
+        + CHAT_CONTEXT_LABEL.len()
+        + chat_context.len();
+    let mut system = String::with_capacity(capacity);
+    system.push_str(INSTRUCTIONS);
 
     if !instructions.is_empty() || !chat_context.is_empty() {
         system.push_str(BACKGROUND_PREAMBLE);

@@ -1,12 +1,15 @@
+use std::borrow::Cow;
+
 use halfstep_core::ModelSelection;
 
-/// Uses saved provider metadata without changing the identifier sent to inference.
-pub(crate) fn display_name(selection: &ModelSelection) -> String {
+/// Uses saved provider metadata without changing the identifier sent to inference,
+/// borrowing when no formatting is needed.
+pub(crate) fn display_name_cow(selection: &ModelSelection) -> Cow<'_, str> {
     if let Some(name) = selection.display_name.as_deref().map(str::trim)
         && !name.is_empty()
         && name != selection.model
     {
-        return name.to_owned();
+        return Cow::Borrowed(name);
     }
 
     let id = selection
@@ -17,7 +20,13 @@ pub(crate) fn display_name(selection: &ModelSelection) -> String {
 
     claude_name(id)
         .or_else(|| gpt_name(id))
-        .unwrap_or_else(|| selection.model.clone())
+        .map(Cow::Owned)
+        .unwrap_or(Cow::Borrowed(selection.model.as_str()))
+}
+
+/// Uses saved provider metadata without changing the identifier sent to inference.
+pub(crate) fn display_name(selection: &ModelSelection) -> String {
+    display_name_cow(selection).into_owned()
 }
 
 fn claude_name(id: &str) -> Option<String> {

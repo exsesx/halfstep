@@ -72,8 +72,11 @@ pub(crate) fn icon(host: &str, cx: &mut App) -> Option<Arc<Image>> {
         };
 
         cx.update(|cx| {
+            let ready = matches!(icon, Favicon::Ready(_));
             cx.global_mut::<FaviconCache>().icons.insert(host, icon);
-            cx.refresh_windows();
+            if ready {
+                cx.refresh_windows();
+            }
         });
     })
     .detach();

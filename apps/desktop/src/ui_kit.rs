@@ -48,6 +48,41 @@ pub(crate) fn ease_out() -> impl Fn(f32) -> f32 {
     cubic_bezier(0.23, 1., 0.32, 1.)
 }
 
+/// Whether `rope` holds only whitespace, without materializing it into a `String`.
+pub(crate) fn rope_is_blank(rope: &gpui_kit::base::input::Rope) -> bool {
+    rope.chunks().all(|chunk| chunk.trim().is_empty())
+}
+
+/// Byte length of `rope` with leading and trailing whitespace trimmed, without
+/// materializing the full buffer into a `String`.
+pub(crate) fn rope_trimmed_len(rope: &gpui_kit::base::input::Rope) -> usize {
+    let mut start = 0usize;
+    let mut found_non_ws = false;
+    for chunk in rope.chunks() {
+        let trimmed = chunk.trim_start();
+        start += chunk.len() - trimmed.len();
+        if !trimmed.is_empty() {
+            found_non_ws = true;
+            break;
+        }
+    }
+    if !found_non_ws {
+        return 0;
+    }
+
+    let mut trailing = 0usize;
+    for chunk in rope.chunks() {
+        let trimmed = chunk.trim_end();
+        if trimmed.is_empty() {
+            trailing += chunk.len();
+        } else {
+            trailing = chunk.len() - trimmed.len();
+        }
+    }
+
+    rope.len().saturating_sub(start + trailing)
+}
+
 /// The square hit area of every icon-only button, scaled with text size.
 pub(crate) fn icon_button_size(metrics: UiMetrics) -> Pixels {
     metrics.text(match metrics.density {

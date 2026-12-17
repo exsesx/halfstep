@@ -4,8 +4,7 @@
 
 use objc2_core_foundation::{CFData, CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    self as graphics, CGContext, CGDataProvider, CGInterpolationQuality, CGPDFBox, CGPDFDocument,
-    CGPDFPage,
+    CGContext, CGDataProvider, CGInterpolationQuality, CGPDFBox, CGPDFDocument, CGPDFPage,
 };
 
 /// Why a PDF's pages could not be counted.
@@ -68,93 +67,115 @@ pub fn pdf_page_image(
     let document = open(data).ok()?;
     let page = CGPDFDocument::page(Some(&document), number)?;
     let (width, height, scale) = thumbnail_size(&page, long_edge)?;
-    let context = crate::bitmap::rgb_context(width, height)?;
-    let bounds = CGRect::new(
-        CGPoint::new(0., 0.),
-        CGSize::new(width as CGFloat, height as CGFloat),
-    );
+    let stride = width.checked_mul(4)?;
+    let mut bgra = vec![0u8; stride.checked_mul(height)?];
+    {
+        // SAFETY: `context` is dropped at the end of this block before `bgra` is read or moved.
+        let context = unsafe { crate::bitmap::bgra_context_in(&mut bgra, width, height) }?;
+        let bounds = CGRect::new(
+            CGPoint::new(0., 0.),
+            CGSize::new(width as CGFloat, height as CGFloat),
+        );
 
-    CGContext::set_rgb_fill_color(Some(&context), 1., 1., 1., 1.);
-    CGContext::fill_rect(Some(&context), bounds);
-    CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
-    // The transform only shrinks a page to fit, so a smaller page is enlarged here.
-    let scale = scale.max(1.);
-    CGContext::scale_ctm(Some(&context), scale, scale);
-    let fit = CGRect::new(
-        CGPoint::new(0., 0.),
-        CGSize::new(width as CGFloat / scale, height as CGFloat / scale),
-    );
-    // The transform applies the page's own rotation and keeps its aspect ratio.
-    let transform = CGPDFPage::drawing_transform(Some(&page), CGPDFBox::CropBox, fit, 0, true);
-    CGContext::concat_ctm(Some(&context), transform);
-    CGContext::draw_pdf_page(Some(&context), Some(&page));
+        CGContext::set_rgb_fill_color(Some(&context), 1., 1., 1., 1.);
+        CGContext::fill_rect(Some(&context), bounds);
+        CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
+        // The transform only shrinks a page to fit, so a smaller page is enlarged here.
+        let scale = scale.max(1.);
+        CGContext::scale_ctm(Some(&context), scale, scale);
+        let fit = CGRect::new(
+            CGPoint::new(0., 0.),
+            CGSize::new(width as CGFloat / scale, height as CGFloat / scale),
+        );
+        // The transform applies the page's own rotation and keeps its aspect ratio.
+        let transform = CGPDFPage::drawing_transform(Some(&page), CGPDFBox::CropBox, fit, 0, true);
+        CGContext::concat_ctm(Some(&context), transform);
+        CGContext::draw_pdf_page(Some(&context), Some(&page));
+    }
+
     let area = trim
-        .then(|| content_bounds(&context, width, height))
+        .then(|| content_bounds(&bgra, stride, width, height))
         .flatten()
         .unwrap_or((0, 0, width, height));
+    let pixels = crop_bgra(bgra, stride, width, height, area);
 
     Some(PdfPageImage {
-        bgra: bgra_pixels(&context, area, height)?,
+        bgra: pixels,
         width: area.2,
         height: area.3,
     })
 }
 
-/// The drawn pixels in `area`, as left, top, width and height from the top-left
-/// corner, of a context `height` rows tall, in [`PdfPageImage::bgra`] order.
-fn bgra_pixels(
-    context: &CGContext,
+/// Crops `area` out of a tightly packed BGRA buffer, returning it unchanged when the
+/// whole page is kept.
+fn crop_bgra(
+    bgra: Vec<u8>,
+    stride: usize,
+    full_width: usize,
+    full_height: usize,
     (left, top, width, height): (usize, usize, usize, usize),
-    rows: usize,
-) -> Option<Vec<u8>> {
-    let stride = graphics::CGBitmapContextGetBytesPerRow(Some(context));
-    let pixels = graphics::CGBitmapContextGetData(Some(context)).cast::<u8>();
-    if pixels.is_null() || stride < (left + width) * 4 || top + height > rows {
-        return None;
+) -> Vec<u8> {
+    if left == 0 && top == 0 && width == full_width && height == full_height {
+        return bgra;
     }
 
-    // SAFETY: The context owns a buffer of `stride` bytes for each of its `rows`,
-    // 4 bytes a pixel in red, green, blue, skipped order, and nothing draws into it
-    // while this reads.
-    let buffer = unsafe { std::slice::from_raw_parts(pixels, stride * rows) };
-    let mut bgra = Vec::with_capacity(width * height * 4);
-    for row in buffer.chunks_exact(stride).skip(top).take(height) {
-        for pixel in row[left * 4..(left + width) * 4].as_chunks::<4>().0 {
-            bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], u8::MAX]);
-        }
+    let row_bytes = width * 4;
+    let start = left * 4;
+    let mut cropped = Vec::with_capacity(row_bytes * height);
+    for row in bgra.chunks_exact(stride).skip(top).take(height) {
+        cropped.extend_from_slice(&row[start..start + row_bytes]);
     }
 
-    Some(bgra)
+    cropped
+}
+
+#[inline]
+fn is_ink_bgra(pixel: &[u8; 4]) -> bool {
+    // Pure white opaque pixels (`[255, 255, 255, 255]`) dominate document margins.
+    if u32::from_ne_bytes(*pixel) == u32::MAX {
+        return false;
+    }
+
+    pixel[0] < PAPER || pixel[1] < PAPER || pixel[2] < PAPER
 }
 
 /// The drawn page's non-blank area plus [`TRIM_PADDING`], as left, top, width and
 /// height in pixels from the top-left corner, or `None` for a blank page.
 fn content_bounds(
-    context: &CGContext,
+    bgra: &[u8],
+    stride: usize,
     width: usize,
     height: usize,
 ) -> Option<(usize, usize, usize, usize)> {
-    let stride = graphics::CGBitmapContextGetBytesPerRow(Some(context));
-    let pixels = graphics::CGBitmapContextGetData(Some(context)).cast::<u8>();
-    if pixels.is_null() || stride < width * 4 {
-        return None;
-    }
+    let row_at = |y: usize| -> &[[u8; 4]] {
+        let row = &bgra[y * stride..y * stride + width * 4];
+        row.as_chunks::<4>().0
+    };
 
-    // SAFETY: The context owns a buffer of `stride` bytes for each of its `height`
-    // rows, 4 bytes a pixel, and nothing draws into it while this reads.
-    let rows = unsafe { std::slice::from_raw_parts(pixels, stride * height) };
-    let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
-    for (y, row) in rows.chunks_exact(stride).enumerate() {
-        for (x, pixel) in row[..width * 4].as_chunks::<4>().0.iter().enumerate() {
-            if pixel[..3].iter().any(|&channel| channel < PAPER) {
-                left = left.min(x);
-                right = right.max(x);
-                top = top.min(y);
-                bottom = bottom.max(y);
-            }
+    let top = (0..height).find(|&y| row_at(y).iter().any(is_ink_bgra))?;
+    let bottom = (top..height)
+        .rev()
+        .find(|&y| row_at(y).iter().any(is_ink_bgra))?;
+
+    let mut left = width;
+    let mut right = 0usize;
+    for y in top..=bottom {
+        let pixels = row_at(y);
+        if left > 0
+            && let Some(first) = pixels[..left].iter().position(is_ink_bgra)
+        {
+            left = first;
+        }
+        if right + 1 < width
+            && let Some(offset) = pixels[right..].iter().rposition(is_ink_bgra)
+        {
+            right += offset;
+        }
+        if left == 0 && right + 1 == width {
+            break;
         }
     }
-    if left > right || top > bottom {
+    if left > right {
         return None;
     }
 

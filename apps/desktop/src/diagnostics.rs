@@ -1,15 +1,27 @@
-use tracing::Level;
-use tracing_subscriber::{Layer as _, filter::FilterFn, layer::SubscriberExt as _};
+use tracing::{Level, Metadata, Subscriber, level_filters::LevelFilter};
+use tracing_subscriber::{Layer as _, layer::Context, layer::Filter, layer::SubscriberExt as _};
 
 const TARGET: &str = "halfstep::diagnostics";
 
-fn filter() -> FilterFn<impl Fn(&tracing::Metadata<'_>) -> bool> {
-    // Dependency traces can contain entire requests. This boundary is deliberately
-    // independent of RUST_LOG and admits only Halfstep's sanitized events: failures
-    // and reply token counts.
-    tracing_subscriber::filter::filter_fn(|metadata| {
+/// Exact-target filter with an explicit `INFO` max-level hint so `tracing` short-circuits
+/// `DEBUG`/`TRACE` callsites in dependencies without invoking the filter closure.
+struct DiagnosticFilter;
+
+impl<S: Subscriber> Filter<S> for DiagnosticFilter {
+    fn enabled(&self, metadata: &Metadata<'_>, _: &Context<'_, S>) -> bool {
+        // Dependency traces can contain entire requests. This boundary is deliberately
+        // independent of RUST_LOG and admits only Halfstep's sanitized events: failures
+        // and reply token counts.
         metadata.target() == TARGET && *metadata.level() <= Level::INFO
-    })
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(LevelFilter::INFO)
+    }
+}
+
+fn filter() -> DiagnosticFilter {
+    DiagnosticFilter
 }
 
 pub(crate) fn init() {

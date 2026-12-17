@@ -48,7 +48,9 @@ pub fn reasoning_levels(
             ..
         }) => (portable(levels), *default, Some(*can_disable)),
         _ => {
-            let sibling = older_sibling(selection);
+            let sibling_needed = metadata.effort_levels.is_none()
+                || support.and_then(ReasoningSupport::default_effort).is_none();
+            let sibling = sibling_needed.then(|| older_sibling(selection)).flatten();
             let sibling = sibling.as_ref();
             let efforts = metadata
                 .effort_levels
@@ -161,18 +163,47 @@ fn portable(levels: &[Effort]) -> Vec<ReasoningEffort> {
 /// The reasoning controls of the nearest older model the catalog lists in
 /// `selection`'s family.
 fn older_sibling(selection: &ModelSelection) -> Option<ReasoningSupport> {
-    older_ids(&selection.model).into_iter().find_map(|id| {
-        let entry = listed_entry(selection.provider, &id)?;
+    let (start, end) = last_number(&selection.model)?;
+    let version = selection.model[start..end].parse::<u32>().ok()?;
+    if version > MAX_SIBLING_VERSION {
+        return None;
+    }
+
+    let (before, after) = (&selection.model[..start], &selection.model[end..]);
+    let mut candidate = String::with_capacity(selection.model.len());
+    let find_listed = |id: &str| {
+        let entry = listed_entry(selection.provider, id)?;
 
         matches!(entry.spec.reasoning, ReasoningSupport::Listed { .. })
             .then(|| entry.spec.reasoning.clone())
-    })
+    };
+
+    for older in (0..version).rev() {
+        candidate.clear();
+        let _ = std::fmt::Write::write_fmt(&mut candidate, format_args!("{before}{older}{after}"));
+        if let Some(found) = find_listed(&candidate) {
+            return Some(found);
+        }
+    }
+
+    if let Some(major) = before.strip_suffix(['-', '.'])
+        && major.ends_with(|character: char| character.is_ascii_digit())
+    {
+        candidate.clear();
+        candidate.push_str(major);
+        candidate.push_str(after);
+
+        return find_listed(&candidate);
+    }
+
+    None
 }
 
 /// Older ids in `id`'s family, nearest first, by walking its last version number
 /// down: `claude-fable-5-2` gives `claude-fable-5-1`, `claude-fable-5-0`, then
 /// `claude-fable-5`; `gpt-6.2-astra` gives `gpt-6.1-astra`, `gpt-6.0-astra`, then
 /// `gpt-6-astra`.
+#[cfg(test)]
 fn older_ids(id: &str) -> Vec<String> {
     let Some((start, end)) = last_number(id) else {
         return Vec::new();

@@ -23,6 +23,7 @@ pub(crate) fn open_window<V: Render>(
 
     let mut content = None;
     let window = cx.open_window(size, |window, cx| {
+        gpui_kit::base::set_popups_beyond_window(false, cx);
         let view = cx.new(|cx| build(window, cx));
         content = Some(view.clone());
 

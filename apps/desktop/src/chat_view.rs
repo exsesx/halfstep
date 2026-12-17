@@ -188,24 +188,34 @@ impl MessageView {
     /// Shows `content`, a prefix of the message when `more` text is to come.
     fn show(&mut self, content: &str, more: bool, cx: &mut App) {
         let displayed = displayed(self.role, content, more);
-        let previous = std::mem::take(&mut self.displayed);
-
-        let extends = displayed.starts_with(previous.as_str());
+        let suffix = displayed.strip_prefix(self.displayed.as_str());
+        let extends = suffix.is_some();
 
         if let Some(text) = self.text.get() {
-            text.update(cx, |state, cx| match displayed.strip_prefix(&previous) {
+            match suffix {
                 Some("") => {}
-                Some(suffix) => state.push_str(suffix, cx),
-                None => state.set_text(&displayed, cx),
-            });
+                Some(suffix) => text.update(cx, |state, cx| state.push_str(suffix, cx)),
+                None => text.update(cx, |state, cx| state.set_text(&displayed, cx)),
+            }
         }
 
         if !extends {
             self.code_blocks.retain_in(&displayed);
         }
 
-        self.displayed = displayed.into_owned();
-        self.content = content.to_owned();
+        match suffix {
+            Some("") => {}
+            Some(suffix) => self.displayed.push_str(suffix),
+            None => self.displayed = displayed.into_owned(),
+        }
+        if let Some(rest) = content.strip_prefix(self.content.as_str()) {
+            if !rest.is_empty() {
+                self.content.push_str(rest);
+            }
+        } else {
+            self.content.clear();
+            self.content.push_str(content);
+        }
     }
 }
 
@@ -246,6 +256,8 @@ pub(crate) struct ChatView {
     /// The open conversation's context usage, until the snapshot or a setting it
     /// counts changes. Cleared whenever `snapshot` is replaced.
     context_usage: RefCell<Option<CachedUsage>>,
+    /// Cached summary of the open conversation for the Context screen, cleared with `snapshot`.
+    context_info: RefCell<Option<context_info::ConversationInfo>>,
     sessions: Vec<SessionSummary>,
     message_views: Vec<MessageView>,
     /// The transcript's rows: one per message, hidden ones drawn empty.
@@ -336,6 +348,7 @@ impl ChatView {
             engine: None,
             snapshot: None,
             context_usage: RefCell::default(),
+            context_info: RefCell::default(),
             sessions: Vec::new(),
             message_views: Vec::new(),
             scroller,
@@ -372,7 +385,7 @@ impl ChatView {
         // The send button reflects whether there is anything to send; redraw only
         // when that changes, not on every keystroke.
         cx.observe(&view.input, |this, input, cx| {
-            let empty = input.read(cx).value().trim().is_empty();
+            let empty = ui_kit::rope_is_blank(input.read(cx).text());
             if empty != this.draft_empty {
                 this.draft_empty = empty;
                 cx.notify();
@@ -461,9 +474,17 @@ impl ChatView {
                 return;
             }
 
-            while let Ok(event) = events.recv().await {
+            while let Ok(first) = events.recv().await {
+                let mut batch = vec![first];
+                while let Ok(next) = events.try_recv() {
+                    batch.push(next);
+                }
                 if view
-                    .update(cx, |this, cx| this.handle_event(event, cx))
+                    .update(cx, |this, cx| {
+                        for event in batch {
+                            this.handle_event(event, cx);
+                        }
+                    })
                     .is_err()
                 {
                     break;
@@ -518,8 +539,10 @@ impl ChatView {
 
     /// Sends `text` before every later reply in every conversation, and with suggestions.
     pub(crate) fn set_instructions(&mut self, text: String, cx: &mut Context<Self>) {
-        self.instructions = text;
-        self.configure_engine(cx);
+        if self.instructions != text {
+            self.instructions = text;
+            self.configure_engine(cx);
+        }
     }
 
     /// Pauses the shown conversation before `provider`'s credentials change, when
@@ -651,6 +674,7 @@ impl ChatView {
     fn handle_event(&mut self, event: EngineEvent, cx: &mut Context<Self>) {
         match event {
             EngineEvent::SessionChanged(snapshot) => {
+                let previous_replying = self.replying.clone();
                 self.update_summary(&snapshot);
                 self.track_reply(&snapshot);
                 if self
@@ -664,6 +688,10 @@ impl ChatView {
                         .and_then(halfstep_core::suggestion_anchor);
                     self.offer_suggestion(before, &snapshot);
                     self.apply_snapshot(snapshot, cx);
+                } else if matches!(self.screen, Screen::History)
+                    || self.replying != previous_replying
+                {
+                    cx.notify();
                 }
             }
             EngineEvent::ReplyStreamed {
@@ -689,14 +717,18 @@ impl ChatView {
                 {
                     self.snapshot = None;
                     self.context_usage.get_mut().take();
+                    self.context_info.get_mut().take();
                     self.message_views.clear();
                     self.scroller
                         .update(cx, |scroller, cx| scroller.reset(0, cx));
                 }
+                cx.notify();
             }
-            EngineEvent::StorageFailed(error) => self.error = Some(error),
+            EngineEvent::StorageFailed(error) => {
+                self.error = Some(error);
+                cx.notify();
+            }
         }
-        cx.notify();
     }
 
     fn update_summary(&mut self, snapshot: &SessionSnapshot) {
@@ -854,6 +886,7 @@ impl ChatView {
         self.update_summary(&snapshot);
         self.snapshot = Some(snapshot);
         self.context_usage.get_mut().take();
+        self.context_info.get_mut().take();
         if reveal {
             self.start_reveal(cx);
         }
@@ -914,11 +947,23 @@ impl ChatView {
 
             return;
         };
-        view.preview.take();
-        let paced = paces(message) && message.content.starts_with(&view.content);
+        // The outline preview only uses the opening lines (~240 chars); stop invalidating it
+        // on every streamed token once the reply is already well past that prefix.
+        if held < 1024 {
+            view.preview.take();
+        }
+        let was_revealing = view.revealing;
+        let paced = paces(message) && (was_revealing || view.content.len() == held);
 
         if paced {
             view.revealing = true;
+            let ticker_running = self.reveal_task.is_some();
+            self.start_reveal(cx);
+            // When text is buffered behind an already-running 33 ms reveal ticker, the
+            // visible text has not changed yet; let the next tick drive the repaint.
+            if !was_revealing || !ticker_running {
+                cx.notify();
+            }
         } else {
             view.revealing = false;
             view.show(
@@ -929,12 +974,8 @@ impl ChatView {
             self.scroller.update(cx, |scroller, cx| {
                 scroller.remeasure_items(index..index + 1, cx)
             });
+            cx.notify();
         }
-
-        if paced {
-            self.start_reveal(cx);
-        }
-        cx.notify();
     }
 
     /// Loads the open conversation again, after a missed event left it behind.
@@ -1011,7 +1052,7 @@ impl ChatView {
 
             let streaming = message.status == MessageStatus::Streaming;
             let shown = view.content.len();
-            let end = reveal::next_end(&message.content, shown, streaming, elapsed);
+            let (end, stable) = reveal::advance(&message.content, shown, streaming, elapsed);
             let mut resized = end > shown;
             if resized {
                 view.show(
@@ -1026,7 +1067,6 @@ impl ChatView {
                 changed = true;
             }
 
-            let stable = reveal::stable_end(&message.content, streaming);
             // With nothing more to release, an unfinished table or diagram is what waits.
             let held = (view.revealing && stable <= end)
                 .then(|| reveal::held_block(&message.content, end))
@@ -2100,12 +2140,17 @@ impl ChatView {
     }
 
     fn hover_message(&mut self, index: usize, hovered: bool, cx: &mut Context<Self>) {
-        if hovered {
-            self.message_hover = Some(index);
+        let next = if hovered {
+            Some(index)
         } else if self.message_hover == Some(index) {
-            self.message_hover = None;
+            None
+        } else {
+            return;
+        };
+        if next != self.message_hover {
+            self.message_hover = next;
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn render_conversation(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -2273,9 +2318,14 @@ impl ChatView {
         });
         let mut hint_items = composer_keys::hint(self.send_mode, self.composer_mode, reply_state);
         let keys = hint_tooltip(&hint_items, cx);
-        self.suggestion_hint(&mut hint_items, cx);
-        let ghost = self.render_suggestion(cx);
-        let input_label = match self.visible_suggestion(cx) {
+        let suggestion = self.visible_suggestion(cx);
+        if suggestion.is_some() {
+            Self::push_accept_hint(&mut hint_items);
+        }
+        let ghost = suggestion
+            .as_ref()
+            .and_then(|text| self.render_suggestion_text(text.clone(), cx));
+        let input_label = match suggestion {
             Some(text) => format!("Message to Halfstep. Suggested: {text}. Tab to accept."),
             None => "Message to Halfstep".to_owned(),
         };
@@ -2655,10 +2705,20 @@ impl ChatView {
                 request_rows.push(("Continued", "From a retained partial answer".to_owned()));
             }
         }
+        let info_ref = self.context_info.borrow();
+        let cached_info = if info_ref.is_some() {
+            info_ref
+        } else {
+            drop(info_ref);
+            *self.context_info.borrow_mut() = Some(context_info::ConversationInfo::new(session));
+            self.context_info.borrow()
+        };
         let info = ui_kit::settings_section(
             "Conversation Info",
             [context_info::render(
-                &context_info::ConversationInfo::new(session),
+                cached_info
+                    .as_ref()
+                    .expect("conversation info cached above"),
                 request_rows,
                 cx,
             )],
@@ -2811,7 +2871,7 @@ impl Render for ChatView {
                     match this.screen {
                         Screen::Conversation => return,
                         Screen::ConfirmDelete(_) => this.show_history(window, cx),
-                        Screen::History if !this.history.query.read(cx).value().is_empty() => {
+                        Screen::History if this.history.query.read(cx).text().len() > 0 => {
                             this.history
                                 .query
                                 .update(cx, |query, cx| query.set_value("", window, cx));
@@ -3009,13 +3069,28 @@ fn hint_tooltip(items: &[HintItem], cx: &App) -> String {
 }
 
 fn is_only_fenced_code(text: &str) -> bool {
-    let lines: Vec<&str> = text.trim().lines().map(str::trim_start).collect();
     let is_fence = |line: &str| line.starts_with("```") || line.starts_with("~~~");
-    let fences = lines.iter().filter(|line| is_fence(line)).count();
+    let mut lines = text.trim().lines().map(str::trim_start);
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if !is_fence(first) {
+        return false;
+    }
 
-    fences == 2
-        && lines.first().is_some_and(|line| is_fence(line))
-        && lines.last().is_some_and(|line| is_fence(line))
+    let mut fences = 1usize;
+    let mut last = first;
+    for line in lines {
+        if is_fence(line) {
+            fences += 1;
+            if fences > 2 {
+                return false;
+            }
+        }
+        last = line;
+    }
+
+    fences == 2 && is_fence(last)
 }
 
 /// Whether Markdown text has a fenced code block (``` or ~~~ opening a line).
@@ -3417,6 +3492,7 @@ mod alignment_tests {
             engine: None,
             snapshot: Some(session),
             context_usage: RefCell::default(),
+            context_info: RefCell::default(),
             sessions: Vec::new(),
             scroller: ChatView::new_scroller(message_views.len(), cx),
             outline: outline::Outline::new(cx),

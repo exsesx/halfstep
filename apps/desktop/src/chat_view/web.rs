@@ -52,6 +52,13 @@ fn ongoing(mut status: String) -> String {
 }
 
 /// Shows inline citations, the "[example.com](https://example.com/page)" links a
+#[derive(Clone)]
+struct IndexedSource {
+    url: String,
+    host: Option<String>,
+    title: Option<String>,
+}
+
 /// reply writes after a passage, as pills that open a card on hover.
 ///
 /// Claude's citations arrive as such links (Halfstep writes them), and ChatGPT
@@ -59,14 +66,23 @@ fn ongoing(mut status: String) -> String {
 #[derive(Clone)]
 pub(super) struct Citations {
     index: usize,
-    sources: Vec<WebSource>,
+    sources: Arc<[IndexedSource]>,
 }
 
 impl Citations {
     pub(super) fn new(index: usize, sources: &[WebSource]) -> Self {
+        let indexed: Vec<IndexedSource> = sources
+            .iter()
+            .map(|source| IndexedSource {
+                url: source.url.clone(),
+                host: conversation_web_link(&source.url).and_then(|url| host(&url)),
+                title: source.title.clone(),
+            })
+            .collect();
+
         Self {
             index,
-            sources: sources.to_vec(),
+            sources: indexed.into(),
         }
     }
 }
@@ -105,7 +121,10 @@ impl MarkdownPlugin for Citations {
         };
         // A reply may cite a page by a slightly different address than its
         // source, so fall back to a source on the same site for the title.
-        let on_site = source_on_site(&self.sources, &citation.host);
+        let on_site = self
+            .sources
+            .iter()
+            .find(|source| source.host.as_deref() == Some(citation.host.as_str()));
         let title = self
             .sources
             .iter()
@@ -119,12 +138,14 @@ impl MarkdownPlugin for Citations {
             format!("citation-{}", self.index).into(),
             citation.source_start as u64,
         );
+        let link = conversation_web_link(&citation.url);
 
-        source_pill(id, &citation.url, &citation.host, title, icon, cx).into_any_element()
+        source_pill(id, &citation.url, link, &citation.host, title, icon, cx).into_any_element()
     }
 }
 
 /// The first of `sources` on `site`, a host as [`host`] gives it.
+#[cfg(test)]
 fn source_on_site<'a>(sources: &'a [WebSource], site: &str) -> Option<&'a WebSource> {
     sources.iter().find(|source| {
         conversation_web_link(&source.url)
@@ -471,6 +492,7 @@ pub(super) fn sources(
             Some(source_pill(
                 id,
                 &source.url,
+                Some(url),
                 &host,
                 source.title.clone(),
                 icon,
@@ -505,13 +527,13 @@ pub(super) fn sources(
 fn source_pill(
     id: ElementId,
     url: &str,
+    link: Option<gpui_kit::http_client::Url>,
     host: &str,
     title: Option<String>,
     icon: Option<Arc<Image>>,
     cx: &mut App,
 ) -> HoverCard {
     let glyph = cx.theme().muted_foreground;
-    let link = conversation_web_link(url);
     let name = cut(host, PILL_HOST_CHARACTERS);
     let card_host = host.to_owned();
     let card_icon = icon.clone();

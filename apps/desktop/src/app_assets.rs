@@ -27,7 +27,12 @@ assets::icon_assets!(
 /// filled variant, so this fills the same outline.
 pub(crate) const ZAP_FILLED: &str = "icons/zap-filled.svg";
 
+/// Halfstep's monochrome brand mark, served by path so GPUI caches it in the sprite atlas
+/// without hashing and copying its bytes on every render.
+pub(crate) const BRAND_MARK: &str = "icons/halfstep-mark-mono.svg";
+
 const ZAP_FILLED_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15.914 4a1.5 1.5 0 00-2.474-1.561l-9 9A1.5 1.5 0 005.5 14h4.002a.5.5 0 01.471.666L8.086 20a1.5 1.5 0 002.475 1.56l9-9A1.5 1.5 0 0018.5 10h-3.997a.5.5 0 01-.472-.667z"/></svg>"#;
+const BRAND_MARK_SVG: &[u8] = include_bytes!("../../../assets/brand/halfstep-mark-mono.svg");
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct AppAssets;
@@ -36,6 +41,9 @@ impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         if path == ZAP_FILLED {
             return Ok(Some(Cow::Borrowed(ZAP_FILLED_SVG)));
+        }
+        if path == BRAND_MARK {
+            return Ok(Some(Cow::Borrowed(BRAND_MARK_SVG)));
         }
 
         if let Some(bytes) = ExtraIcons.load(path)? {
@@ -48,8 +56,10 @@ impl AssetSource for AppAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut paths = assets::Assets.list(path)?;
         paths.extend(ExtraIcons.list(path)?);
-        if ZAP_FILLED.starts_with(path) {
-            paths.push(ZAP_FILLED.into());
+        for extra in [ZAP_FILLED, BRAND_MARK] {
+            if extra.starts_with(path) {
+                paths.push(extra.into());
+            }
         }
         paths.sort();
         paths.dedup();

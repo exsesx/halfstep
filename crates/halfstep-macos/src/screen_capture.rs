@@ -116,7 +116,7 @@ fn start_capture(display_id: u32, sender: Sender<CaptureResult>) {
     // stack state, and ScreenCaptureKit copies it for its asynchronous invocation.
     unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-            false,
+            true,
             false,
             &completion,
         );
@@ -175,6 +175,7 @@ fn capture_content(
         configuration.setHeight(height);
         configuration.setShowsCursor(false);
         configuration.setCapturesAudio(false);
+        configuration.setColorSpaceName(graphics::kCGColorSpaceSRGB);
 
         configuration
     };
@@ -213,8 +214,23 @@ fn capture_result(
     }
 
     let image = image.ok_or(CaptureError::MissingContent)?;
-    let (image, width, height) = resized_image(image)?;
-    let jpeg = encode_jpeg(&image)?;
+    let (raw_width, raw_height) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
+    let (target_width, target_height) = bounded_dimensions(raw_width, raw_height)?;
+    let already_ready = raw_width == target_width
+        && raw_height == target_height
+        && matches!(
+            CGImage::alpha_info(Some(image)),
+            graphics::CGImageAlphaInfo::None
+                | graphics::CGImageAlphaInfo::NoneSkipFirst
+                | graphics::CGImageAlphaInfo::NoneSkipLast
+        );
+    let (jpeg, width, height) = if already_ready {
+        (encode_jpeg(image)?, raw_width, raw_height)
+    } else {
+        let (resized, width, height) = resized_image(image)?;
+
+        (encode_jpeg(&resized)?, width, height)
+    };
 
     Ok(CapturedImage {
         metadata: CaptureMetadata {

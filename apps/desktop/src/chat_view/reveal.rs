@@ -58,12 +58,17 @@ pub(super) fn held_block(received: &str, shown: usize) -> Option<HeldBlock> {
         .then_some(HeldBlock::Diagram)
 }
 
-/// Where shown text should end after `elapsed`, given that `shown` bytes of `target`
-/// are already on screen. Never less than `shown`.
-pub(super) fn next_end(target: &str, shown: usize, streaming: bool, elapsed: Duration) -> usize {
+/// Where shown text should end after `elapsed`, together with `stable_end(target, streaming)`,
+/// so callers do not recompute `stable_end` on the same tick.
+pub(super) fn advance(
+    target: &str,
+    shown: usize,
+    streaming: bool,
+    elapsed: Duration,
+) -> (usize, usize) {
     let stable = stable_end(target, streaming);
     if stable <= shown {
-        return shown;
+        return (shown, stable);
     }
 
     let backlog = (stable - shown) as f64;
@@ -76,17 +81,17 @@ pub(super) fn next_end(target: &str, shown: usize, streaming: bool, elapsed: Dur
         cut = target.ceil_char_boundary(shown + 1).min(stable);
     }
 
-    // Each release must itself be a stable place to stop, or a table header would
-    // show as a paragraph for a few ticks; take more words until it is. A held diagram
-    // only ends at a line break, so take whole lines through one.
+    // Scan fences incrementally as `end` advances through `target`, avoiding repeated
+    // byte-0 rescans when releasing a multi-line diagram or table in one tick.
+    let mut fence_scan = FenceScan::default();
     let mut end = word_end(target, cut, stable);
     loop {
-        let settled = stable_end(&target[..end], true);
+        let settled = stable_end_with_scan(&target[..end], true, &mut fence_scan);
         if settled > shown {
-            return settled;
+            return (settled, stable);
         }
         if end >= stable {
-            return stable;
+            return (stable, stable);
         }
         end = if held_block(target, settled).is_some() {
             target[end..stable]
@@ -98,9 +103,46 @@ pub(super) fn next_end(target: &str, shown: usize, streaming: bool, elapsed: Dur
     }
 }
 
+/// Where shown text should end after `elapsed`, given that `shown` bytes of `target`
+/// are already on screen. Never less than `shown`.
+#[cfg(test)]
+pub(super) fn next_end(target: &str, shown: usize, streaming: bool, elapsed: Duration) -> usize {
+    advance(target, shown, streaming, elapsed).0
+}
+
+#[derive(Default)]
+struct FenceScan<'a> {
+    offset: usize,
+    open: Option<(usize, &'a str)>,
+}
+
+impl<'a> FenceScan<'a> {
+    fn open_at(&mut self, text: &'a str, limit: usize) -> Option<(usize, &'a str)> {
+        if limit < self.offset {
+            self.offset = 0;
+            self.open = None;
+        }
+        for line in text[self.offset..limit].split_inclusive('\n') {
+            if let Some(info) = fence_info(line.trim_start()) {
+                self.open = match self.open {
+                    Some(_) => None,
+                    None => Some((self.offset, info)),
+                };
+            }
+            self.offset += line.len();
+        }
+
+        self.open
+    }
+}
+
 /// The furthest byte of `target` that can be shown without a Markdown construct
 /// changing shape when the next text arrives. All of it once streaming has ended.
 pub(super) fn stable_end(target: &str, streaming: bool) -> usize {
+    stable_end_with_scan(target, streaming, &mut FenceScan::default())
+}
+
+fn stable_end_with_scan<'a>(target: &'a str, streaming: bool, fences: &mut FenceScan<'a>) -> usize {
     if !streaming {
         return target.len();
     }
@@ -126,7 +168,7 @@ pub(super) fn stable_end(target: &str, streaming: bool) -> usize {
     let line_start = line_start(target, end);
     let line = &target[line_start..end];
 
-    if let Some((fence_start, info)) = open_fence(&target[..line_start]) {
+    if let Some((fence_start, info)) = fences.open_at(target, line_start) {
         // Mermaid source half written draws nothing useful, or a different diagram.
         if is_mermaid(info) {
             return fence_start;
@@ -189,24 +231,6 @@ fn word_end(target: &str, end: usize, limit: usize) -> usize {
 
 fn line_start(text: &str, end: usize) -> usize {
     text[..end].rfind('\n').map_or(0, |index| index + 1)
-}
-
-/// Where the fenced code block that `text` leaves open starts, with its language.
-fn open_fence(text: &str) -> Option<(usize, &str)> {
-    let mut open = None;
-    let mut offset = 0;
-
-    for line in text.split_inclusive('\n') {
-        if let Some(info) = fence_info(line.trim_start()) {
-            open = match open {
-                Some(_) => None,
-                None => Some((offset, info)),
-            };
-        }
-        offset += line.len();
-    }
-
-    open
 }
 
 /// The language of a fence line, empty when it names none; `None` for other lines.
@@ -586,7 +610,10 @@ mod view_tests {
     }
 
     fn draw_once(window_cx: &mut VisualTestContext) {
-        window_cx.update(|window, cx| window.draw(cx).clear(cx));
+        window_cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
     }
 
     /// Delivers `content` for the reply in one snapshot, as a burst from the provider.

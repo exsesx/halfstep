@@ -350,20 +350,29 @@ impl ConnectionState {
     /// Starred models first, then the loaded catalogs of providers that are on, all
     /// filtered by `query`. Returns the rows and how many unstarred models matched.
     fn model_rows(&self, query: &str) -> (Vec<ModelSelection>, usize) {
-        let query = query.trim().to_lowercase();
-        let matches = |selection: &ModelSelection| {
-            query.is_empty()
-                || model_names::display_name(selection)
-                    .to_lowercase()
-                    .contains(&query)
-                || selection.model.to_lowercase().contains(&query)
-                || selection
-                    .provider
-                    .display_name()
-                    .to_lowercase()
-                    .contains(&query)
+        let query = query.trim();
+        let query_lower = if query.is_ascii() {
+            None
+        } else {
+            Some(query.to_lowercase())
         };
-        let mut rows: Vec<_> = Provider::ALL
+        let contains_query = |haystack: &str| {
+            if query.is_empty() {
+                return true;
+            }
+            match &query_lower {
+                None => contains_ascii_case_insensitive(haystack, query),
+                Some(lower) => haystack.to_lowercase().contains(lower.as_str()),
+            }
+        };
+        let matches_selection = |selection: &ModelSelection| {
+            query.is_empty()
+                || contains_query(selection.model.as_str())
+                || contains_query(selection.provider.display_name())
+                || contains_query(model_names::display_name_cow(selection).as_ref())
+        };
+
+        let mut rows: Vec<ModelSelection> = Provider::ALL
             .into_iter()
             .filter(|provider| self.choices.is_enabled(*provider))
             .flat_map(|provider| {
@@ -372,28 +381,68 @@ impl ConnectionState {
                     .iter()
                     .filter(move |favorite| favorite.provider == provider)
             })
-            .filter(|favorite| self.is_usable(favorite) && matches(favorite))
+            .filter(|favorite| self.is_usable(favorite) && matches_selection(favorite))
             .cloned()
             .collect();
-        let unstarred: Vec<_> = Provider::ALL
-            .into_iter()
-            .filter(|provider| self.is_listed(*provider))
-            .flat_map(|provider| {
-                let status = self.status(provider);
-                self.catalogs
-                    .get(&provider)
-                    .into_iter()
-                    .flat_map(|catalog| catalog.models.iter())
-                    .map(move |model| model_selection(provider, model, status))
-            })
-            .filter(|selection| !self.choices.is_favorite(selection) && matches(selection))
-            .collect();
-        let matched = unstarred.len();
 
-        rows.extend(unstarred.into_iter().take(LISTED_MODELS));
+        let mut matched = 0usize;
+        let mut unstarred_added = 0usize;
+
+        for provider in Provider::ALL {
+            if !self.is_listed(provider) {
+                continue;
+            }
+            let status = self.status(provider);
+            let current_account = account_id(status);
+            let provider_matches = !query.is_empty() && contains_query(provider.display_name());
+            let Some(catalog) = self.catalogs.get(&provider) else {
+                continue;
+            };
+
+            for model in &catalog.models {
+                let is_favorite = self.choices.favorites.iter().any(|favorite| {
+                    favorite.provider == provider
+                        && favorite.model == model.id
+                        && favorite.account_id.as_deref() == current_account
+                });
+                if is_favorite {
+                    continue;
+                }
+
+                let matches = query.is_empty()
+                    || provider_matches
+                    || contains_query(&model.id)
+                    || contains_query(&model.name)
+                    || {
+                        let candidate = model_selection(provider, model, status);
+                        contains_query(model_names::display_name_cow(&candidate).as_ref())
+                    };
+                if !matches {
+                    continue;
+                }
+
+                matched += 1;
+                if unstarred_added < LISTED_MODELS {
+                    rows.push(model_selection(provider, model, status));
+                    unstarred_added += 1;
+                }
+            }
+        }
 
         (rows, matched)
     }
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 pub(crate) struct ConnectionsView {
@@ -769,12 +818,25 @@ impl ConnectionsView {
         self.run(
             Activity::LoadingModels,
             async move {
-                let mut results = Vec::with_capacity(providers.len());
-                for provider in providers {
-                    results.push((provider, connections.models(provider).await));
+                let mut tasks = tokio::task::JoinSet::new();
+                for (order, provider) in providers.into_iter().enumerate() {
+                    let connections = connections.clone();
+                    tasks.spawn(
+                        async move { (order, provider, connections.models(provider).await) },
+                    );
                 }
+                let mut results = Vec::new();
+                while let Some(joined) = tasks.join_next().await {
+                    if let Ok(entry) = joined {
+                        results.push(entry);
+                    }
+                }
+                results.sort_by_key(|(order, _, _)| *order);
 
-                Ok(results)
+                Ok(results
+                    .into_iter()
+                    .map(|(_, provider, result)| (provider, result))
+                    .collect::<Vec<_>>())
             },
             |this, results, _, cx| {
                 let mut count = 0;

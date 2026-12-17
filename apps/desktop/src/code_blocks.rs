@@ -165,8 +165,8 @@ impl CodeBlockView {
             if rows != this.measured_rows {
                 this.measured_rows = rows;
                 (this.on_resize)(cx);
+                cx.notify();
             }
-            cx.notify();
         })
         .detach();
 
@@ -253,10 +253,18 @@ impl Render for CodeBlockView {
         });
         let diagram_shown = drawn && !self.show_source;
         let drawing = diagram.is_some() && !drawn && diagram_failure.is_none();
-        let source_target = if self.source_hovered { 1.08 } else { 1. };
-        let source_scale = spring("source-icon-scale", source_target, motion, window, cx);
-        let expand_target = if self.expand_hovered { 1.08 } else { 1. };
-        let expand_scale = spring("expand-icon-scale", expand_target, motion, window, cx);
+        let source_scale = if drawn {
+            let source_target = if self.source_hovered { 1.08 } else { 1. };
+            spring("source-icon-scale", source_target, motion, window, cx)
+        } else {
+            1.
+        };
+        let expand_scale = if diagram_shown {
+            let expand_target = if self.expand_hovered { 1.08 } else { 1. };
+            spring("expand-icon-scale", expand_target, motion, window, cx)
+        } else {
+            1.
+        };
         let source_label = if diagram_shown {
             "Show source"
         } else {

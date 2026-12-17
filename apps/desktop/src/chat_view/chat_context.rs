@@ -254,7 +254,7 @@ impl ChatView {
             cx,
         );
         let metrics = UiMetrics::read(cx);
-        let size = self.chat_context.input.read(cx).value().trim().len();
+        let size = crate::ui_kit::rope_trimmed_len(self.chat_context.input.read(cx).text());
 
         crate::ui_kit::setting_row(
             "Chat context",

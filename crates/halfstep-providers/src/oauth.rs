@@ -129,7 +129,7 @@ impl PendingLogin {
         let connections = self.connections.clone();
         self.connections.credential_task(async move {
         let _guard = connections.inner.credentials.lock().await;
-        let mut saved = credentials::load(&connections.inner.vault).await?;
+        let mut saved = connections.load_credentials_locked().await?;
         saved.active_client_id = Some(account.client_id.clone());
         if let Some(existing) = saved
             .accounts
@@ -146,7 +146,7 @@ impl PendingLogin {
             saved.accounts.push(account);
         }
         let status = connections::status(&saved, Provider::ChatGpt);
-        credentials::save(&connections.inner.vault, saved).await?;
+        connections.save_credentials_locked(saved).await?;
 
         Ok(status)
         }).await
@@ -228,7 +228,7 @@ pub(crate) async fn begin(
     let (host_id, previous) = connections
         .credential_task(async move {
             let _guard = owner.inner.credentials.lock().await;
-            let mut saved = credentials::load(&owner.inner.vault).await?;
+            let mut saved = owner.load_credentials_locked().await?;
             let previous = match choice {
                 LoginChoice::New => None,
                 LoginChoice::Selected => saved
@@ -244,7 +244,7 @@ pub(crate) async fn begin(
 
             let host_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
             saved.host_id = Some(host_id.clone());
-            credentials::save(&owner.inner.vault, saved).await?;
+            owner.save_credentials_locked(saved).await?;
 
             Ok((host_id, previous))
         })
@@ -482,7 +482,24 @@ async fn validate_identity(
     verify_identity(raw, client_id, nonce, policy, keys)
 }
 
+const IDENTITY_KEYS_TTL: Duration = Duration::from_secs(3600);
+
 async fn identity_keys(connections: &Connections) -> Result<CoreJsonWebKeySet, BackendError> {
+    if let Some((fetched_at, keys)) = connections
+        .inner
+        .cached_identity_keys
+        .read()
+        .unwrap()
+        .as_ref()
+        && fetched_at.elapsed() < IDENTITY_KEYS_TTL
+    {
+        return Ok(keys.clone());
+    }
+
+    fetch_identity_keys(connections).await
+}
+
+async fn fetch_identity_keys(connections: &Connections) -> Result<CoreJsonWebKeySet, BackendError> {
     let discovery = discovery(connections).await?;
     let response = connections
         .inner
@@ -498,12 +515,16 @@ async fn identity_keys(connections: &Connections) -> Result<CoreJsonWebKeySet, B
         ));
     }
 
-    response.json().await.map_err(|_| {
+    let keys: CoreJsonWebKeySet = response.json().await.map_err(|_| {
         failure(
             FailureKind::MalformedResponse,
             "OpenAI returned invalid identity verification keys.",
         )
-    })
+    })?;
+    *connections.inner.cached_identity_keys.write().unwrap() =
+        Some((std::time::Instant::now(), keys.clone()));
+
+    Ok(keys)
 }
 
 fn verify_identity(
@@ -643,6 +664,25 @@ pub(crate) async fn access_token(
     connections: &Connections,
     account_id: &str,
 ) -> Result<String, BackendError> {
+    // Fast path: a valid, non-expiring cached token avoids spawning a credential task,
+    // waiting on the renewal mutex, and paying a macOS Keychain IPC round-trip.
+    if let Some(cached) = connections
+        .inner
+        .cached_credentials
+        .read()
+        .unwrap()
+        .as_ref()
+        && let Some(account) = cached
+            .accounts
+            .iter()
+            .find(|account| account.client_id == account_id)
+        && let Some(tokens) = account.tokens.as_ref()
+        && tokens.plan_enabled()
+        && tokens.expires_at > now().saturating_add(60)
+    {
+        return Ok(tokens.access_token.clone());
+    }
+
     let owner = connections.clone();
     let account_id = account_id.to_owned();
 
@@ -658,7 +698,11 @@ async fn renew_access_token(
     let _renewal = connections.inner.renewal.lock().await;
     let account = {
         let _guard = connections.inner.credentials.lock().await;
-        credentials::load(&connections.inner.vault).await?.accounts.into_iter()
+        connections
+            .load_credentials_locked()
+            .await?
+            .accounts
+            .into_iter()
             .find(|account| account.client_id == account_id)
             .ok_or_else(|| failure(FailureKind::Configuration, "This message's ChatGPT account is no longer saved. Choose an account and model, then resume."))?
     };
@@ -707,14 +751,29 @@ async fn renew_access_token(
             ));
         }
         if let Some(id_token) = &response.id_token {
-            let identity = verify_identity(
+            let identity = match verify_identity(
                 id_token,
                 &account.client_id,
                 &Nonce::new(old.nonce.clone()),
                 NoncePolicy::Refresh,
                 keys,
-            )
-            .map_err(|error| error.during(Operation::IdentityVerification))?;
+            ) {
+                Ok(identity) => identity,
+                Err(_) => {
+                    // Retry once with freshly fetched keys in case the provider rotated JWKS.
+                    let fresh = fetch_identity_keys(connections)
+                        .await
+                        .map_err(|error| error.during(Operation::IdentityVerification))?;
+                    verify_identity(
+                        id_token,
+                        &account.client_id,
+                        &Nonce::new(old.nonce.clone()),
+                        NoncePolicy::Refresh,
+                        fresh,
+                    )
+                    .map_err(|error| error.during(Operation::IdentityVerification))?
+                }
+            };
             if identity.subject != account.subject {
                 return Err(failure(
                     FailureKind::Authentication,
@@ -764,7 +823,7 @@ async fn renew_access_token(
                     .is_some_and(ProviderCode::ends_session)
             {
                 current.tokens = None;
-                credentials::save(&connections.inner.vault, saved).await?;
+                connections.save_credentials_locked(saved).await?;
             }
 
             return Err(error);
@@ -772,7 +831,9 @@ async fn renew_access_token(
     };
     let token = usable_token(&tokens);
     current.tokens = Some(tokens);
-    if let Err(error) = credentials::save(&connections.inner.vault, saved).await {
+    if let Err(error) = connections.save_credentials_locked(saved).await {
+        // Drop any stale cached entry so later turns reload rather than re-spending an old token.
+        *connections.inner.cached_credentials.write().unwrap() = None;
         tracing::warn!(diagnostic = ?error.diagnostic(), "renewed credentials could not be saved");
     }
 
@@ -858,7 +919,7 @@ async fn load_models(
 /// Signs out locally first, so a slow revocation cannot leave the account signed in.
 pub(crate) async fn disconnect(connections: &Connections) -> Result<(), BackendError> {
     let guard = connections.inner.credentials.lock().await;
-    let mut saved = credentials::load(&connections.inner.vault).await?;
+    let mut saved = connections.load_credentials_locked().await?;
     let Some(index) = saved
         .accounts
         .iter()
@@ -870,7 +931,7 @@ pub(crate) async fn disconnect(connections: &Connections) -> Result<(), BackendE
     saved.active_client_id = None;
     let client_id = account.client_id;
     let refresh_token = account.tokens.and_then(|tokens| tokens.refresh_token);
-    credentials::save(&connections.inner.vault, saved).await?;
+    connections.save_credentials_locked(saved).await?;
     drop(guard);
 
     let Some(refresh_token) = refresh_token else {

@@ -351,7 +351,8 @@ pub fn set_panel_presentation(
         .window()
         .ok_or(NativeShellError::WindowUnavailable)?;
     let previous = window.frame();
-    let mut style = window.styleMask();
+    let current_style = window.styleMask();
+    let mut style = current_style;
     // The overlay is borderless: a titled window's frame draws a thin border along
     // its own corner radius, which cannot match the capsule. GPUI switches a titled
     // window to borderless and back the same way for simple fullscreen.
@@ -368,18 +369,20 @@ pub fn set_panel_presentation(
         }
     };
     window.setContentMinSize(NSSize::new(minimum.width, minimum.height));
-    window.setStyleMask(style);
-    // Adding or removing Titled swaps the window's frame view, and AppKit then makes
-    // the window itself first responder. Key equivalents still walk the view tree, so
-    // bindings such as Enter work, but plain keyDown stops at the window and typed
-    // characters are lost. GPUI restores its view the same way after its own style
-    // change for simple fullscreen.
-    window.makeFirstResponder(Some(&renderer));
-    hide_window_buttons(&window);
+    if style != current_style {
+        window.setStyleMask(style);
+        // Adding or removing Titled swaps the window's frame view, and AppKit then makes
+        // the window itself first responder. Key equivalents still walk the view tree, so
+        // bindings such as Enter work, but plain keyDown stops at the window and typed
+        // characters are lost. GPUI restores its view the same way after its own style
+        // change for simple fullscreen.
+        window.makeFirstResponder(Some(&renderer));
+        hide_window_buttons(&window);
+    }
 
     let visible = window.screen().map(|screen| screen.visibleFrame());
     let frame = presentation_frame(previous, size, visible);
-    window.setFrame_display(frame, true);
+    window.setFrame_display(frame, false);
     // The style change keeps the content view, so an installed material survives it.
     crate::material::set_material_presentation(&window, presentation);
     // A transparent window's shadow follows its drawn content; recompute it for the
@@ -461,7 +464,10 @@ pub fn set_panel_opacity(
     opacity: f64,
 ) -> Result<(), NativeShellError> {
     validate_opacity(opacity)?;
-    native_window(handle)?.setAlphaValue(opacity);
+    let window = native_window(handle)?;
+    if (window.alphaValue() - opacity).abs() > f64::EPSILON {
+        window.setAlphaValue(opacity);
+    }
 
     Ok(())
 }

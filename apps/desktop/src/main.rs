@@ -268,6 +268,9 @@ struct Halfstep {
     /// stays inactive while the panel takes keystrokes.
     _panel_text_input: Option<halfstep_macos::PanelTextInput>,
     reduced_transparency: bool,
+    /// Last applied macOS accessibility snapshot so window activations do not redo
+    /// work or cancel `fade_in_panel` when nothing changed.
+    last_accessibility: Option<halfstep_macos::AccessibilityPreferences>,
 }
 
 impl Halfstep {
@@ -481,6 +484,7 @@ impl Halfstep {
             panel_material,
             _panel_text_input: panel_text_input,
             reduced_transparency: true,
+            last_accessibility: None,
         };
         view.refresh_accessibility(window, cx);
         cx.observe_window_activation(window, |this, window, cx| {
@@ -982,6 +986,10 @@ impl Halfstep {
     fn refresh_accessibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match halfstep_macos::accessibility_preferences() {
             Ok(preferences) => {
+                if self.last_accessibility == Some(preferences) {
+                    return;
+                }
+                self.last_accessibility = Some(preferences);
                 self.reduced_transparency = preferences.reduce_transparency;
                 cx.set_reduce_motion(preferences.reduce_motion);
                 let previous = UiMetrics::read(cx);
@@ -1027,6 +1035,7 @@ impl Halfstep {
                 }
             }
             Err(error) => {
+                self.last_accessibility = None;
                 self.reduced_transparency = true;
                 self.errors.show(PanelError::Shell(error.to_string()));
             }
@@ -1067,7 +1076,8 @@ impl Halfstep {
         }
 
         self.settings.opacity = opacity;
-        self.show_settings(cx);
+        self.settings_view
+            .update(cx, |view, cx| view.set_opacity(opacity, cx));
         cx.notify();
 
         true
@@ -1205,6 +1215,11 @@ impl Halfstep {
         }
         self.quitting = true;
         self.quit_error = None;
+        if cx.has_global::<InstanceState>()
+            && let Some(guard) = cx.global_mut::<InstanceState>().0.as_mut()
+        {
+            guard.mark_closing();
+        }
         let settings = self.settings_store.clone();
         let stop = self.chat.read(cx).stop_engine(discard, cx);
         let connections = self.connections.clone();
@@ -1418,9 +1433,7 @@ fn panel_header_with(
                         .child(
                             gpui_kit::svg()
                                 .debug_selector(|| "panel-header-logo".to_owned())
-                                .data(include_bytes!(
-                                    "../../../assets/brand/halfstep-mark-mono.svg"
-                                ))
+                                .path(app_assets::BRAND_MARK)
                                 .text_color(cx.theme().primary)
                                 .size(metrics.text(20.))
                                 .flex_shrink_0(),
@@ -1515,9 +1528,7 @@ fn collapsed_pill(open: Button, cx: &App) -> gpui_kit::Div {
                         .accessibility_label("Open Halfstep")
                         .child(
                             Icon::default()
-                                .data(include_bytes!(
-                                    "../../../assets/brand/halfstep-mark-mono.svg"
-                                ))
+                                .path(app_assets::BRAND_MARK)
                                 .text_color(cx.theme().primary)
                                 .size(metrics.text(18.)),
                         ),
@@ -1771,10 +1782,14 @@ fn show(cx: &mut App) {
     with_main_window(cx, |view, window, cx| view.reveal(window, cx));
 }
 
+struct InstanceState(Option<halfstep_macos::InstanceGuard>);
+
+impl gpui_kit::Global for InstanceState {}
+
 fn main() {
     diagnostics::init();
 
-    let _instance = match halfstep_macos::InstanceGuard::acquire_for_user() {
+    let instance = match halfstep_macos::InstanceGuard::acquire_for_user() {
         Ok(Some(instance)) => instance,
         Ok(None) => {
             halfstep_macos::request_existing_instance_open();
@@ -1790,6 +1805,7 @@ fn main() {
             return;
         }
     };
+    let mut instance = Some(instance);
     // Fails only without HOME, which the instance lock above already needs.
     let Ok(settings_store) = SettingsStore::for_user() else {
         tracing::error!(target: "halfstep::diagnostics", "settings location unavailable");
@@ -1838,6 +1854,7 @@ fn main() {
     app.on_reopen(show);
     app.run(move |cx| {
         gpui_kit::init(cx);
+        gpui_kit::base::set_popups_beyond_window(false, cx);
         cx.bind_keys([
             KeyBinding::new("cmd-h", Hide, None),
             KeyBinding::new("cmd-,", ShowSettings, None),
@@ -1935,7 +1952,13 @@ fn main() {
                 });
             }
 
-            cx.update(|cx| cx.set_global(Desktop(view)));
+            cx.update(|cx| {
+                cx.set_global(Desktop(view));
+                if let Some(guard) = instance.as_mut() {
+                    guard.mark_ready();
+                }
+                cx.set_global(InstanceState(instance));
+            });
         })
         .detach();
     });

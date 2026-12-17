@@ -109,15 +109,22 @@ type ModelCatalogs = HashMap<(Provider, Option<String>), Vec<AvailableModel>>;
 
 pub(crate) struct Inner {
     pub http: reqwest::Client,
-    /// ChatGPT streams; see [`crate::network::stream_client`].
+    /// ChatGPT streams; shares the same connection pool as `http`.
     pub streams: reqwest::Client,
-    /// Rig reply streams; see [`crate::network::inference_client`].
+    /// Rig reply streams; shares the same connection pool as `streams`.
     pub inference: rig_reqwest::ReqwestClient,
     pub vault: Arc<dyn Vault>,
     /// Origin of the ChatGPT identity server; tests point it at a loopback server.
     pub auth_origin: String,
     pub resource_origin: String,
     pub catalogs: RwLock<ModelCatalogs>,
+    /// Lazily populated in-memory mirror of the vault so turns, titles, suggestions,
+    /// and status checks do not pay macOS Keychain IPC on every call.
+    pub cached_credentials: RwLock<Option<credentials::Credentials>>,
+    /// Cached OpenID identity verification keys to avoid two extra HTTPS round-trips
+    /// on every token refresh.
+    pub cached_identity_keys:
+        RwLock<Option<(std::time::Instant, openidconnect::core::CoreJsonWebKeySet)>>,
     // Serializes vault reads and writes; renewal network I/O uses its own lock.
     pub credentials: Mutex<()>,
     pub renewal: Mutex<()>,
@@ -161,9 +168,10 @@ impl Connections {
                 "Halfstep could not initialize its network client.",
             )
         };
-        let http = crate::network::client().map_err(unavailable)?;
-        let streams = crate::network::stream_client().map_err(unavailable)?;
-        let inference = crate::network::inference_client().map_err(unavailable)?;
+        let shared = crate::network::stream_client().map_err(unavailable)?;
+        let http = shared.clone();
+        let streams = shared.clone();
+        let inference = shared.into();
 
         Ok(Self {
             inner: Arc::new(Inner {
@@ -174,6 +182,8 @@ impl Connections {
                 auth_origin: crate::oauth::ISSUER.to_owned(),
                 resource_origin: "https://api.openai.com/v1".to_owned(),
                 catalogs: RwLock::default(),
+                cached_credentials: RwLock::default(),
+                cached_identity_keys: RwLock::default(),
                 credentials: Mutex::new(()),
                 renewal: Mutex::new(()),
                 pending_credentials: Arc::default(),
@@ -213,12 +223,14 @@ impl Connections {
         &self,
         selection: &halfstep_core::ModelSelection,
     ) -> crate::ModelMetadata {
-        self.inner
-            .catalogs
-            .read()
-            .unwrap()
-            .get(&(selection.provider, selection.account_id.clone()))
-            .and_then(|models| models.iter().find(|model| model.id == selection.model))
+        let catalogs = self.inner.catalogs.read().unwrap();
+        catalogs
+            .iter()
+            .find(|((provider, account), _)| {
+                *provider == selection.provider
+                    && account.as_deref() == selection.account_id.as_deref()
+            })
+            .and_then(|(_, models)| models.iter().find(|model| model.id == selection.model))
             .map(|model| model.metadata.clone())
             .unwrap_or_default()
     }
@@ -273,18 +285,57 @@ impl Connections {
         })?
     }
 
+    pub(crate) async fn load_credentials(&self) -> Result<credentials::Credentials, BackendError> {
+        if let Some(cached) = self.inner.cached_credentials.read().unwrap().as_ref() {
+            return Ok(cached.clone());
+        }
+
+        let _guard = self.inner.credentials.lock().await;
+        if let Some(cached) = self.inner.cached_credentials.read().unwrap().as_ref() {
+            return Ok(cached.clone());
+        }
+
+        let saved = credentials::load(&self.inner.vault).await?;
+        *self.inner.cached_credentials.write().unwrap() = Some(saved.clone());
+
+        Ok(saved)
+    }
+
+    /// Loads credentials while the caller already holds `self.inner.credentials`.
+    pub(crate) async fn load_credentials_locked(
+        &self,
+    ) -> Result<credentials::Credentials, BackendError> {
+        if let Some(cached) = self.inner.cached_credentials.read().unwrap().as_ref() {
+            return Ok(cached.clone());
+        }
+
+        let saved = credentials::load(&self.inner.vault).await?;
+        *self.inner.cached_credentials.write().unwrap() = Some(saved.clone());
+
+        Ok(saved)
+    }
+
+    /// Saves credentials while the caller already holds `self.inner.credentials`.
+    pub(crate) async fn save_credentials_locked(
+        &self,
+        saved: credentials::Credentials,
+    ) -> Result<(), BackendError> {
+        credentials::save(&self.inner.vault, saved.clone()).await?;
+        *self.inner.cached_credentials.write().unwrap() = Some(saved);
+
+        Ok(())
+    }
+
     /// Read only Halfstep's protected connection state, without contacting a provider.
     pub async fn status(&self, provider: Provider) -> Result<ConnectionStatus, ProviderError> {
-        let _guard = self.inner.credentials.lock().await;
-        let saved = credentials::load(&self.inner.vault).await?;
+        let saved = self.load_credentials().await?;
 
         Ok(status(&saved, provider))
     }
 
     /// Read all local connection metadata once when the user opens Connections.
     pub async fn overview(&self) -> Result<ConnectionOverview, ProviderError> {
-        let _guard = self.inner.credentials.lock().await;
-        let saved = credentials::load(&self.inner.vault).await?;
+        let saved = self.load_credentials().await?;
 
         Ok(ConnectionOverview {
             statuses: Provider::ALL.map(|provider| (provider, status(&saved, provider))),
@@ -318,9 +369,9 @@ impl Connections {
         let connections = self.clone();
         self.credential_task(async move {
             let _guard = connections.inner.credentials.lock().await;
-            let mut saved = credentials::load(&connections.inner.vault).await?;
+            let mut saved = connections.load_credentials_locked().await?;
             saved.api_keys.insert(name.into(), key);
-            credentials::save(&connections.inner.vault, saved).await?;
+            connections.save_credentials_locked(saved).await?;
 
             Ok(ConnectionStatus::ApiKeySaved)
         })
@@ -339,10 +390,10 @@ impl Connections {
             }
 
             let _guard = connections.inner.credentials.lock().await;
-            let mut saved = credentials::load(&connections.inner.vault).await?;
+            let mut saved = connections.load_credentials_locked().await?;
             saved.api_keys.remove(api_key_name(provider)?);
 
-            credentials::save(&connections.inner.vault, saved).await
+            connections.save_credentials_locked(saved).await
         })
         .await
         .map_err(ProviderError::from)
@@ -350,8 +401,7 @@ impl Connections {
 
     /// List saved ChatGPT registrations without network access.
     pub async fn accounts(&self) -> Result<Vec<SavedAccount>, ProviderError> {
-        let _guard = self.inner.credentials.lock().await;
-        let saved = credentials::load(&self.inner.vault).await?;
+        let saved = self.load_credentials().await?;
 
         Ok(saved
             .accounts
@@ -362,8 +412,7 @@ impl Connections {
 
     /// Whether the first successful ChatGPT plan sign-in still needs its usage explanation.
     pub async fn needs_plan_notice(&self) -> Result<bool, ProviderError> {
-        let _guard = self.inner.credentials.lock().await;
-        let saved = credentials::load(&self.inner.vault).await?;
+        let saved = self.load_credentials().await?;
 
         Ok(!saved.plan_notice_acknowledged && status(&saved, Provider::ChatGpt).is_connected())
     }
@@ -373,10 +422,10 @@ impl Connections {
         let connections = self.clone();
         self.credential_task(async move {
             let _guard = connections.inner.credentials.lock().await;
-            let mut saved = credentials::load(&connections.inner.vault).await?;
+            let mut saved = connections.load_credentials_locked().await?;
             saved.plan_notice_acknowledged = true;
 
-            credentials::save(&connections.inner.vault, saved).await
+            connections.save_credentials_locked(saved).await
         })
         .await
         .map_err(ProviderError::from)
@@ -388,7 +437,7 @@ impl Connections {
         let connections = self.clone();
         self.credential_task(async move {
             let _guard = connections.inner.credentials.lock().await;
-            let mut saved = credentials::load(&connections.inner.vault).await?;
+            let mut saved = connections.load_credentials_locked().await?;
             if !saved.accounts.iter().any(|account| account.client_id == id) {
                 return Err(failure(
                     FailureKind::Configuration,
@@ -397,7 +446,7 @@ impl Connections {
             }
             saved.active_client_id = Some(id);
             let selected = status(&saved, Provider::ChatGpt);
-            credentials::save(&connections.inner.vault, saved).await?;
+            connections.save_credentials_locked(saved).await?;
 
             Ok(selected)
         })
@@ -424,8 +473,7 @@ impl Connections {
     /// Fetch a live catalog only in response to an explicit connect or model-selection action.
     pub async fn models(&self, provider: Provider) -> Result<Vec<AvailableModel>, ProviderError> {
         let account_id = if provider == Provider::ChatGpt {
-            let _guard = self.inner.credentials.lock().await;
-            credentials::load(&self.inner.vault).await?.active_client_id
+            self.load_credentials().await?.active_client_id
         } else {
             None
         };
@@ -449,24 +497,27 @@ impl Connections {
         chat: &halfstep_core::ModelSelection,
     ) -> halfstep_core::ModelSelection {
         let catalogs = self.inner.catalogs.read().unwrap();
-        let models = catalogs.get(&(chat.provider, chat.account_id.clone()));
+        let models = catalogs
+            .iter()
+            .find(|((provider, account), _)| {
+                *provider == chat.provider && account.as_deref() == chat.account_id.as_deref()
+            })
+            .map(|(_, models)| models.as_slice())
+            .unwrap_or_default();
 
-        suggestions::suggestion_model(chat, models.map(Vec::as_slice).unwrap_or_default())
+        suggestions::suggestion_model(chat, models)
     }
 
     async fn api_key(&self, provider: Provider) -> Result<String, BackendError> {
-        let _guard = self.inner.credentials.lock().await;
-        let mut saved = credentials::load(&self.inner.vault).await?;
+        let name = api_key_name(provider)?;
+        let saved = self.load_credentials().await?;
 
-        saved
-            .api_keys
-            .remove(api_key_name(provider)?)
-            .ok_or_else(|| {
-                failure(
-                    FailureKind::Configuration,
-                    "Save an API key for the selected provider in Providers.",
-                )
-            })
+        saved.api_keys.get(name).cloned().ok_or_else(|| {
+            failure(
+                FailureKind::Configuration,
+                "Save an API key for the selected provider in Providers.",
+            )
+        })
     }
 }
 
@@ -565,16 +616,20 @@ impl Connections {
         request: ChatRequest,
     ) -> Result<halfstep_core::ChatStream, BackendError> {
         use futures_util::StreamExt;
+        let suggested = self.suggestion_model(&request.selection);
+        let different = suggested.model != request.selection.model;
+        if !different {
+            return self.stream_suggestion(request).await;
+        }
         let mut fast = request.clone();
-        fast.selection = self.suggestion_model(&request.selection);
+        fast.selection = suggested;
         let owner = self.clone();
 
         Ok(Box::pin(async_stream::try_stream! {
-            let different = fast.selection.model != request.selection.model;
             let mut retried = false;
             let mut stream = match owner.stream_suggestion(fast).await {
                 Ok(stream) => stream,
-                Err(error) if different && error.kind() == FailureKind::ModelUnavailable => {
+                Err(error) if error.kind() == FailureKind::ModelUnavailable => {
                     retried = true;
                     owner.stream_suggestion(request.clone()).await?
                 }
@@ -583,7 +638,7 @@ impl Connections {
             let mut received = false;
             while let Some(event) = stream.next().await {
                 match event {
-                    Err(error) if different && !received && !retried && error.kind() == FailureKind::ModelUnavailable => {
+                    Err(error) if !received && !retried && error.kind() == FailureKind::ModelUnavailable => {
                         retried = true;
                         stream = owner.stream_suggestion(request.clone()).await?;
                     }

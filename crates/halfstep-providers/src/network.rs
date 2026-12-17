@@ -7,7 +7,9 @@ use std::time::Duration;
 use reqwest::{Client, ClientBuilder, redirect::Policy};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-const READ_TIMEOUT: Duration = Duration::from_secs(120);
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Longest silence accepted from a streaming reply. Stream clients have no read
 /// timeout, so without this a stalled connection streams until the user stops it.
@@ -25,25 +27,28 @@ pub(crate) fn builder() -> ClientBuilder {
     // means one already is, and ring is the only provider in the build.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    Client::builder().redirect(Policy::none())
+    Client::builder()
+        .redirect(Policy::none())
+        .tcp_keepalive(TCP_KEEPALIVE)
+        .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
+        .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
+        .http2_keep_alive_while_idle(true)
 }
 
-/// Halfstep's own requests: sign-in and API model catalogs.
-pub(crate) fn client() -> reqwest::Result<Client> {
-    builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
-        .build()
-}
-
-/// ChatGPT reply, title, and suggestion streams. No read timeout: reasoning models
-/// can stay silent for minutes, so the stream adapter enforces
-/// [`STREAM_IDLE_TIMEOUT`] instead.
+/// Shared client for catalog, sign-in, and reply streams. Short operations wrap
+/// their calls in [`bounded`]; streams enforce [`STREAM_IDLE_TIMEOUT`] instead of
+/// a fixed read timeout so reasoning models can think between events, and sharing
+/// one pool warms HTTP/2 connections from catalog fetches into the first reply.
 pub(crate) fn stream_client() -> reqwest::Result<Client> {
     builder().connect_timeout(CONNECT_TIMEOUT).build()
 }
 
-/// Rig reply streams, with [`stream_client`]'s timeouts.
+#[cfg(test)]
+pub(crate) fn client() -> reqwest::Result<Client> {
+    stream_client()
+}
+
+#[cfg(test)]
 pub(crate) fn inference_client() -> reqwest::Result<rig_reqwest::ReqwestClient> {
     Ok(stream_client()?.into())
 }

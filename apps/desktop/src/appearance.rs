@@ -172,6 +172,11 @@ pub(crate) fn apply(appearance: Appearance, window: &mut Window, cx: &mut App) {
         theme.colors.caret = accent;
         theme.colors.selection = selection;
     });
+    // Stop blinking an idle caret after 10 seconds so a focused, quiet panel
+    // stops waking the window twice a second forever.
+    gpui_kit::base::Theme::global_mut(cx).cursor_blink =
+        gpui_kit::base::input::CursorBlink::blinking(std::time::Duration::from_millis(500))
+            .with_idle_timeout(std::time::Duration::from_secs(10));
 }
 
 #[cfg(test)]

@@ -296,6 +296,15 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Updates only the displayed opacity value while dragging the slider, without
+    /// deep-cloning the rest of `Settings`.
+    pub(crate) fn set_opacity(&mut self, opacity: u8, cx: &mut Context<Self>) {
+        if self.settings.opacity != opacity {
+            self.settings.opacity = opacity;
+            cx.notify();
+        }
+    }
+
     /// Moves the opacity slider back to `opacity`, after the panel refused a change.
     pub(crate) fn reset_opacity(&self, opacity: u8, window: &mut Window, cx: &mut App) {
         self.opacity_slider.update(cx, |slider, cx| {
@@ -715,7 +724,7 @@ impl SettingsView {
                     "Instructions for every reply",
                     "Sent with every reply in every conversation, and with suggestions. Saved when you leave the field.",
                     Some(ui_kit::size_counter(
-                        self.instructions(cx).len(),
+                        ui_kit::rope_trimmed_len(self.instructions_input.read(cx).text()),
                         MAX_INSTRUCTIONS_BYTES,
                         cx,
                     )),
@@ -842,20 +851,15 @@ impl SettingsView {
         )]
     }
 
-    fn render_tab_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> TabBar {
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let metrics = UiMetrics::read(cx);
         let tab = self.tab;
         // Kit shows the overflow menu whenever it is enabled, so enable it only
-        // while the tabs scroll. The measurement is the last frame's; recheck after
-        // this one so a change (a narrower panel, larger text) shows at once.
+        // while the tabs scroll. A prepaint canvas checks whether this frame's
+        // layout changed overflow, scheduling a follow-up frame only when it did.
         let overflows = self.tabs_scroll.max_offset().x > px(0.);
         let scroll = self.tabs_scroll.clone();
         let entity = cx.entity().downgrade();
-        window.on_next_frame(move |_, cx| {
-            if (scroll.max_offset().x > px(0.)) != overflows {
-                let _ = entity.update(cx, |_, cx| cx.notify());
-            }
-        });
         let view = cx.entity().downgrade();
         // Kit's own overflow button is extra small; this one matches the other icons.
         let more_tabs = overflows.then(|| {
@@ -892,19 +896,41 @@ impl SettingsView {
             )
         });
 
-        TabBar::new("settings-tabs")
-            .underline()
-            .track_scroll(&self.tabs_scroll)
-            .when_some(more_tabs, |bar, more| bar.suffix(more))
-            .with_size(metrics.control_size())
-            .selected_index(tab.index())
-            .on_click(move |index, window, cx| {
-                let Some(&tab) = SettingsTab::ALL.get(*index) else {
-                    return;
-                };
-                let _ = view.update(cx, |this, cx| this.select_tab(tab, window, cx));
-            })
-            .children(SettingsTab::ALL.map(|tab| Tab::new().label(tab.label())))
+        div()
+            .relative()
+            .w_full()
+            .child(
+                TabBar::new("settings-tabs")
+                    .underline()
+                    .track_scroll(&self.tabs_scroll)
+                    .when_some(more_tabs, |bar, more| bar.suffix(more))
+                    .with_size(metrics.control_size())
+                    .selected_index(tab.index())
+                    .on_click(move |index, window, cx| {
+                        let Some(&tab) = SettingsTab::ALL.get(*index) else {
+                            return;
+                        };
+                        let _ = view.update(cx, |this, cx| this.select_tab(tab, window, cx));
+                    })
+                    .children(SettingsTab::ALL.map(|tab| Tab::new().label(tab.label()))),
+            )
+            .child(
+                gpui_kit::canvas(
+                    move |_, window, _| {
+                        if (scroll.max_offset().x > px(0.)) != overflows {
+                            let entity = entity.clone();
+                            window.on_next_frame(move |_, cx| {
+                                let _ = entity.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
     }
 }
 
@@ -912,7 +938,7 @@ impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let metrics = UiMetrics::read(cx);
         let tab = self.tab;
-        let tab_bar = self.render_tab_bar(window, cx);
+        let tab_bar = self.render_tab_bar(cx);
         let sections = match tab {
             SettingsTab::General => self.render_general(window, cx),
             SettingsTab::Chat => self.render_chat(window, cx),

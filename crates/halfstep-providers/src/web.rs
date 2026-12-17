@@ -85,29 +85,61 @@ pub(crate) fn fetched(item: &Value) -> Option<WebSource> {
 }
 
 /// Separates text around provider-run web steps for both stream adapters.
-pub(crate) fn paragraphs(mut stream: halfstep_core::ChatStream) -> halfstep_core::ChatStream {
-    use futures_util::StreamExt;
-    use halfstep_core::StreamEvent;
-
-    Box::pin(async_stream::try_stream! {
-        let mut wrote_text = false;
-        let mut after_web_step = false;
-        while let Some(event) = stream.next().await {
-            let event = event?;
-            match &event {
-                StreamEvent::Web(_) => after_web_step = true,
-                StreamEvent::TextDelta(text) if !text.is_empty() => {
-                    if after_web_step && wrote_text {
-                        yield StreamEvent::TextDelta("\n\n".into());
-                    }
-                    after_web_step = false;
-                    wrote_text = true;
-                }
-                _ => {}
-            }
-            yield event;
-        }
+pub(crate) fn paragraphs(stream: halfstep_core::ChatStream) -> halfstep_core::ChatStream {
+    Box::pin(Paragraphs {
+        stream,
+        wrote_text: false,
+        after_web_step: false,
+        queued: None,
     })
+}
+
+struct Paragraphs {
+    stream: halfstep_core::ChatStream,
+    wrote_text: bool,
+    after_web_step: bool,
+    queued: Option<halfstep_core::StreamEvent>,
+}
+
+impl futures_util::Stream for Paragraphs {
+    type Item = Result<halfstep_core::StreamEvent, halfstep_core::BackendError>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+
+        if let Some(event) = self.queued.take() {
+            return Poll::Ready(Some(Ok(event)));
+        }
+
+        match self.stream.as_mut().poll_next(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error))),
+            Poll::Ready(Some(Ok(event))) => {
+                match &event {
+                    halfstep_core::StreamEvent::Web(_) => self.after_web_step = true,
+                    halfstep_core::StreamEvent::TextDelta(text) if !text.is_empty() => {
+                        let separate = self.after_web_step && self.wrote_text;
+                        self.after_web_step = false;
+                        self.wrote_text = true;
+                        if separate {
+                            self.queued = Some(event);
+
+                            return Poll::Ready(Some(Ok(halfstep_core::StreamEvent::TextDelta(
+                                "\n\n".into(),
+                            ))));
+                        }
+                    }
+                    _ => {}
+                }
+
+                Poll::Ready(Some(Ok(event)))
+            }
+        }
+    }
 }
 
 fn page(url: String) -> Option<WebActivity> {

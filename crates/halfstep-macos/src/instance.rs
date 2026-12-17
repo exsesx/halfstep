@@ -1,12 +1,15 @@
 use std::{
     env,
     fs::{self, File, TryLockError},
-    io,
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use objc2_foundation::{NSDistributedNotificationCenter, NSString, ns_string};
+
+const STATE_READY: &[u8] = b"ready\n";
+const STATE_CLOSING: &[u8] = b"closing\n";
 
 /// Keeps one Halfstep process in charge of the current user's application data.
 ///
@@ -17,13 +20,14 @@ use objc2_foundation::{NSDistributedNotificationCenter, NSString, ns_string};
 #[derive(Debug)]
 #[must_use]
 pub struct InstanceGuard {
-    _lock_file: File,
+    lock_file: File,
 }
 
 impl InstanceGuard {
     /// Attempts to become the primary app instance using the user's Halfstep data directory.
     ///
-    /// Retries for up to two seconds so a terminating instance can release its lock.
+    /// Retries for up to two seconds so a terminating instance can release its lock,
+    /// returning immediately when a running instance has already marked itself ready.
     /// `Some` holds the exclusive lock. `None` means an existing instance still owns it;
     /// request that instance to open, then exit without initializing application state.
     /// This covers both packaged launches and `cargo run` without a bundle identifier.
@@ -41,12 +45,51 @@ impl InstanceGuard {
         Self::acquire_with_retry(&directory, Duration::from_secs(2))
     }
 
+    /// Marks this primary instance as initialized and listening for reopen notifications,
+    /// so a second launch can wake it immediately instead of waiting for a shutdown handoff.
+    pub fn mark_ready(&mut self) {
+        self.write_state(STATE_READY);
+    }
+
+    /// Marks this primary instance as shutting down, so a relaunch waits for the lock
+    /// instead of assuming this process will stay alive to open its window.
+    pub fn mark_closing(&mut self) {
+        self.write_state(STATE_CLOSING);
+    }
+
+    fn write_state(&mut self, state: &[u8]) {
+        if self.lock_file.seek(SeekFrom::Start(0)).is_ok()
+            && self.lock_file.set_len(0).is_ok()
+            && self.lock_file.write_all(state).is_ok()
+        {
+            let _ = self.lock_file.flush();
+        }
+    }
+
     fn acquire_with_retry(directory: &Path, wait: Duration) -> io::Result<Option<Self>> {
+        fs::create_dir_all(directory)?;
+        let mut lock_file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("instance.lock"))?;
         let deadline = Instant::now() + wait;
 
         loop {
-            if let Some(guard) = Self::try_acquire(directory)? {
-                return Ok(Some(guard));
+            match lock_file.try_lock() {
+                Ok(()) => {
+                    let mut guard = Self { lock_file };
+                    guard.write_state(b"");
+
+                    return Ok(Some(guard));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    if owner_is_ready(&mut lock_file) {
+                        return Ok(None);
+                    }
+                }
+                Err(TryLockError::Error(error)) => return Err(error),
             }
 
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -58,6 +101,7 @@ impl InstanceGuard {
         }
     }
 
+    #[cfg(test)]
     fn try_acquire(directory: &Path) -> io::Result<Option<Self>> {
         fs::create_dir_all(directory)?;
         let lock_file = File::options()
@@ -68,13 +112,28 @@ impl InstanceGuard {
             .open(directory.join("instance.lock"))?;
 
         match lock_file.try_lock() {
-            Ok(()) => Ok(Some(Self {
-                _lock_file: lock_file,
-            })),
+            Ok(()) => {
+                let mut guard = Self { lock_file };
+                guard.write_state(b"");
+
+                Ok(Some(guard))
+            }
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(error),
         }
     }
+}
+
+fn owner_is_ready(lock_file: &mut File) -> bool {
+    let mut state = [0u8; 16];
+    if lock_file.seek(SeekFrom::Start(0)).is_err() {
+        return false;
+    }
+    let Ok(read) = lock_file.read(&mut state) else {
+        return false;
+    };
+
+    &state[..read] == STATE_READY
 }
 
 /// Asks the primary instance to open its existing expanded window, without a payload.
@@ -199,6 +258,27 @@ mod tests {
             .expect("retry lock");
 
         assert!(next.is_none());
+        drop(primary);
+        fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn ready_instance_defers_immediately_without_waiting() {
+        let directory = test_directory();
+        let mut primary = InstanceGuard::try_acquire(&directory)
+            .expect("open primary lock")
+            .expect("first instance acquires lock");
+        primary.mark_ready();
+
+        let started = Instant::now();
+        let next = InstanceGuard::acquire_with_retry(&directory, Duration::from_secs(2))
+            .expect("retry lock");
+
+        assert!(next.is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "ready owner should not make a relaunch wait"
+        );
         drop(primary);
         fs::remove_dir_all(directory).expect("remove test directory");
     }

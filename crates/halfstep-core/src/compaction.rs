@@ -55,7 +55,7 @@ impl Exchange<'_> {
     fn transcript_bytes(&self) -> usize {
         self.messages
             .iter()
-            .map(|message| entry(message).len())
+            .map(|message| entry_bytes(message))
             .sum()
     }
 }
@@ -145,7 +145,7 @@ pub(crate) fn select(
         0 => compactable,
         older => older,
     };
-    let mut request_bytes = INSTRUCTIONS.len() + transcript_header(prior).len();
+    let mut request_bytes = INSTRUCTIONS.len() + transcript_header_bytes(prior);
     let mut selected = 0;
 
     for exchange in &exchanges[..candidates] {
@@ -166,10 +166,16 @@ pub(crate) fn select(
 /// The transcript is quoted inside one user message so the model reads it as
 /// material to summarize rather than a conversation to continue.
 pub(crate) fn request(exchanges: &[Exchange<'_>], prior: Option<&str>) -> Vec<ContextMessage> {
-    let mut transcript = transcript_header(prior);
+    let capacity = transcript_header_bytes(prior)
+        + exchanges
+            .iter()
+            .map(Exchange::transcript_bytes)
+            .sum::<usize>();
+    let mut transcript = String::with_capacity(capacity);
+    push_transcript_header(&mut transcript, prior);
 
     for message in exchanges.iter().flat_map(|exchange| &exchange.messages) {
-        transcript.push_str(&entry(message));
+        push_entry(&mut transcript, message);
     }
 
     vec![
@@ -184,15 +190,6 @@ pub(crate) fn request(exchanges: &[Exchange<'_>], prior: Option<&str>) -> Vec<Co
             images: Vec::new(),
         },
     ]
-}
-
-/// The system message carrying the current summary into a normal request.
-pub(crate) fn summary_message(summary: &str) -> ContextMessage {
-    ContextMessage {
-        role: Role::System,
-        content: format!("{SUMMARY_PREAMBLE}{summary}"),
-        images: Vec::new(),
-    }
 }
 
 /// Cuts an over-long summary at a character boundary and says that it was cut.
@@ -210,34 +207,68 @@ pub(crate) fn bounded_summary(mut summary: String, budget: usize) -> String {
     summary
 }
 
-fn transcript_header(prior: Option<&str>) -> String {
+const PRIOR_PREFIX: &str = "Summary of everything before this transcript:\n\n";
+const PRIOR_SUFFIX: &str = "\n\nTranscript to fold into the summary:\n\n";
+const PLAIN_HEADER: &str = "Transcript to summarize:\n\n";
+const INTERRUPTED_LINE: &str = "[This reply was interrupted before it finished.]\n";
+
+fn transcript_header_bytes(prior: Option<&str>) -> usize {
     match prior {
-        Some(summary) => format!(
-            "Summary of everything before this transcript:\n\n{summary}\n\nTranscript to fold into the summary:\n\n"
-        ),
-        None => "Transcript to summarize:\n\n".to_owned(),
+        Some(summary) => PRIOR_PREFIX.len() + summary.len() + PRIOR_SUFFIX.len(),
+        None => PLAIN_HEADER.len(),
     }
 }
 
-fn entry(message: &Message) -> String {
-    let speaker = match message.role {
+fn push_transcript_header(out: &mut String, prior: Option<&str>) {
+    match prior {
+        Some(summary) => {
+            out.push_str(PRIOR_PREFIX);
+            out.push_str(summary);
+            out.push_str(PRIOR_SUFFIX);
+        }
+        None => out.push_str(PLAIN_HEADER),
+    }
+}
+
+fn speaker(role: Role) -> &'static str {
+    match role {
         Role::User => "User",
         Role::Assistant => "Assistant",
         Role::System => "Application",
-    };
-    let mut entry = format!("{speaker}:\n{}\n", message.content);
+    }
+}
+
+fn entry_bytes(message: &Message) -> usize {
+    let mut bytes = speaker(message.role).len() + 2 + message.content.len() + 1 + 1;
 
     if let Some(attached) = crate::describe_attachments(&message.images) {
-        entry.push_str(&format!("[{attached} attached]\n"));
+        bytes += attached.len() + "[] attached\n".len();
     }
 
     if message.role == Role::Assistant && message.status != MessageStatus::Complete {
-        entry.push_str("[This reply was interrupted before it finished.]\n");
+        bytes += INTERRUPTED_LINE.len();
     }
 
-    entry.push('\n');
+    bytes
+}
 
-    entry
+fn push_entry(out: &mut String, message: &Message) {
+    out.push_str(speaker(message.role));
+    out.push_str(":\n");
+    out.push_str(&message.content);
+    out.push('\n');
+
+    if let Some(attached) = crate::describe_attachments(&message.images) {
+        out.push('[');
+        out.push_str(&attached);
+        out.push_str(" attached]\n");
+    }
+
+    if message.role == Role::Assistant && message.status != MessageStatus::Complete {
+        out.push_str(INTERRUPTED_LINE);
+    }
+
+    out.push('\n');
 }
 
 #[cfg(test)]

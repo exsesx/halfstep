@@ -121,8 +121,9 @@ impl RenderOnce for TooltipTrigger {
         let token = window.use_keyed_state((self.id.clone(), "tooltip-trigger"), cx, |_, _| {
             TriggerToken::default()
         });
-        let bounds_token = token.clone();
-        let press_token = token.clone();
+        let bounds_token = token.downgrade();
+        let hover_token = token.downgrade();
+        let press_token = token.downgrade();
         let text = self.text;
         let on_hover = self.on_hover;
 
@@ -131,7 +132,7 @@ impl RenderOnce for TooltipTrigger {
             .child(
                 canvas(
                     move |bounds, _, cx| {
-                        bounds_token.update(cx, |token, _| token.bounds = bounds);
+                        let _ = bounds_token.update(cx, |token, _| token.bounds = bounds);
                     },
                     |_, _, _, _| {},
                 )
@@ -147,11 +148,15 @@ impl RenderOnce for TooltipTrigger {
                     on_hover(hovered, window, cx);
                 }
 
-                TooltipLayer::hover(&token, &text, *hovered, window, cx);
+                if let Some(token) = hover_token.upgrade() {
+                    TooltipLayer::hover(&token, &text, *hovered, window, cx);
+                }
             })
             // Capture runs before the button, which may stop the event.
             .capture_any_mouse_down(move |_, window, cx| {
-                TooltipLayer::press(&press_token, window, cx);
+                if let Some(token) = press_token.upgrade() {
+                    TooltipLayer::press(&token, window, cx);
+                }
             })
     }
 }

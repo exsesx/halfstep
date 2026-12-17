@@ -40,15 +40,31 @@ pub fn compose_message<'a>(
     attachments: impl IntoIterator<Item = (&'a str, &'a str)>,
     typed: &str,
 ) -> String {
-    let mut message = String::new();
-    for (name, text) in attachments {
+    let items: Vec<(&'a str, &'a str)> = attachments.into_iter().collect();
+    let capacity = typed.len()
+        + items
+            .iter()
+            .map(|(name, text)| {
+                OPEN.len()
+                    + name.len()
+                    + LENGTH.len()
+                    + 12
+                    + OPEN_END.len()
+                    + text.len()
+                    + CLOSE.len()
+                    + SEPARATOR.len()
+            })
+            .sum::<usize>()
+        + SEPARATOR.len();
+    let mut message = String::with_capacity(capacity);
+    for (name, text) in items {
         if !message.is_empty() {
             message.push_str(SEPARATOR);
         }
         message.push_str(OPEN);
         message.push_str(&escape_name(name));
         message.push_str(LENGTH);
-        message.push_str(&text.len().to_string());
+        let _ = std::fmt::Write::write_fmt(&mut message, format_args!("{}", text.len()));
         message.push_str(OPEN_END);
         message.push_str(text);
         message.push_str(CLOSE);

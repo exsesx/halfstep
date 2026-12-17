@@ -15,7 +15,32 @@ const PREVIEW_ONLY: [&str; 2] = ["claude-opus-5", "claude-opus-4-8"];
 /// out research previews. It does not check the account's entitlement.
 #[must_use]
 pub fn supports_fast_mode(selection: &ModelSelection) -> bool {
-    fast_fields(selection).is_some()
+    let Some(resolved) = crate::context_windows::catalog_entry(selection) else {
+        let id = selection.model.as_str();
+
+        return match selection.provider {
+            Provider::Anthropic => {
+                at_least(id, "claude-fable-", (5, 2)) || at_least(id, "claude-opus-", (5, 5))
+            }
+            Provider::OpenAi | Provider::ChatGpt => at_least(id, "gpt-", (6, 0)),
+            Provider::OpenRouter => false,
+        };
+    };
+
+    if selection.provider == Provider::Anthropic
+        && PREVIEW_ONLY.contains(&resolved.spec.id.as_str())
+    {
+        return false;
+    }
+
+    let Some(mode) = resolved.spec.details.modes.get("fast") else {
+        return false;
+    };
+
+    matches!(
+        mode.provider.as_ref().and_then(|p| p.body.as_ref()),
+        Some(Value::Object(fields)) if !fields.is_empty()
+    )
 }
 
 /// The fields a fast reply adds to `request`'s body, or `None` when it runs at the

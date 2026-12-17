@@ -121,6 +121,10 @@ impl Exporter {
             &self.path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        connection.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;",
+        )?;
         // One read transaction keeps the snapshot, journal, and images consistent.
         let transaction = connection.transaction()?;
 
@@ -178,7 +182,12 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
 
-        let mut connection = Connection::open(path)?;
+        let mut connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         let schema = schema_version(&connection)?;
 
         if schema > SCHEMA_VERSION {
@@ -189,7 +198,11 @@ impl Store {
         connection.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;
+             PRAGMA mmap_size = 67108864;",
         )?;
 
         if schema < SCHEMA_VERSION {
@@ -243,7 +256,7 @@ impl Store {
     }
 
     pub(crate) fn list(&self) -> Result<Vec<SessionSummary>, ChatError> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT id, title, updated_at_ms, paused, pending_count, message_count,
              has_chat_context FROM sessions ORDER BY updated_at_ms DESC, id ASC",
         )?;
@@ -307,16 +320,20 @@ impl Store {
 
         write_snapshot(&transaction, session, event)?;
 
-        for (descriptor, image) in descriptors.iter().zip(images) {
-            transaction.execute(
+        if !descriptors.is_empty() {
+            let session_id = session.id.to_string();
+            let mut insert_image = transaction.prepare_cached(
                 "INSERT INTO images (id, session_id, mime_type, data) VALUES (?1, ?2, ?3, ?4)",
-                params![
+            )?;
+
+            for (descriptor, image) in descriptors.iter().zip(images) {
+                insert_image.execute(params![
                     descriptor.id.to_string(),
-                    session.id.to_string(),
+                    &session_id,
                     image.mime_type,
                     image.data
-                ],
-            )?;
+                ])?;
+            }
         }
 
         transaction.commit()?;
@@ -377,10 +394,9 @@ impl Store {
             text: text.into(),
         })?;
         self.forget(session_id);
-        self.connection.execute(
-            "INSERT INTO events (session_id, payload) VALUES (?1, ?2)",
-            params![session_id.to_string(), payload],
-        )?;
+        self.connection
+            .prepare_cached("INSERT INTO events (session_id, payload) VALUES (?1, ?2)")?
+            .execute(params![session_id.to_string(), payload])?;
 
         Ok(())
     }
@@ -389,7 +405,8 @@ impl Store {
         self.forget(id);
         let removed = self
             .connection
-            .execute("DELETE FROM sessions WHERE id = ?1", [id.to_string()])?;
+            .prepare_cached("DELETE FROM sessions WHERE id = ?1")?
+            .execute([id.to_string()])?;
 
         if removed == 0 {
             return Err(ChatError::NotFound(id));
@@ -414,11 +431,8 @@ impl Store {
 
 fn load(connection: &Connection, id: SessionId) -> Result<SessionSnapshot, ChatError> {
     let json: Option<String> = connection
-        .query_row(
-            "SELECT snapshot FROM snapshots WHERE session_id = ?1",
-            [id.to_string()],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT snapshot FROM snapshots WHERE session_id = ?1")?
+        .query_row([id.to_string()], |row| row.get(0))
         .optional()?;
     let json = json.ok_or(ChatError::NotFound(id))?;
     let mut session: SessionSnapshot = serde_json::from_str(&json)?;
@@ -429,7 +443,7 @@ fn load(connection: &Connection, id: SessionId) -> Result<SessionSnapshot, ChatE
 
 /// Appends output deltas journaled after the snapshot's watermark, in journal order.
 fn replay_output(connection: &Connection, session: &mut SessionSnapshot) -> Result<(), ChatError> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT payload FROM events WHERE session_id = ?1 AND sequence >
          (SELECT projected_sequence FROM sessions WHERE id = ?1) ORDER BY sequence ASC",
     )?;
@@ -441,7 +455,9 @@ fn replay_output(connection: &Connection, session: &mut SessionSnapshot) -> Resu
         let message = session
             .messages
             .iter_mut()
-            .find(|message| message.role == Role::Assistant && message.run_id == Some(delta.run_id))
+            .rfind(|message| {
+                message.role == Role::Assistant && message.run_id == Some(delta.run_id)
+            })
             .ok_or(ChatError::Inconsistent(
                 "journaled output has no assistant message",
             ))?;
@@ -457,18 +473,15 @@ fn image(
     id: ImageId,
 ) -> Result<ImageInput, ChatError> {
     connection
-        .query_row(
-            "SELECT mime_type, data FROM images WHERE session_id = ?1 AND id = ?2",
-            params![session.to_string(), id.to_string()],
-            |row| {
-                Ok(ImageInput {
-                    mime_type: row.get(0)?,
-                    data: row.get(1)?,
-                    name: None,
-                    pages: None,
-                })
-            },
-        )
+        .prepare_cached("SELECT mime_type, data FROM images WHERE session_id = ?1 AND id = ?2")?
+        .query_row(params![session.to_string(), id.to_string()], |row| {
+            Ok(ImageInput {
+                mime_type: row.get(0)?,
+                data: row.get(1)?,
+                name: None,
+                pages: None,
+            })
+        })
         .optional()?
         .ok_or(ChatError::ImageNotFound(id))
 }
@@ -516,16 +529,18 @@ fn write_snapshot(
     let snapshot = serde_json::to_string(session)?;
     let payload = serde_json::to_string(event)?;
     let id = session.id.to_string();
-    transaction.execute(
-        "INSERT INTO sessions
-         (id, updated_at_ms, title, paused, pending_count, message_count, has_chat_context,
-          compacting)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-         ON CONFLICT(id) DO UPDATE SET updated_at_ms = excluded.updated_at_ms,
-         title = excluded.title, paused = excluded.paused,
-         pending_count = excluded.pending_count, message_count = excluded.message_count,
-         has_chat_context = excluded.has_chat_context, compacting = excluded.compacting",
-        params![
+    transaction
+        .prepare_cached(
+            "INSERT INTO sessions
+             (id, updated_at_ms, title, paused, pending_count, message_count, has_chat_context,
+              compacting)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET updated_at_ms = excluded.updated_at_ms,
+             title = excluded.title, paused = excluded.paused,
+             pending_count = excluded.pending_count, message_count = excluded.message_count,
+             has_chat_context = excluded.has_chat_context, compacting = excluded.compacting",
+        )?
+        .execute(params![
             id,
             i64::try_from(session.updated_at_ms).unwrap_or(i64::MAX),
             session.title,
@@ -534,27 +549,34 @@ fn write_snapshot(
             i64::try_from(session.messages.len()).unwrap_or(i64::MAX),
             session.chat_context.is_some(),
             session.compacting,
-        ],
-    )?;
-    transaction.execute(
-        "DELETE FROM events WHERE session_id = ?1 AND sequence >
-         (SELECT projected_sequence FROM sessions WHERE id = ?1)
-         AND json_extract(payload, '$.kind') = 'output_delta'",
-        [&id],
-    )?;
-    transaction.execute(
-        "INSERT INTO events (session_id, payload) VALUES (?1, ?2)",
-        params![id, payload],
-    )?;
-    transaction.execute(
-        "UPDATE sessions SET projected_sequence = ?2 WHERE id = ?1",
-        params![id, transaction.last_insert_rowid()],
-    )?;
-    transaction.execute(
-        "INSERT INTO snapshots (session_id, snapshot) VALUES (?1, ?2)
-         ON CONFLICT(session_id) DO UPDATE SET snapshot = excluded.snapshot",
-        params![id, snapshot],
-    )?;
+        ])?;
+    let has_unprojected: bool = transaction
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE session_id = ?1 AND sequence >
+             (SELECT projected_sequence FROM sessions WHERE id = ?1))",
+        )?
+        .query_row([&id], |row| row.get(0))?;
+    if has_unprojected {
+        transaction
+            .prepare_cached(
+                "DELETE FROM events WHERE session_id = ?1 AND sequence >
+                 (SELECT projected_sequence FROM sessions WHERE id = ?1)
+                 AND json_extract(payload, '$.kind') = 'output_delta'",
+            )?
+            .execute([&id])?;
+    }
+    transaction
+        .prepare_cached("INSERT INTO events (session_id, payload) VALUES (?1, ?2)")?
+        .execute(params![id, payload])?;
+    transaction
+        .prepare_cached("UPDATE sessions SET projected_sequence = ?2 WHERE id = ?1")?
+        .execute(params![id, transaction.last_insert_rowid()])?;
+    transaction
+        .prepare_cached(
+            "INSERT INTO snapshots (session_id, snapshot) VALUES (?1, ?2)
+             ON CONFLICT(session_id) DO UPDATE SET snapshot = excluded.snapshot",
+        )?
+        .execute(params![id, snapshot])?;
 
     Ok(())
 }

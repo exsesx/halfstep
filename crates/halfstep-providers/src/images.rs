@@ -105,6 +105,70 @@ pub(crate) fn is_pdf(attachment: &ImageInput) -> bool {
     attachment.mime_type == PDF_MIME_TYPE
 }
 
+/// Encodes `bytes` to base64 with a small bounded process cache so follow-up turns in
+/// a conversation with large PDFs or screenshots do not re-encode the same attachment.
+fn cached_base64(bytes: &[u8]) -> String {
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, OnceLock};
+
+    const MAX_ENTRIES: usize = 8;
+    const MAX_CACHED_BYTES: usize = 16 * 1024 * 1024;
+    const MIN_CACHEABLE_BYTES: usize = 16 * 1024;
+
+    if bytes.len() < MIN_CACHEABLE_BYTES || bytes.len() > MAX_CACHED_BYTES {
+        return STANDARD.encode(bytes);
+    }
+
+    type CacheKey = (u64, u64, usize);
+    type CacheState = (VecDeque<(CacheKey, String)>, usize);
+
+    let key = attachment_fingerprint(bytes);
+    static CACHE: OnceLock<Mutex<CacheState>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((VecDeque::with_capacity(MAX_ENTRIES), 0)));
+
+    if let Ok(guard) = cache.lock()
+        && let Some((_, encoded)) = guard.0.iter().find(|(entry_key, _)| *entry_key == key)
+    {
+        return encoded.clone();
+    }
+
+    let encoded = STANDARD.encode(bytes);
+    if let Ok(mut guard) = cache.lock()
+        && !guard.0.iter().any(|(entry_key, _)| *entry_key == key)
+    {
+        let encoded_len = encoded.len();
+        while guard.0.len() >= MAX_ENTRIES
+            || (guard.1 + encoded_len > MAX_CACHED_BYTES && !guard.0.is_empty())
+        {
+            if let Some((_, evicted)) = guard.0.pop_front() {
+                guard.1 = guard.1.saturating_sub(evicted.len());
+            }
+        }
+        if guard.1 + encoded_len <= MAX_CACHED_BYTES {
+            guard.1 += encoded_len;
+            guard.0.push_back((key, encoded.clone()));
+        }
+    }
+
+    encoded
+}
+
+/// 128-bit fingerprint over `(len, bytes)` using two independent mixing polynomials.
+fn attachment_fingerprint(bytes: &[u8]) -> (u64, u64, usize) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+    for chunk in bytes.chunks(8) {
+        let mut word = 0u64;
+        for (shift, &byte) in chunk.iter().enumerate() {
+            word |= u64::from(byte) << (shift * 8);
+        }
+        h1 = (h1 ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = (h2.rotate_left(13) ^ word).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+
+    (h1, h2, bytes.len())
+}
+
 /// A PDF's base64 bytes. Its name stays local, as an image's does.
 fn pdf_base64(pdf: &ImageInput) -> Result<String, BackendError> {
     if pdf.data.is_empty() {
@@ -114,7 +178,7 @@ fn pdf_base64(pdf: &ImageInput) -> Result<String, BackendError> {
         ));
     }
 
-    Ok(STANDARD.encode(&pdf.data))
+    Ok(cached_base64(&pdf.data))
 }
 
 /// One attachment as Rig content: an image, or a PDF document the model reads natively.
@@ -130,35 +194,49 @@ pub(crate) fn rig_content(attachment: &ImageInput) -> Result<UserContent, Backen
     }))
 }
 
+/// Encodes `bytes` directly into a `data:{mime};base64,...` string in one allocation.
+fn encode_data_url(mime: &str, bytes: &[u8]) -> String {
+    let encoded = cached_base64(bytes);
+    let mut url = String::with_capacity("data:;base64,".len() + mime.len() + encoded.len());
+    url.push_str("data:");
+    url.push_str(mime);
+    url.push_str(";base64,");
+    url.push_str(&encoded);
+
+    url
+}
+
 /// One attachment as a Responses input part. OpenAI requires a file name with file
 /// data, so a PDF goes under a generic one.
 pub(crate) fn responses_part(attachment: &ImageInput) -> Result<Value, BackendError> {
     if !is_pdf(attachment) {
         return Ok(json!({"type": "input_image", "image_url": data_url(attachment)?}));
     }
+    if attachment.data.is_empty() {
+        return Err(failure(
+            FailureKind::InvalidRequest,
+            "The PDF attachment is empty. Attach it again.",
+        ));
+    }
 
     Ok(json!({
         "type": "input_file",
         "filename": "document.pdf",
-        "file_data": format!("data:{PDF_MIME_TYPE};base64,{}", pdf_base64(attachment)?),
+        "file_data": encode_data_url(PDF_MIME_TYPE, &attachment.data),
     }))
 }
 
 pub(crate) fn data_url(image: &ImageInput) -> Result<String, BackendError> {
     let media_type = media_type(image)?;
 
-    Ok(format!(
-        "data:{};base64,{}",
-        media_type.to_mime_type(),
-        STANDARD.encode(&image.data)
-    ))
+    Ok(encode_data_url(media_type.to_mime_type(), &image.data))
 }
 
 pub(crate) fn rig_image(image: &ImageInput) -> Result<Image, BackendError> {
     let media_type = media_type(image)?;
 
     Ok(Image {
-        data: DocumentSourceKind::Base64(STANDARD.encode(&image.data)),
+        data: DocumentSourceKind::Base64(cached_base64(&image.data)),
         media_type: Some(media_type),
         ..Image::default()
     })

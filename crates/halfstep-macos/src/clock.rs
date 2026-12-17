@@ -23,6 +23,10 @@ thread_local! {
     /// Local times already read, by the minute since the epoch they fall in, since
     /// a minute is the finest part kept. Cleared when the time zone changes.
     static MINUTES: RefCell<HashMap<i64, LocalTime>> = RefCell::default();
+
+    /// Last default time zone seen on this thread, so steady-state cache hits avoid
+    /// querying `calendar.timeZone()` and running `isEqualToTimeZone`.
+    static LAST_ZONE: RefCell<Option<Retained<NSTimeZone>>> = const { RefCell::new(None) };
 }
 
 /// Most minutes remembered before starting over, far more than one screen shows.
@@ -50,12 +54,22 @@ pub fn local_time(unix_ms: u64) -> LocalTime {
     GREGORIAN.with(|calendar| {
         MINUTES.with_borrow_mut(|minutes| {
             // A new calendar takes the default time zone when it is made; a kept one
-            // follows it here, so a change of time zone still shows.
+            // follows it here, so a change of time zone still shows. Pointer equality
+            // against the last default zone skips `calendar.timeZone()` and ObjC equality
+            // on the common steady-state path.
             let zone = NSTimeZone::defaultTimeZone();
-            if !calendar.timeZone().isEqualToTimeZone(&zone) {
-                calendar.setTimeZone(&zone);
-                minutes.clear();
-            }
+            LAST_ZONE.with_borrow_mut(|last| {
+                let same_ptr = last.as_ref().is_some_and(|prev| {
+                    std::ptr::eq(Retained::as_ptr(prev), Retained::as_ptr(&zone))
+                });
+                if !same_ptr {
+                    if !calendar.timeZone().isEqualToTimeZone(&zone) {
+                        calendar.setTimeZone(&zone);
+                        minutes.clear();
+                    }
+                    *last = Some(zone);
+                }
+            });
 
             let minute = i64::try_from(unix_ms / 60_000).unwrap_or(i64::MAX);
             if let Some(time) = minutes.get(&minute) {

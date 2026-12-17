@@ -1,5 +1,7 @@
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    cell::RefCell,
+    collections::{HashMap, HashSet, hash_map::Entry},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -142,6 +144,7 @@ pub(crate) fn show_pdf(
                         requested: 1,
                         frame: image_size,
                         drawn: HashMap::from([(1, (image, image_size))]),
+                        in_flight: HashSet::new(),
                     });
                 });
             });
@@ -169,6 +172,9 @@ struct PdfPages {
     frame: Size<Pixels>,
     /// Pages near the one shown, by number; see [`KEPT_PAGES`].
     drawn: HashMap<usize, (Arc<RenderImage>, Size<Pixels>)>,
+    /// Pages currently rendering in the background, preventing duplicate work when
+    /// stepping back and forth rapidly.
+    in_flight: HashSet<usize>,
 }
 
 fn open(
@@ -344,6 +350,8 @@ impl ImageViewport {
     }
 }
 
+type CornerCache = Rc<RefCell<Option<(Bounds<Pixels>, Pixels, Vec<Path>)>>>;
+
 struct ImagePreview {
     title: SharedString,
     image: ImageSource,
@@ -359,6 +367,9 @@ struct ImagePreview {
     /// measure the header and the viewport, and an image drawn before then could
     /// show square corners while the frame settles.
     settled: bool,
+    /// Cached rounded-corner mask paths keyed by `(bounds, radius)` so zoom and pan
+    /// paints do not rebuild four Bezier paths on every frame.
+    corner_cache: CornerCache,
 }
 
 impl ImagePreview {
@@ -376,6 +387,7 @@ impl ImagePreview {
             focus: cx.focus_handle(),
             pdf: None,
             settled: false,
+            corner_cache: Rc::default(),
         }
     }
 
@@ -392,6 +404,12 @@ impl ImagePreview {
         if let Some((image, image_size)) = pdf.drawn.get(&number).cloned() {
             pdf.shown = number;
             self.show_page(image.into(), image_size);
+            cx.notify();
+
+            return;
+        }
+
+        if !pdf.in_flight.insert(number) {
             cx.notify();
 
             return;
@@ -423,6 +441,7 @@ impl ImagePreview {
         let Some(pdf) = self.pdf.as_mut() else {
             return;
         };
+        pdf.in_flight.remove(&number);
         if let Some(drawn) = page {
             match pdf.drawn.entry(number) {
                 Entry::Occupied(_) => release(vec![drawn.0], cx),
@@ -790,18 +809,32 @@ impl Render for ImagePreview {
                     )
                     // GPUI clips to the viewport's rectangle, so a zoomed image
                     // would square the corners; paint them back in the dialog's color.
-                    .child(
+                    .child({
+                        let corner_cache = Rc::clone(&self.corner_cache);
                         canvas(
                             |_, _, _| {},
                             move |bounds, _, window, _| {
-                                for corner in corner_masks(bounds, radius) {
-                                    window.paint_path(corner, surface);
+                                let mut cache = corner_cache.borrow_mut();
+                                let paths = match cache.as_ref() {
+                                    Some((cached_bounds, cached_radius, paths))
+                                        if *cached_bounds == bounds && *cached_radius == radius =>
+                                    {
+                                        paths
+                                    }
+                                    _ => {
+                                        *cache =
+                                            Some((bounds, radius, corner_masks(bounds, radius)));
+                                        &cache.as_ref().expect("corner masks cached above").2
+                                    }
+                                };
+                                for corner in paths {
+                                    window.paint_path(corner.clone(), surface);
                                 }
                             },
                         )
                         .absolute()
-                        .size_full(),
-                    )
+                        .size_full()
+                    })
                     .child(
                         canvas(
                             move |bounds, _, cx| {
@@ -936,6 +969,7 @@ mod tests {
                     requested: 1,
                     frame: size(px(1700.), px(2000.)),
                     drawn: HashMap::new(),
+                    in_flight: HashSet::new(),
                 });
 
                 preview
@@ -983,6 +1017,7 @@ mod tests {
                 requested: 1,
                 frame: page_size,
                 drawn: HashMap::from([(1, (page(), page_size))]),
+                in_flight: HashSet::new(),
             });
 
             preview

@@ -563,7 +563,7 @@ impl ActiveRun {
         self.session
             .messages
             .iter()
-            .find(|message| message.run_id == Some(self.run_id))
+            .rfind(|message| message.run_id == Some(self.run_id))
             .map_or("", |message| message.content.as_str())
     }
 
@@ -1677,7 +1677,7 @@ impl Worker {
     fn start_compaction(
         &mut self,
         mut session: SessionSnapshot,
-        plan: Prepared,
+        mut plan: Prepared,
         budget: usize,
         after: Batch,
     ) -> Result<(), ChatError> {
@@ -1687,7 +1687,7 @@ impl Worker {
             session_id: session.id,
             run_id,
             selection: selection.clone(),
-            messages: plan.messages.clone(),
+            messages: std::mem::take(&mut plan.messages),
             purpose: RequestPurpose::Summary,
             web: WebAccess::Off,
             speed: Speed::Standard,
@@ -1816,9 +1816,12 @@ impl Worker {
         {
             return match update {
                 ProviderUpdate::Delta(delta) => {
-                    // Room to cut at the limit later without holding an unbounded reply.
-                    if summary.len() <= compaction::summary_limit(*budget) {
-                        summary.push_str(&delta);
+                    // Stop reading once the reply is already past the summary limit so we
+                    // do not wait for tokens that `bounded_summary` would discard anyway.
+                    let limit = compaction::summary_limit(*budget);
+                    summary.push_str(&delta);
+                    if summary.len() > limit {
+                        return self.finish_compaction(None);
                     }
 
                     Ok(())
@@ -1837,7 +1840,7 @@ impl Worker {
                     .session
                     .messages
                     .iter_mut()
-                    .find(|message| message.run_id == Some(run_id))
+                    .rfind(|message| message.run_id == Some(run_id))
                     .expect("a running session has its assistant message");
 
                 if message.content.len().saturating_add(delta.len())
@@ -1932,7 +1935,7 @@ impl Worker {
             .session
             .messages
             .iter_mut()
-            .find(|message| message.run_id == Some(active.run_id))
+            .rfind(|message| message.run_id == Some(active.run_id))
             .expect("an active generation has its assistant message");
         let failure = error.as_ref().map(BackendError::failure);
         if let Some(failure) = failure {
@@ -2150,17 +2153,28 @@ impl Worker {
     /// Queues `event` for every subscriber, dropping only the unread events it makes
     /// obsolete, so news about one conversation never replaces another's.
     fn publish(&mut self, event: EngineEvent) {
+        self.subscribers
+            .retain(|(sender, receiver)| !sender.is_closed() && receiver.receiver_count() > 1);
+        let mut remaining = self.subscribers.len();
+        let mut pending = Some(event);
+
         self.subscribers.retain(|(sender, receiver)| {
-            if sender.is_closed() || receiver.receiver_count() == 1 {
-                return false;
-            }
+            remaining -= 1;
+            let event = if remaining == 0 {
+                pending.take().expect("last subscriber takes event")
+            } else {
+                pending
+                    .as_ref()
+                    .expect("event remains for subscribers")
+                    .clone()
+            };
 
             let mut unread: Vec<EngineEvent> = std::iter::from_fn(|| receiver.try_recv().ok())
                 .filter(|older| !supersedes(&event, older))
                 .collect();
 
             if !absorbs(&mut unread, &event) {
-                unread.push(event.clone());
+                unread.push(event);
             }
 
             let overflow = unread.len().saturating_sub(SUBSCRIBER_BACKLOG);
@@ -2251,14 +2265,21 @@ async fn stream(backend: Arc<dyn Backend>, request: ChatRequest, commands: Sende
     batch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Text received since the last batch; every other update sends it first.
     let mut text = String::new();
+    // Tracks whether any text arrived since the last checkpoint, so silent periods
+    // (TTFT, reasoning, web search) do not wake the worker thread every 500 ms.
+    let mut uncheckpointed = false;
 
     loop {
         let update = tokio::select! {
-            _ = timer.tick() => Some(ProviderUpdate::Checkpoint),
+            _ = timer.tick(), if uncheckpointed || !text.is_empty() => {
+                uncheckpointed = false;
+                Some(ProviderUpdate::Checkpoint)
+            }
             _ = batch.tick(), if !text.is_empty() => None,
             event = output.next() => Some(match event {
                 Some(Ok(StreamEvent::TextDelta(delta))) => {
                     text.push_str(&delta);
+                    uncheckpointed = true;
 
                     continue;
                 }
@@ -2310,6 +2331,19 @@ fn place_new_inputs(session: &mut SessionSnapshot, inputs: &[MessageId]) {
         .filter(|id| !session.is_started(**id))
         .copied()
         .collect::<Vec<_>>();
+    if waited.is_empty() {
+        return;
+    }
+
+    // Fast path: in the normal case the new input is already at the end of the transcript.
+    let tail_start = session.messages.len().saturating_sub(waited.len());
+    if session.messages[tail_start..]
+        .iter()
+        .all(|message| waited.contains(&message.id))
+    {
+        return;
+    }
+
     let (moved, kept) = std::mem::take(&mut session.messages)
         .into_iter()
         .partition::<Vec<_>, _>(|message| waited.contains(&message.id));

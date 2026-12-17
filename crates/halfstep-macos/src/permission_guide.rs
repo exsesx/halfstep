@@ -31,7 +31,7 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{
     NSArray, NSBundle, NSDictionary, NSFileManager, NSNumber, NSObjectProtocol, NSPoint, NSRect,
-    NSSize, NSString, NSTimer, NSURL,
+    NSSize, NSString, NSTimer, NSURL, ns_string,
 };
 
 /// Opens Privacy & Security > Screen & System Audio Recording (macOS 13 and later).
@@ -400,6 +400,7 @@ fn follow_settings(
     let deadline = Instant::now() + LIFETIME;
     let finished = Cell::new(false);
     let anchor = Cell::new(None);
+    let last_origin: Cell<Option<(f64, f64)>> = Cell::new(None);
     let tick = RcBlock::new(move |timer: NonNull<NSTimer>| {
         if finished.get() {
             return;
@@ -423,12 +424,29 @@ fn follow_settings(
             return;
         }
 
-        match settings_window_frame(&anchor) {
-            Some(window) if settings_or_halfstep_frontmost() => {
-                panel.setFrameOrigin(card_origin(window, panel_screen_frame(window)));
-                panel.orderFrontRegardless();
+        if !settings_or_halfstep_frontmost() {
+            if last_origin.replace(None).is_some() {
+                panel.orderOut(None);
             }
-            _ => panel.orderOut(None),
+
+            return;
+        }
+
+        match settings_window_frame(&anchor) {
+            Some(window) => {
+                let origin = card_origin(window, panel_screen_frame(window));
+                let next = (origin.x, origin.y);
+                if last_origin.get() != Some(next) {
+                    panel.setFrameOrigin(origin);
+                    panel.orderFrontRegardless();
+                    last_origin.set(Some(next));
+                }
+            }
+            None => {
+                if last_origin.replace(None).is_some() {
+                    panel.orderOut(None);
+                }
+            }
         }
     });
 
@@ -501,9 +519,9 @@ fn contains(rect: NSRect, point: NSPoint) -> bool {
 /// only, which needs no Accessibility or Screen Recording access.
 fn settings_window_frame(anchor: &Cell<Option<i64>>) -> Option<NSRect> {
     let main_thread = MainThreadMarker::new()?;
-    let settings = NSRunningApplication::runningApplicationsWithBundleIdentifier(
-        &NSString::from_str(SETTINGS_BUNDLE_ID),
-    );
+    let settings = NSRunningApplication::runningApplicationsWithBundleIdentifier(ns_string!(
+        "com.apple.systempreferences"
+    ));
     let pid = settings.firstObject()?.processIdentifier();
     let windows = CGWindowListCopyWindowInfo(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
@@ -543,19 +561,17 @@ fn settings_window_frame(anchor: &Cell<Option<i64>>) -> Option<NSRect> {
             let bounds: &NSDictionary<NSString, AnyObject> = unsafe {
                 &*(bounds as *const NSDictionary as *const NSDictionary<NSString, AnyObject>)
             };
-            let value = |key: &str| {
-                number(bounds, &NSString::from_str(key)).map(|number| number.doubleValue())
-            };
+            let value = |key: &NSString| number(bounds, key).map(|number| number.doubleValue());
 
             let id = number(&window, number_key)?.longLongValue();
 
             Some((
                 id,
                 appkit_rect(
-                    value("X")?,
-                    value("Y")?,
-                    value("Width")?,
-                    value("Height")?,
+                    value(ns_string!("X"))?,
+                    value(ns_string!("Y"))?,
+                    value(ns_string!("Width"))?,
+                    value(ns_string!("Height"))?,
                     primary_height,
                 ),
             ))

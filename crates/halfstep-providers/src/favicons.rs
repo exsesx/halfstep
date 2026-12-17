@@ -80,7 +80,11 @@ impl Favicons {
             return None;
         }
 
-        let mut icon = Vec::new();
+        let initial = response
+            .content_length()
+            .and_then(|length| usize::try_from(length).ok())
+            .map_or(0, |length| length.min(MAX_ICON_BYTES));
+        let mut icon = Vec::with_capacity(initial);
         while let Some(chunk) = response.chunk().await.ok()? {
             if icon.len() + chunk.len() > MAX_ICON_BYTES {
                 return None;
@@ -108,23 +112,25 @@ fn is_public_host(host: &str) -> bool {
         return false;
     }
 
-    let labels: Vec<&str> = host.split('.').collect();
-    let Some(top_level) = labels.last() else {
-        return false;
-    };
-    let valid_label = |label: &&str| {
-        (1..=63).contains(&label.len())
+    let mut count = 0usize;
+    let mut top_level = "";
+    for label in host.split('.') {
+        let valid = (1..=63).contains(&label.len())
             && !label.starts_with('-')
             && !label.ends_with('-')
             && label
                 .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    };
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+        if !valid {
+            return false;
+        }
+        count += 1;
+        top_level = label;
+    }
 
-    labels.len() >= 2
-        && labels.iter().all(valid_label)
+    count >= 2
         && top_level.bytes().all(|byte| byte.is_ascii_lowercase())
-        && !PRIVATE_SUFFIXES.contains(top_level)
+        && !PRIVATE_SUFFIXES.contains(&top_level)
 }
 
 #[cfg(test)]

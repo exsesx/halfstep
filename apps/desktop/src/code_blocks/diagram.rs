@@ -363,10 +363,29 @@ impl DiagramView {
         if self.source != source {
             source.clone_into(&mut self.source);
         }
-        let request = self.request(window, cx);
-        if self.requested.as_ref() == Some(&request) {
+        let metrics = UiMetrics::read(cx);
+        let available = self.available_width.map_or(FALLBACK_WIDTH, f32::from);
+        let max_width = (available / WIDTH_STEP).floor().max(1.) * WIDTH_STEP;
+        let font_size = metrics.body_font_size;
+        let scale_factor = window.scale_factor();
+        let palette = Palette::from_theme(cx);
+        if let Some(previous) = &self.requested
+            && previous.source == self.source
+            && previous.max_width == max_width
+            && previous.font_size == font_size
+            && previous.scale_factor == scale_factor
+            && previous.palette == palette
+        {
             return;
         }
+
+        let request = DrawRequest {
+            source: self.source.clone(),
+            palette,
+            font_size,
+            max_width,
+            scale_factor,
+        };
 
         // A first drawing starts at once; later ones wait for the source to settle.
         let delay = self.requested.is_some().then_some(REDRAW_DELAY);
@@ -386,20 +405,6 @@ impl DiagramView {
                 this.finish(request, result, window, cx)
             });
         }));
-    }
-
-    fn request(&self, window: &Window, cx: &App) -> DrawRequest {
-        let metrics = UiMetrics::read(cx);
-        let available = self.available_width.map_or(FALLBACK_WIDTH, f32::from);
-        let max_width = (available / WIDTH_STEP).floor().max(1.) * WIDTH_STEP;
-
-        DrawRequest {
-            source: self.source.clone(),
-            palette: Palette::from_theme(cx),
-            font_size: metrics.body_font_size,
-            max_width,
-            scale_factor: window.scale_factor(),
-        }
     }
 
     fn finish(

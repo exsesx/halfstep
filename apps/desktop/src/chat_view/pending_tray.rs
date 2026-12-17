@@ -99,7 +99,7 @@ fn preview(message: &Message) -> String {
 impl ChatView {
     /// Whether the composer holds unsent text, images or attached text.
     pub(super) fn has_draft(&self, cx: &App) -> bool {
-        !self.input.read(cx).value().trim().is_empty()
+        !crate::ui_kit::rope_is_blank(self.input.read(cx).text())
             || !self.pending_images.is_empty()
             || !self.pending_texts.is_empty()
     }
