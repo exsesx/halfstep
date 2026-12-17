@@ -2,6 +2,12 @@
 
 Generated from [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.2.5 (2026-12-17)
+
+### Features
+
+- **providers:** Add Gemini API key support (bcfef35)
+
 ## 0.2.4 (2026-12-17)
 
 ### Documentation
