@@ -2,6 +2,20 @@
 
 Generated from [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.2.6 (2026-12-17)
+
+### Documentation
+
+- Add skills, connectors, and phone access to later (3a82406)
+
+### Maintenance
+
+- Rename the mise run task to start (0a274df)
+
+### Refactoring
+
+- Move inline decisions to ADRs and ratchet down comments (59d62df)
+
 ## 0.2.5 (2026-12-17)
 
 ### Features
