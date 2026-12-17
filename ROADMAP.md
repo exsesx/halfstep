@@ -65,5 +65,9 @@ Ideas we want but have not scheduled:
 - Local models through Ollama, then LM Studio.
 - Tools, designed carefully before any are built.
 - Typed commands in the composer, as a proposal first.
+- Skills, slash commands and connectors: teach Halfstep about your apps, call a
+  skill by name, and connect accounts such as email so replies can use them.
+- Halfstep from your phone: ask from an iPhone or a browser and see the same
+  conversation on your Mac.
 - Running in a workspace folder with agents.
 - Asking about selected text or the clipboard.
