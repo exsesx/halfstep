@@ -39,8 +39,8 @@ run = [
     { task = "doc" },
 ]
 
-[tasks.run]
-description = "Run the desktop app in development mode"
+[tasks.start]
+description = "Start the desktop app in development mode"
 run = "cargo run --locked --package halfstep"
 
 [tasks.build]

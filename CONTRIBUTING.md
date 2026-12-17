@@ -3,7 +3,7 @@
 Development currently targets Apple Silicon Macs. Install Xcode and its command line tools, [rustup](https://rustup.rs/), and [mise](https://mise.jdx.dev/). `rust-toolchain.toml` selects the stable Rust channel with Clippy and rustfmt. Run commands from the repository root.
 
 ```sh
-mise run run
+mise run start
 mise run check
 mise run package
 ```
@@ -14,7 +14,7 @@ The first Cargo command installs the stable Rust toolchain if needed. Changelog 
 
 | Command | Purpose |
 | --- | --- |
-| `mise run run` | Start the desktop app in development mode. |
+| `mise run start` | Start the desktop app in development mode. |
 | `mise run fmt` | Format all Rust code with rustfmt defaults. |
 | `mise run fmt-check` | Check formatting without modifying files. |
 | `mise run clippy` | Lint all workspace targets and features, treating warnings as errors. |
