@@ -578,8 +578,6 @@ pub enum ChatError {
     TitleFailed(crate::ProviderError),
 }
 
-// Each conversion keeps only a code, category, or position. Source errors can quote
-// stored values, so they are deliberately not retained as `source()`.
 impl From<rusqlite::Error> for ChatError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Storage(StorageFailure::from(&error))

@@ -80,14 +80,12 @@ pub fn pdf_page_image(
         CGContext::set_rgb_fill_color(Some(&context), 1., 1., 1., 1.);
         CGContext::fill_rect(Some(&context), bounds);
         CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
-        // The transform only shrinks a page to fit, so a smaller page is enlarged here.
         let scale = scale.max(1.);
         CGContext::scale_ctm(Some(&context), scale, scale);
         let fit = CGRect::new(
             CGPoint::new(0., 0.),
             CGSize::new(width as CGFloat / scale, height as CGFloat / scale),
         );
-        // The transform applies the page's own rotation and keeps its aspect ratio.
         let transform = CGPDFPage::drawing_transform(Some(&page), CGPDFBox::CropBox, fit, 0, true);
         CGContext::concat_ctm(Some(&context), transform);
         CGContext::draw_pdf_page(Some(&context), Some(&page));
@@ -131,7 +129,6 @@ fn crop_bgra(
 
 #[inline]
 fn is_ink_bgra(pixel: &[u8; 4]) -> bool {
-    // Pure white opaque pixels (`[255, 255, 255, 255]`) dominate document margins.
     if u32::from_ne_bytes(*pixel) == u32::MAX {
         return false;
     }

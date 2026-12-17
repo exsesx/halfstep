@@ -171,7 +171,6 @@ impl From<&serde_json::Error> for JsonFailure {
             serde_json::error::Category::Eof => JsonCategory::Eof,
         };
 
-        // Saturating keeps the value small enough to embed in every saved snapshot.
         Self {
             category,
             line: u32::try_from(error.line()).unwrap_or(u32::MAX),
@@ -378,7 +377,6 @@ impl Failure {
     /// Emit only typed facts at the boundary that handles this failure.
     pub(crate) fn emit_diagnostic(&self) {
         let diagnostic = self.diagnostic;
-        // A caller's span can contain request data even when this event's fields do not.
         tracing::warn!(
             target: "halfstep::diagnostics",
             parent: None,

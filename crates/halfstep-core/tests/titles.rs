@@ -295,7 +295,6 @@ async fn regenerating_replaces_the_title_and_a_failure_keeps_it() {
         "a failed automatic title keeps the first line quietly"
     );
 
-    // Two regenerations at once share one request and one answer.
     let first = tokio::spawn({
         let engine = fixture.engine.clone();
         async move { engine.regenerate_title(session.id).await }
@@ -431,7 +430,6 @@ async fn a_rename_sticks_until_the_user_regenerates() {
     assert_eq!(renamed.title, "Trip planning");
     assert!(renamed.title_edited);
 
-    // Neither the first input nor the first reply replaces the user's name.
     exchange(&fixture, &session, "Plan a weekend in Lisbon").await;
     assert_no_attempt(&fixture.requests).await;
     assert_eq!(
@@ -439,7 +437,6 @@ async fn a_rename_sticks_until_the_user_regenerates() {
         "Trip planning"
     );
 
-    // Renaming while a regeneration runs cancels it and answers with the name.
     let waiting = tokio::spawn({
         let engine = fixture.engine.clone();
         async move { engine.regenerate_title(session.id).await }

@@ -91,7 +91,6 @@ pub fn split_message(content: &str) -> MessageParts<'_> {
             break;
         }
         let Some(after) = after.strip_prefix(SEPARATOR) else {
-            // A block must be followed by the separator or end the message.
             attachments.pop();
             break;
         };

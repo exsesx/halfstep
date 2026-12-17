@@ -222,7 +222,6 @@ fn composer_bindings() -> Vec<KeyBinding> {
         bindings.push(KeyBinding::new("cmd-.", Stop, Some(context)));
     }
 
-    // Only while a suggestion shows; otherwise the editor keeps Tab and Escape.
     bindings.push(KeyBinding::new(
         "tab",
         AcceptSuggestion,
@@ -386,8 +385,6 @@ impl Halfstep {
                     .update(cx, |view, cx| view.cancel_pending(cx));
                 let stop = this.chat.read(cx).stop_engine(true, cx);
                 let connections = this.connections.clone();
-                // GPUI invokes this body before its 200 ms async-hook deadline. The
-                // committed OS quit must wait for independent Tokio/Keychain work.
                 this.runtime
                     .block_on(shut_down(stop_for_committed_quit(stop), connections));
                 this.shutdown_finished = true;
@@ -450,8 +447,6 @@ impl Halfstep {
         })
         .detach();
 
-        // Keep the bounds observer in its own entity: bounds_changed is also
-        // called while Halfstep itself is being updated during collapse/reveal.
         let pill_pointer = cx.new(|cx| {
             cx.observe_window_bounds(window, |state: &mut PillPointerState, window, _| {
                 state.observe_window_origin(window.bounds().origin);
@@ -559,9 +554,6 @@ impl Halfstep {
         if !self.expand(window, cx) {
             return;
         }
-        // Key, not active: activating Halfstep would hand it the menu bar, which then
-        // shows only the Apple menu in place of the frontmost app's menus. The
-        // nonactivating panel takes keystrokes while that app stays active.
         if let Err(error) = halfstep_macos::show_panel_without_activation(window) {
             self.errors.show(PanelError::Shell(error.to_string()));
         }
@@ -591,7 +583,6 @@ impl Halfstep {
                     if this.panel_layout.is_collapsed() {
                         return false;
                     }
-                    // A failed native call already reported itself on reveal.
                     let _ = halfstep_macos::make_panel_key(window);
 
                     true
@@ -653,8 +644,6 @@ impl Halfstep {
             }
             self.panel_layout = layout;
             self.scale_minimum_size(window, cx);
-            // Native resizing occurs inside this window's update, so its reentrant
-            // GPUI callback cannot update the borrowed window. Synchronize it here.
             window.bounds_changed(cx);
             self.fade_in_presentation(window, cx);
         }
@@ -690,7 +679,6 @@ impl Halfstep {
         self.panel_layout = layout;
         window.bounds_changed(cx);
         window.blur(cx);
-        // The pill takes no text: hand typing back to the field the user was in.
         if let Err(error) = halfstep_macos::release_panel_key(window) {
             self.errors.show(PanelError::Shell(error.to_string()));
         }
@@ -762,8 +750,6 @@ impl Halfstep {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Restore registrations before committing, so the native check sees
-        // the other shortcut when it looks for a conflict.
         self.sync_global_shortcut_pause(cx);
 
         match event {
@@ -1136,7 +1122,6 @@ impl Halfstep {
             let written = cx
                 .background_spawn(async move { store.write_queued() })
                 .await;
-            // None: another task already wrote these settings and reports the result.
             let Some(written) = written else {
                 return;
             };
@@ -1189,9 +1174,6 @@ impl Halfstep {
     /// the unsaved text; with it, Halfstep saves what it can and closes regardless.
     fn quit(&mut self, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
         let too_long = (!discard).then(|| self.edit_too_long_to_save(cx)).flatten();
-        // Quitting from the menu bar or Settings does not blur the field. While
-        // an edit is too long to save, Instructions wait, so the limit row does not
-        // replace another error; they are committed on the next blur or Quit.
         if too_long.is_none() {
             self.commit_instructions(cx);
         }
@@ -1204,7 +1186,6 @@ impl Halfstep {
             return;
         }
         if let Some(message) = too_long {
-            // The quit message says it instead of the limit rows a blur left.
             self.errors.clear(&PanelError::InstructionsTooLong);
             self.chat
                 .update(cx, |chat, cx| chat.clear_context_limit_error(cx));
@@ -1225,8 +1206,6 @@ impl Halfstep {
         let connections = self.connections.clone();
         let runtime = self.runtime.clone();
         self.quit_task = Some(cx.spawn_in(window, async move |view, cx| {
-            // Settings first, while a failure can still keep Halfstep open; the
-            // quit hook retries them when quitting without saving.
             let settings_saved = cx
                 .background_spawn(async move { settings.write_queued() })
                 .await;
@@ -1250,8 +1229,6 @@ impl Halfstep {
                 .await
                 .unwrap_or(Err(ChatError::Closed));
             let _ = view.update_in(cx, |this, window, cx| match result {
-                // A pending sign-in is cancelled only once quitting goes ahead, so
-                // "Keep working" keeps it going.
                 Ok(()) => {
                     this.shutdown_finished = true;
                     this.connections_view
@@ -1265,8 +1242,6 @@ impl Halfstep {
                         .update(cx, |view, cx| view.cancel_pending(cx));
                     cx.quit();
                 }
-                // The engine stays open with the unsaved text, so freeing space and
-                // quitting again can still save it.
                 Err(error) => {
                     this.quitting = false;
                     this.quit_error = Some(if matches!(&error, ChatError::Storage(failure) if failure.is_full()) {
@@ -1276,8 +1251,6 @@ impl Halfstep {
                     } else {
                         format!("Could not save before quitting: {error}. Quit without saving to close anyway.")
                     });
-                    // Quitting from the menu bar leaves the panel collapsed, where
-                    // the error would not show.
                     this.reveal(window, cx);
                 }
             });
@@ -1286,11 +1259,7 @@ impl Halfstep {
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        // Settings names itself; otherwise the conversation's title and
-        // buttons share the row, so there is one bar instead of two.
         let chat = (!self.settings_open).then(|| self.chat.update(cx, |chat, cx| chat.header(cx)));
-        // Settings' way back sits where the Settings button was, so a second click
-        // in the same spot returns to the conversation.
         let primary_action = if self.settings_open {
             icon_button(
                 "close-settings",
@@ -1400,7 +1369,6 @@ fn panel_header_with(
 ) -> AnyElement {
     let metrics = UiMetrics::read(cx);
     let [primary_action, collapse_action] = actions;
-    // Beside the chat's buttons, a wider gap groups the window's own two.
     let has_chat_actions = chat_actions.is_some();
     let start_move =
         |_: &gpui_kit::MouseDownEvent, window: &mut Window, _: &mut App| window.start_window_move();
@@ -1439,7 +1407,6 @@ fn panel_header_with(
                                 .flex_shrink_0(),
                         ),
                 )
-                // Fills the rest of the leading side, so the empty space drags too.
                 .child(
                     div()
                         .flex_1()
@@ -1488,8 +1455,6 @@ fn panel_header_with(
         .into_any_element()
 }
 
-// The overlay is only a drag grip and the logo; the open action's name lives in its
-// accessibility label. Sizes follow text scale because the native overlay does.
 fn collapsed_pill(open: Button, cx: &App) -> gpui_kit::Div {
     let metrics = UiMetrics::read(cx);
 
@@ -1519,8 +1484,6 @@ fn collapsed_pill(open: Button, cx: &App) -> gpui_kit::Div {
                 .flex_1()
                 .h_full()
                 .child(
-                    // Any mouse down focuses a Kit button, and the overlay clips the focus
-                    // ring drawn outside it, so a right click would leave a cut-off ring.
                     open.custom(ButtonCustomVariant::new(cx))
                         .focus_ring(false)
                         .small()
@@ -1556,8 +1519,6 @@ impl Render for Halfstep {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let metrics = UiMetrics::read(cx);
         let collapsed = self.panel_layout.is_collapsed();
-        // The overlay keeps a light tint so the native glass reads through it; the
-        // panel keeps more for text legibility.
         let background_alpha = match (
             !self.uses_translucency() || metrics.increase_contrast,
             collapsed,
@@ -1569,14 +1530,11 @@ impl Render for Halfstep {
             (false, false, true) => 0.72,
             (false, false, false) => 0.60,
         };
-        // Match the native material's shape, so the tint never paints past the
-        // glass edge as a darker outline.
         let corner_radius = if collapsed {
             window.bounds().size.height / 2.
         } else {
             px(PANEL_CORNER_RADIUS)
         };
-        // Liquid Glass draws its own edge; the older vibrancy material needs one.
         let hairline = collapsed && self.panel_material == Some(PanelMaterial::Vibrancy);
 
         v_flex()
@@ -1603,8 +1561,6 @@ impl Render for Halfstep {
                 cx.listener(|this, _: &Stop, _, cx| this.chat.update(cx, |chat, cx| chat.stop(cx))),
             )
             .on_action(cx.listener(|this, _: &Hide, window, cx| this.collapse(window, cx)))
-            // The menu bar item and the app menu always open Settings; in the panel,
-            // the same shortcut goes back.
             .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
                 if this.settings_open && !this.panel_layout.is_collapsed() {
                     this.close_settings(window, cx);
@@ -1622,8 +1578,6 @@ impl Render for Halfstep {
                 this.chat
                     .update(cx, |chat, cx| chat.toggle_history(window, cx));
             }))
-            // Escape leaves Settings, as it leaves Conversations; a field or recorder
-            // that uses Escape handles it first.
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
                     if this.settings_open
@@ -1652,9 +1606,6 @@ impl Render for Halfstep {
                         ))
                     })
                     .when(!self.quitting && !self.settings_open, |this| {
-                        // Every dialog redraw re-renders the window. While a modal covers
-                        // the chat (the screenshot preview redraws per scroll and pinch
-                        // event), reuse the chat's last frame until the chat notifies.
                         if gpui_kit::component::WindowExt::has_active_dialog(window, cx) {
                             this.child(
                                 self.chat.clone().cached(
@@ -1748,8 +1699,6 @@ impl Render for Halfstep {
                     )
                 },
             )
-            // A window-wide cursor request outranks every element's, so links, text
-            // fields and drag handles keep the arrow. Edge resize cursors are AppKit's.
             .when(self.settings.standard_pointer, |this| {
                 this.child(
                     gpui_kit::canvas(
@@ -1806,7 +1755,6 @@ fn main() {
         }
     };
     let mut instance = Some(instance);
-    // Fails only without HOME, which the instance lock above already needs.
     let Ok(settings_store) = SettingsStore::for_user() else {
         tracing::error!(target: "halfstep::diagnostics", "settings location unavailable");
         halfstep_macos::show_startup_error(
@@ -1845,9 +1793,6 @@ fn main() {
         }
     };
     let runtime_handle = runtime.handle().clone();
-    // Halfstep lives in the menu bar: no Dock icon, application menu, or switcher entry.
-    // On macOS, a headless start selects the accessory activation policy before the run
-    // loop, so the Dock never registers the app; windows still open and draw normally.
     let app = application()
         .with_windowing(WindowingRequest::Headless)
         .with_assets(app_assets::AppAssets);
@@ -1873,8 +1818,6 @@ fn main() {
         cx.on_action(|_: &ShowSettings, cx| {
             with_main_window(cx, |view, window, cx| view.open_settings(None, window, cx))
         });
-        // Accessory apps never display the menu bar. The menu stays as AppKit's
-        // key-equivalent fallback for the shortcuts bound above.
         cx.set_menus([Menu::new("Halfstep").items([
             MenuItem::action("Open Halfstep", Show),
             MenuItem::action("Settings…", ShowSettings),
@@ -1894,17 +1837,12 @@ fn main() {
                     cx,
                 )),
                 window_min_size: Some(size(px(440.), px(460.))),
-                // The titlebar is drawn by the app; AppKit retains the resizable
-                // window style.
                 titlebar: Some(TitlebarOptions {
                     title: Some("Halfstep".into()),
                     appears_transparent: true,
                     ..Default::default()
                 }),
                 is_minimizable: false,
-                // AppKit would otherwise drag the window from anywhere in the hidden
-                // titlebar, header buttons included, and click them on release. The
-                // logo and title start the move themselves (`panel_header_with`).
                 app_owns_titlebar_drag: true,
                 app_id: Some("dev.exsesx.halfstep".to_owned()),
                 ..Default::default()
@@ -1937,7 +1875,6 @@ fn main() {
 
             let result = window.update(cx, |_, window, cx| {
                 gpui_kit::base::Root::update(window, cx, |root, _, cx| {
-                    // Kit's default root surface would otherwise cover the native material.
                     root.style().background = Some(transparent_black().into());
                     cx.notify();
                 });
@@ -1962,7 +1899,6 @@ fn main() {
         })
         .detach();
     });
-    // A timed-out engine or Keychain task must not block Runtime's Drop forever.
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
 }
 

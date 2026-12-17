@@ -125,7 +125,6 @@ impl Exporter {
             "PRAGMA busy_timeout = 5000;
              PRAGMA temp_store = MEMORY;",
         )?;
-        // One read transaction keeps the snapshot, journal, and images consistent.
         let transaction = connection.transaction()?;
 
         export(&transaction, id)
@@ -194,7 +193,6 @@ impl Store {
             return Err(ChatError::UnsupportedSchema { found: schema });
         }
 
-        // Journal mode cannot change inside a transaction, so it precedes migration.
         connection.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
@@ -648,7 +646,6 @@ fn schema_version(connection: &Connection) -> Result<i64, ChatError> {
 /// original version rather than hiding a session.
 fn migrate(connection: &mut Connection) -> Result<(), ChatError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // Re-read under the write lock in case another process migrated meanwhile.
     let mut version = schema_version(&transaction)?;
 
     if version > SCHEMA_VERSION {

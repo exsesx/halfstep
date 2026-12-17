@@ -21,10 +21,19 @@ description = "Build workspace docs and reject documentation warnings"
 env.RUSTDOCFLAGS = "-D warnings"
 run = "cargo doc --locked --workspace --all-features --no-deps"
 
+[tasks.comments]
+description = "Enforce the non-doc inline comment ratchet (exempts rustdoc and // SAFETY:)"
+run = "python3 scripts/check-comments.py"
+
+[tasks.comments-ratchet]
+description = "Tighten .comment-ratchet.json after removing legacy // comments"
+run = "python3 scripts/check-comments.py --update"
+
 [tasks.check]
 description = "Run the same formatting, lint, test, and docs checks as CI"
 run = [
     { task = "fmt-check" },
+    { task = "comments" },
     { task = "clippy" },
     { task = "test" },
     { task = "doc" },

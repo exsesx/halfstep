@@ -125,7 +125,6 @@ pub(crate) struct Inner {
     /// on every token refresh.
     pub cached_identity_keys:
         RwLock<Option<(std::time::Instant, openidconnect::core::CoreJsonWebKeySet)>>,
-    // Serializes vault reads and writes; renewal network I/O uses its own lock.
     pub credentials: Mutex<()>,
     pub renewal: Mutex<()>,
     pending_credentials: Arc<PendingCredentials>,
@@ -665,8 +664,6 @@ fn prepare_completion(
     };
     let short_auxiliary =
         auxiliary && completion.max_tokens == Some(suggestions::MAX_OUTPUT_TOKENS);
-    // Only Anthropic requires a cap; elsewhere the model's whole limit can push the
-    // request past its context window or the account's credit check.
     let needs_cap = request.selection.provider == Provider::Anthropic && !short_auxiliary;
     if needs_cap && let Some(limit) = metadata.max_output_tokens {
         completion = completion.max_tokens(limit);

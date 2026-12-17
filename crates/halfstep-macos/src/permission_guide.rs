@@ -57,7 +57,6 @@ const GAP: f64 = 12.0;
 /// System Settings' list pane sits right of its sidebar; its center is near this
 /// fraction of the window width at common sizes.
 const LIST_PANE_CENTER: f64 = 0.64;
-// Guide events are rare; a small bound avoids unbounded growth if the UI is busy.
 const EVENT_CAPACITY: usize = 4;
 
 /// Something the floating guide observed, delivered on the main thread's channel.
@@ -249,7 +248,6 @@ fn card(
         false,
     );
     panel.setFloatingPanel(true);
-    // Above Halfstep's own panel, a pop-up window that can cover System Settings.
     panel.setLevel(NSPopUpMenuWindowLevel + 1);
     panel.setBecomesKeyOnlyIfNeeded(true);
     panel.setHidesOnDeactivate(false);
@@ -580,8 +578,6 @@ fn settings_window_frame(anchor: &Cell<Option<i64>>) -> Option<NSRect> {
     let (id, frame) = anchored_window(&candidates, anchor.get())?;
     anchor.set(Some(id));
 
-    // The window list runs front to back. Another Settings window in front, such as the
-    // Quit & Reopen alert, means the switch is already on, so the card steps aside.
     let frontmost = candidates.first().is_some_and(|(front, _)| *front == id);
 
     frontmost.then_some(frame)

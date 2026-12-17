@@ -353,9 +353,6 @@ pub fn set_panel_presentation(
     let previous = window.frame();
     let current_style = window.styleMask();
     let mut style = current_style;
-    // The overlay is borderless: a titled window's frame draws a thin border along
-    // its own corner radius, which cannot match the capsule. GPUI switches a titled
-    // window to borderless and back the same way for simple fullscreen.
     let minimum = match presentation {
         PanelPresentation::Collapsed => {
             style.remove(NSWindowStyleMask::Resizable | NSWindowStyleMask::Titled);
@@ -371,11 +368,6 @@ pub fn set_panel_presentation(
     window.setContentMinSize(NSSize::new(minimum.width, minimum.height));
     if style != current_style {
         window.setStyleMask(style);
-        // Adding or removing Titled swaps the window's frame view, and AppKit then makes
-        // the window itself first responder. Key equivalents still walk the view tree, so
-        // bindings such as Enter work, but plain keyDown stops at the window and typed
-        // characters are lost. GPUI restores its view the same way after its own style
-        // change for simple fullscreen.
         window.makeFirstResponder(Some(&renderer));
         hide_window_buttons(&window);
     }
@@ -383,10 +375,7 @@ pub fn set_panel_presentation(
     let visible = window.screen().map(|screen| screen.visibleFrame());
     let frame = presentation_frame(previous, size, visible);
     window.setFrame_display(frame, false);
-    // The style change keeps the content view, so an installed material survives it.
     crate::material::set_material_presentation(&window, presentation);
-    // A transparent window's shadow follows its drawn content; recompute it for the
-    // new shape instead of keeping the previous outline.
     window.invalidateShadow();
 
     Ok(())
@@ -490,7 +479,6 @@ pub fn fade_in_panel(handle: &impl HasWindowHandle, opacity: f64) -> Result<(), 
         let _: () = msg_send![context, beginGrouping];
         let current: *mut AnyObject = msg_send![context, currentContext];
         let _: () = msg_send![current, setDuration: PANEL_FADE_SECONDS];
-        // `kCAMediaTimingFunctionEaseOut`'s value.
         let curve: *mut AnyObject = msg_send![timing, functionWithName: ns_string!("easeOut")];
         let _: () = msg_send![current, setTimingFunction: curve];
         let animator: *mut AnyObject = msg_send![&*window, animator];
@@ -702,8 +690,6 @@ impl MenuBar {
         }
 
         button.setToolTip(Some(ns_string!("Halfstep")));
-        // An attached menu opens on left click, right click, Control-click and
-        // accessibility activation, and AppKit highlights the button while it is shown.
         status_item.setMenu(Some(&menu));
 
         let sender = target.ivars().sender.clone();
@@ -900,8 +886,6 @@ pub fn make_panel_key(handle: &impl HasWindowHandle) -> Result<bool, NativeShell
 pub fn release_panel_key(handle: &impl HasWindowHandle) -> Result<(), NativeShellError> {
     let window = native_window(handle)?;
     if window.isKeyWindow() {
-        // AppKit has no public call that drops key status without ordering the
-        // window out or keying another one. GPUI resigns its own panels this way.
         window.resignKeyWindow();
     }
 
@@ -1050,7 +1034,6 @@ enum ShortcutSlot {
     AskAboutScreen,
 }
 
-// Stands for "no ask-about-screen hotkey"; registered ids are `u32`, so none collide.
 const NO_HOTKEY: u64 = u64::MAX;
 
 /// Both global shortcuts, sharing one hotkey manager and its process-wide handler.
@@ -1058,8 +1041,6 @@ struct GlobalShortcuts {
     manager: GlobalHotKeyManager,
     toggle: Option<HotKey>,
     ask_about_screen: Option<HotKey>,
-    // The handler runs outside `MenuBar`, so it reads the ask-about-screen id here;
-    // every other registered id is the toggle.
     ask_about_screen_id: Arc<AtomicU64>,
 }
 
@@ -1151,8 +1132,6 @@ fn parse_shortcut(shortcut: &str) -> Result<HotKey, NativeShellError> {
         .parse()
         .map_err(NativeShellError::InvalidShortcut)?;
 
-    // global-hotkey's macOS media path creates a CGEventTap. Only its Carbon
-    // keyboard registration path is used by this application.
     if matches!(
         hotkey.key,
         Code::MediaPlayPause

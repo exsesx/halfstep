@@ -2800,7 +2800,6 @@ async fn messages_taken_from_the_tray_after_a_failure_read_above_their_reply() {
     let failed = wait_for(&events, |session| session.paused).await;
     assert_eq!(shown(&failed), vec![user("First"), reply("")]);
 
-    // Resume retries the failed batch first; its message is already above it.
     engine.resume(session.id).await.expect("resume");
     let retry = next_attempt(&requests).await;
     assert!(
@@ -2811,7 +2810,6 @@ async fn messages_taken_from_the_tray_after_a_failure_read_above_their_reply() {
     );
     complete(&retry, "Answer first").await;
 
-    // Normal dispatch then takes the first tray message, shown above its reply.
     let dispatched = next_attempt(&requests).await;
     let state = engine.session(session.id).await.expect("load");
     assert_eq!(
@@ -2827,7 +2825,6 @@ async fn messages_taken_from_the_tray_after_a_failure_read_above_their_reply() {
     fail(&dispatched).await;
     wait_for(&events, |session| session.paused).await;
 
-    // Steer from a tray row goes ahead of the rest, answered with the failed input.
     engine
         .steer_now(session.id, queued[2].message_id)
         .await
@@ -2840,7 +2837,6 @@ async fn messages_taken_from_the_tray_after_a_failure_read_above_their_reply() {
     );
     complete(&steered, "Batch answer").await;
 
-    // The rest of the queue follows in its order.
     let second = next_attempt(&requests).await;
     assert_eq!(transcript(&second).last(), Some(&user("hey 2")));
     complete(&second, "Second answer").await;

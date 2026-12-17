@@ -194,8 +194,6 @@ fn open(
     window.open_dialog(cx, move |dialog, window, cx| {
         let layout = dialog_viewer.read(cx).layout(window, cx);
 
-        // The preview's own header carries the title and Done, so the dialog
-        // adds no title row, footer row or close button around the image.
         dialog
             .centered()
             .entrance(DialogEntrance::Fade)
@@ -981,7 +979,6 @@ mod tests {
             .expect("page frame");
         let zoom = cx.debug_bounds("preview-zoom-group").expect("zoom buttons");
 
-        // A trimmed second page is a different size.
         cx.update(|_, cx| {
             viewer.update(cx, |viewer, _| {
                 viewer.show_page(test_image().into(), size(px(1500.), px(1900.)))
@@ -1364,7 +1361,6 @@ mod tests {
         let radius = px(12.);
 
         let masks = corner_masks(bounds, radius);
-        // Each mask fills a square minus a quarter disc.
         let expected = 12f32.powi(2) * (1. - std::f32::consts::FRAC_PI_4);
         assert_eq!(masks.len(), 4);
         for mask in masks {

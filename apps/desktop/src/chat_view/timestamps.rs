@@ -173,7 +173,6 @@ mod tests {
 
     #[test]
     fn recent_messages_read_relative_and_older_ones_by_date() {
-        // Tuesday, 3 November 2026.
         let now = at(2026, 11, 3, 3, 1, 5);
 
         assert_eq!(

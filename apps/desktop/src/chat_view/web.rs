@@ -935,7 +935,6 @@ mod tests {
     }
 
     fn bounds(cx: &mut VisualTestContext, selector: &str) -> Option<Bounds<gpui_kit::Pixels>> {
-        // `debug_bounds` wants a static selector; leaking a few test strings is fine.
         let selector: &'static str = Box::leak(selector.to_owned().into_boxed_str());
 
         cx.debug_bounds(selector)
@@ -974,7 +973,6 @@ mod tests {
             "card inside the right edge: {card:?}"
         );
 
-        // Only the page left uncited in the text gets a row under the reply.
         let row = bounds(&mut cx, "message-1-sources").expect("uncited source listed");
         assert!(bounds(&mut cx, "source-pill hermes-agent.nousresearch.com").is_some());
         assert!(row.top() > pill.bottom(), "the row sits under the reply");

@@ -98,7 +98,6 @@ mod tests {
             .iter()
             .map(|icon| (format!("{icon:?}"), icon.path()))
             .collect();
-        // Every module that names an icon; `rg -l 'IconName::' apps/desktop/src` lists them.
         let sources = [
             ("main.rs", include_str!("main.rs")),
             ("chat_view.rs", include_str!("chat_view.rs")),

@@ -10,7 +10,6 @@ use raw_window_handle::HasWindowHandle;
 
 use crate::{NativeShellError, PanelPresentation, shell};
 
-// The expanded panel keeps a stable corner radius while the compact pill scales.
 const EXPANDED_CORNER_RADIUS: f64 = 18.0;
 
 /// The native material installed behind the panel's renderer.

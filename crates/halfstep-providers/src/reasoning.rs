@@ -83,8 +83,6 @@ pub fn reasoning_levels(
         return None;
     }
 
-    // Rig refuses `Off` for a model its catalog says cannot turn thinking off, and
-    // Gemini's Interactions API takes only thinking levels (never Off).
     let off = selection.provider != Provider::Gemini
         && match metadata.can_disable_thinking {
             Some(live) => live && catalog_off != Some(false),

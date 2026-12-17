@@ -169,7 +169,6 @@ fn stable_end_with_scan<'a>(target: &'a str, streaming: bool, fences: &mut Fence
     let line = &target[line_start..end];
 
     if let Some((fence_start, info)) = fences.open_at(target, line_start) {
-        // Mermaid source half written draws nothing useful, or a different diagram.
         if is_mermaid(info) {
             return fence_start;
         }
@@ -360,7 +359,6 @@ mod tests {
 
     #[test]
     fn block_markers_wait_for_their_content() {
-        // A lone `-` under a paragraph would turn it into a heading.
         assert_eq!(settled("Hello there\n-"), "Hello there\n");
         assert_eq!(settled("Hello there\n- "), "Hello there\n");
         assert_eq!(settled("Hello there\n- item "), "Hello there\n- item ");
@@ -939,7 +937,6 @@ mod view_tests {
             "following the tail needs no button"
         );
 
-        // Into the reply, a little past its first line.
         window_cx.update(|_, cx| {
             view.update(cx, |chat, cx| {
                 chat.scroller
@@ -984,7 +981,6 @@ mod view_tests {
         for _ in 0..30 {
             tick(&mut window_cx);
         }
-        // Idle now; scrolling back to the bottom by hand resumes following.
         window_cx.simulate_mouse_move(over_transcript, None, Modifiers::default());
         window_cx.simulate_event(ScrollEvent {
             position: over_transcript,

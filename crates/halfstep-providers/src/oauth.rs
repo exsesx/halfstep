@@ -160,7 +160,6 @@ impl PendingLogin {
                     "The sign-in callback listener stopped. Try again.",
                 )
             })?;
-            // Short, because a silent connection such as a browser preconnect blocks the next one.
             let parsed = tokio::time::timeout(Duration::from_secs(2), async {
                 if !peer.ip().is_loopback() {
                     return None;
@@ -223,8 +222,6 @@ pub(crate) async fn begin(
     choice: LoginChoice,
 ) -> Result<PendingLogin, BackendError> {
     let owner = connections.clone();
-    // Keep only the host identity and the one account this attempt needs, so every other
-    // saved token and key stays inside the credential transaction.
     let (host_id, previous) = connections
         .credential_task(async move {
             let _guard = owner.inner.credentials.lock().await;
@@ -664,8 +661,6 @@ pub(crate) async fn access_token(
     connections: &Connections,
     account_id: &str,
 ) -> Result<String, BackendError> {
-    // Fast path: a valid, non-expiring cached token avoids spawning a credential task,
-    // waiting on the renewal mutex, and paying a macOS Keychain IPC round-trip.
     if let Some(cached) = connections
         .inner
         .cached_credentials
@@ -729,7 +724,6 @@ async fn renew_access_token(
     })?;
     let mut exchanged = false;
     let result = crate::network::bounded(async {
-        // Fetch verification keys before spending the rotating refresh token.
         let keys = identity_keys(connections)
             .await
             .map_err(|error| error.during(Operation::IdentityVerification))?;
@@ -760,7 +754,6 @@ async fn renew_access_token(
             ) {
                 Ok(identity) => identity,
                 Err(_) => {
-                    // Retry once with freshly fetched keys in case the provider rotated JWKS.
                     let fresh = fetch_identity_keys(connections)
                         .await
                         .map_err(|error| error.during(Operation::IdentityVerification))?;
@@ -789,7 +782,6 @@ async fn renew_access_token(
     let mut saved = match credentials::load(&connections.inner.vault).await {
         Ok(saved) => saved,
         Err(error) => {
-            // The old refresh token may be spent, so this request still gets the renewed one.
             let tokens = result?;
             tracing::warn!(diagnostic = ?error.diagnostic(), "renewed credentials could not be saved");
 
@@ -832,7 +824,6 @@ async fn renew_access_token(
     let token = usable_token(&tokens);
     current.tokens = Some(tokens);
     if let Err(error) = connections.save_credentials_locked(saved).await {
-        // Drop any stale cached entry so later turns reload rather than re-spending an old token.
         *connections.inner.cached_credentials.write().unwrap() = None;
         tracing::warn!(diagnostic = ?error.diagnostic(), "renewed credentials could not be saved");
     }

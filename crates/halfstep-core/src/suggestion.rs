@@ -246,7 +246,6 @@ fn entry(message: &Message) -> String {
     let images = crate::describe_attachments(&message.images)
         .map(|attached| format!("[{attached} attached]\n"))
         .unwrap_or_default();
-    // Attached text is named, not quoted: the typed words carry the intent.
     let parts = crate::split_message(&message.content);
     let attached: String = parts
         .attachments

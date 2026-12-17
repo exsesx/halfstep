@@ -143,10 +143,7 @@ pub(crate) fn plan<'a>(
         session.chat_context.as_deref().unwrap_or_default(),
     );
     let mut working_state_sources = Vec::new();
-    // Retired Correction records stay stored but are not sent; their text is ordinary history.
     let mut pinned_texts = HashSet::new();
-    // Pins with the same text, such as one message pinned twice by an older build,
-    // are sent once.
     let pins = session
         .working_state
         .iter()
@@ -180,7 +177,6 @@ pub(crate) fn plan<'a>(
         });
     }
 
-    // A summary whose run is missing cannot mark a boundary, so it is not sent.
     let compaction = session.compactions.last().and_then(|compaction| {
         session
             .runs
@@ -217,8 +213,6 @@ pub(crate) fn plan<'a>(
             .copied()
             .filter(|message| !message.content.trim().is_empty() || !message.images.is_empty())
     };
-    // Only an attempt that left text is continued; an empty one is simply retried.
-    // The attempt being continued gets the trailing continuation note instead.
     let resumed_run = session
         .runs
         .iter()

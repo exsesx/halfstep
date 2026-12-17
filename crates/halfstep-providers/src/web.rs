@@ -257,7 +257,6 @@ pub(crate) fn inline_citation(sources: &[WebSource]) -> Option<String> {
             let host = url.host_str()?.trim_start_matches("www.");
             let host = host.trim_start_matches('[').trim_end_matches(']');
 
-            // `Url` percent-encodes `<`, `>`, and spaces, so the angle form cannot break.
             Some(format!("[{host}](<{url}>)"))
         })
         .collect();

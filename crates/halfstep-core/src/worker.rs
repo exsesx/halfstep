@@ -156,7 +156,6 @@ impl ChatEngine {
         let (commands, receiver) = async_channel::bounded(COMMAND_CAPACITY);
         let (ready, initialized) = async_channel::bounded(1);
         let worker_commands = commands.clone();
-        // Own channel closure before awaiting startup so cancellation releases the worker.
         let engine = Self {
             inner: Arc::new(HandleState { commands }),
         };
@@ -189,8 +188,6 @@ impl ChatEngine {
                     if ready.send_blocking(Ok(())).is_ok()
                         && let Some((reply, result)) = worker.run(receiver)
                     {
-                        // Close the database before answering, so a caller that exits the
-                        // process right after shutdown cannot race the final WAL checkpoint.
                         respond(reply, result.and(worker.close()));
                     }
                 }
@@ -627,8 +624,6 @@ impl Worker {
         for id in self.store.unfinished()? {
             let mut session = match self.store.load(id) {
                 Ok(session) => session,
-                // One unreadable conversation must not keep the rest from opening;
-                // opening it later reports the same error.
                 Err(error @ (ChatError::Serialization(_) | ChatError::Inconsistent(_))) => {
                     tracing::warn!(
                         target: "halfstep::diagnostics",
@@ -645,14 +640,11 @@ impl Worker {
                 .iter()
                 .any(|run| run.status == RunStatus::Running);
 
-            // Already-paused queues need no rewrite, which keeps each launch from
-            // journaling another recovery record for every waiting conversation.
             if session.paused && !interrupted && !session.compacting {
                 continue;
             }
 
             session.paused |= !session.pending.is_empty();
-            // An unfinished summary was never saved; Resume writes it again.
             session.compacting = false;
 
             for run in &mut session.runs {
@@ -871,7 +863,6 @@ impl Worker {
         descriptors: &[ImageAttachment],
         images: &[ImageInput],
     ) -> Result<(), ChatError> {
-        // `session` builds on the unsaved state, so the journal records that first.
         self.save_unsaved(session.id)?;
         self.store
             .commit_with_images(session, &event, descriptors, images)?;
@@ -890,7 +881,6 @@ impl Worker {
             active.session = session.clone();
             let output_bytes = active.output().len();
 
-            // This full snapshot absorbs every earlier delta, so none may be written again.
             if let Work::Reply { persisted_bytes } = &mut active.work {
                 *persisted_bytes = output_bytes;
             }
@@ -960,11 +950,8 @@ impl Worker {
         let descriptors = crate::images::validate(&images)?;
         let mut session = self.load(id)?;
 
-        // After a stop or failure, a queued send joins the unfinished turn like a steer,
-        // so what was stopped never runs again on its own.
         let joins = mode == InputMode::Steer || (session.paused && has_unfinished_turn(&session));
 
-        // One reply runs at a time, and this conversation is about to start one.
         if self
             .active
             .as_ref()
@@ -988,12 +975,9 @@ impl Worker {
         };
         let mut title = None;
 
-        // How many queued inputs the steer is answered with, when a summary decides it.
         let mut answering = None;
 
         if mode == InputMode::Steer {
-            // Only an active reply needs stopping; an idle steer is an ordinary send.
-            // A summary in progress keeps going and then answers through this input.
             match self
                 .active
                 .as_mut()
@@ -1060,7 +1044,6 @@ impl Worker {
 
         let mut session = self.load(id)?;
 
-        // Nothing waits to be stopped, or it is stopped already.
         if session.paused || session.pending.is_empty() {
             return Ok(());
         }
@@ -1203,7 +1186,6 @@ impl Worker {
         if session.steered_through == Some(target) {
             session.steered_through = None;
         }
-        // A summary only makes room for the inputs after it, so none left means none needed.
         let summary_unneeded = session.pending.is_empty()
             && self
                 .active
@@ -1212,14 +1194,11 @@ impl Worker {
         if summary_unneeded {
             session.compacting = false;
         }
-        // With nothing left waiting, there is nothing to pause or to have failed.
         if session.pending.is_empty() {
             session.paused = false;
             session.last_error = None;
             session.last_failure = None;
         }
-        // No title in the event: it can come from another queued input, and the
-        // journal would keep it after that input is withdrawn too.
         let event = JournalEvent::Dequeued { message_id: target };
         if titled_from(&session, &message) {
             session.title = session
@@ -1256,7 +1235,6 @@ impl Worker {
 
         let replaced = self.held.insert(id, target);
 
-        // The input the old hold kept waiting may be free to run now.
         if replaced.is_some_and(|replaced| replaced != target) {
             self.start(id, Batch::Next)?;
         }
@@ -1324,7 +1302,6 @@ impl Worker {
             )?;
         }
 
-        // Saving ends the edit, so the queue continues with the new text.
         self.release(id, target)?;
 
         self.load(id)
@@ -1484,7 +1461,6 @@ impl Worker {
     }
 
     fn start_failed(&mut self, id: SessionId, error: &ChatError) {
-        // A conversation deleted or unreadable meanwhile has no queue to pause.
         let Ok(mut session) = self.load(id) else {
             return;
         };
@@ -1500,7 +1476,6 @@ impl Worker {
         session.last_error = Some(message.clone());
         session.last_failure = Some(failure);
         session.updated_at_ms = now_ms();
-        // A refused write keeps the paused state in memory; `error` is reported already.
         let _ = self.commit_or_keep(
             session,
             JournalEvent::StartFailed {
@@ -1547,14 +1522,12 @@ impl Worker {
             return Ok(());
         }
 
-        // Another conversation is replying, and nothing starts this one after it.
         if self.active.is_some() {
             session.paused = true;
 
             return self.commit(&session, JournalEvent::Paused);
         }
 
-        // Summarizing history cannot make room for what the batch itself carries.
         let attachments = context::attachment_bytes(&session, &inputs);
 
         if attachments > MAX_CONTEXT_IMAGE_BYTES {
@@ -1623,7 +1596,6 @@ impl Worker {
             web_activity: None,
         };
         place_new_inputs(&mut session, run.inputs());
-        // The run now holds the steered batch, and a retry reads it from there.
         if session
             .steered_through
             .is_some_and(|target| run.inputs().contains(&target))
@@ -1816,8 +1788,6 @@ impl Worker {
         {
             return match update {
                 ProviderUpdate::Delta(delta) => {
-                    // Stop reading once the reply is already past the summary limit so we
-                    // do not wait for tokens that `bounded_summary` would discard anyway.
                     let limit = compaction::summary_limit(*budget);
                     summary.push_str(&delta);
                     if summary.len() > limit {
@@ -1856,7 +1826,6 @@ impl Worker {
 
                 let from = message.content.len();
                 message.content.push_str(&delta);
-                // Text after a web step means the step is over.
                 active.run_mut().web_activity = None;
                 let session = active.session.id;
                 self.publish(EngineEvent::ReplyStreamed {
@@ -2062,8 +2031,6 @@ impl Worker {
         request: RunId,
         result: Result<Option<String>, BackendError>,
     ) {
-        // A conversation deleted or renamed meanwhile already answered its waiters,
-        // and a later request may have taken this one's place.
         if self
             .titles
             .get(&id)
@@ -2139,7 +2106,6 @@ impl Worker {
     /// Other errors, such as an image missing from a run that could not start, are
     /// already shown as the conversation's failure.
     fn storage_failed(&mut self, error: ChatError) {
-        // A failed write here was kept as unsaved state; `error` already reports it.
         let _ = self.finish(Ending::Interrupted);
 
         if matches!(
@@ -2263,10 +2229,7 @@ async fn stream(backend: Arc<dyn Backend>, request: ChatRequest, commands: Sende
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut batch = tokio::time::interval(STREAM_BATCH_INTERVAL);
     batch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // Text received since the last batch; every other update sends it first.
     let mut text = String::new();
-    // Tracks whether any text arrived since the last checkpoint, so silent periods
-    // (TTFT, reasoning, web search) do not wake the worker thread every 500 ms.
     let mut uncheckpointed = false;
 
     loop {
@@ -2335,7 +2298,6 @@ fn place_new_inputs(session: &mut SessionSnapshot, inputs: &[MessageId]) {
         return;
     }
 
-    // Fast path: in the normal case the new input is already at the end of the transcript.
     let tail_start = session.messages.len().saturating_sub(waited.len());
     if session.messages[tail_start..]
         .iter()
@@ -2432,7 +2394,6 @@ fn steer_first(session: &mut SessionSnapshot, target: MessageId, answering: Opti
         })
     });
 
-    // Already among the inputs being answered.
     if from < unfinished {
         return;
     }

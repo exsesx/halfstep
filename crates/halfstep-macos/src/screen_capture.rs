@@ -19,9 +19,6 @@ use raw_window_handle::HasWindowHandle;
 
 use crate::{CaptureError, CaptureMetadata, CapturedImage};
 
-// Bound screenshot memory and provider payloads while keeping ordinary UI text readable.
-// 2576 px is the longest edge Claude reads without downscaling; OpenAI's current
-// models keep it as sent.
 const MAX_IMAGE_EDGE: usize = 2576;
 const MAX_JPEG_BYTES: usize = 5 * 1024 * 1024;
 const JPEG_QUALITY: f64 = 0.85;
@@ -46,7 +43,6 @@ pub(crate) fn display_under_pointer() -> u32 {
         return graphics::CGMainDisplayID();
     };
 
-    // Both are in AppKit's global coordinates, so no flip is needed to compare them.
     let pointer = NSEvent::mouseLocation();
     NSScreen::screens(main_thread)
         .iter()
@@ -105,7 +101,6 @@ fn start_capture(display_id: u32, sender: Sender<CaptureResult>) {
                 };
 
                 if let Err(error) = result {
-                    // A dropped receiver means the UI no longer needs the result.
                     let _ = sender.try_send(Err(error));
                 }
             });
@@ -265,7 +260,6 @@ fn resized_image(image: &CGImage) -> Result<(CFRetained<CGImage>, usize, usize),
         bounded_dimensions(CGImage::width(Some(image)), CGImage::height(Some(image)))?;
     let context = rgb_context(width, height)?;
     let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64));
-    // Flatten any transparent pixels over white because JPEG has no alpha channel.
     CGContext::set_rgb_fill_color(Some(&context), 1., 1., 1., 1.);
     CGContext::fill_rect(Some(&context), bounds);
     CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);

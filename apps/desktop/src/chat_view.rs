@@ -1067,7 +1067,6 @@ impl ChatView {
                 changed = true;
             }
 
-            // With nothing more to release, an unfinished table or diagram is what waits.
             let held = (view.revealing && stable <= end)
                 .then(|| reveal::held_block(&message.content, end))
                 .flatten();
@@ -1862,8 +1861,6 @@ impl ChatView {
         let run = message
             .run_id
             .and_then(|id| session.runs.iter().rfind(|run| run.id == id));
-        // A provider-run search or page read under way replaces "Thinking…", or
-        // follows the text written so far.
         let web_step = run
             .filter(|_| message.status == MessageStatus::Streaming)
             .and_then(|run| run.web_activity.as_ref())
@@ -1891,7 +1888,6 @@ impl ChatView {
         // with code takes the full width.
         let has_code = user && has_fenced_code(parts.typed);
         let body = self.message_bubble(index, user, parts.typed, has_code, citations, cx);
-        // Attachments lead sent messages and follow replies.
         let images = self.render_message_attachments(
             session.id,
             message.id,
@@ -2861,8 +2857,6 @@ impl Render for ChatView {
                 this.submit(ChordRole::Alternate, window, cx)
             }))
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
-            // Escape leaves Conversations and the context view; a typed search is
-            // cleared first, and a delete confirmation returns to the list.
             .capture_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
                     if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
@@ -3770,7 +3764,6 @@ mod alignment_tests {
                     .debug_bounds("message-0-body")
                     .expect("assistant reply rendered");
 
-                // The controls share the panel's margin, under the header's logo.
                 for selector in ["composer-border", "composer-hint"] {
                     let bounds = window_cx
                         .debug_bounds(selector)
@@ -4518,7 +4511,6 @@ mod alignment_tests {
             chat
         });
         let mut window_cx = VisualTestContext::from_window(window, cx);
-        // The engine answers on its own threads, so wait for what it sends back.
         let wait_until =
             |window_cx: &mut VisualTestContext, what: &str, done: &dyn Fn(&ChatView) -> bool| {
                 for _ in 0..500 {

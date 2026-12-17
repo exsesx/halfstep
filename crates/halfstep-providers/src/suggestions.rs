@@ -76,7 +76,6 @@ pub(crate) fn suggestion_model(
             } else {
                 1
             };
-            // A date suffix ends the version: `gpt-5-nano-2025-08-07` is version 5.
             let version: Vec<u32> = model
                 .id
                 .split(['-', '.', '/'])
@@ -101,7 +100,6 @@ pub(crate) fn suggestion_model(
 /// reasoning. The output limit is left out, since reading stops early anyway.
 pub(crate) fn responses_body(request: &ChatRequest) -> Result<Value, BackendError> {
     let mut body = responses::body(request)?;
-    // A model whose lightest level is heavier than low keeps its default.
     let lightest = lightest_reasoning(&request.selection)
         .and_then(reasoning::from_rig_reasoning)
         .filter(|effort| {

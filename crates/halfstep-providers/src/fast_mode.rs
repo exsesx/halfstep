@@ -74,7 +74,6 @@ fn fast_fields(selection: &ModelSelection) -> Option<Map<String, Value>> {
     }
     let resolved = resolved?;
 
-    // The catalog id, so a dated snapshot of a preview model is left out too.
     if selection.provider == Provider::Anthropic
         && PREVIEW_ONLY.contains(&resolved.spec.id.as_str())
     {
@@ -83,7 +82,6 @@ fn fast_fields(selection: &ModelSelection) -> Option<Map<String, Value>> {
 
     let mode = resolved.spec.details.modes.get("fast")?;
 
-    // The catalog also names Claude's beta header, which Opus 5.5 no longer needs.
     match mode.provider.as_ref()?.body.as_ref()? {
         Value::Object(fields) if !fields.is_empty() => Some(fields.clone()),
         _ => None,

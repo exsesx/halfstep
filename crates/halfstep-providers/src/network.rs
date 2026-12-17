@@ -23,8 +23,6 @@ pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
     reason = "the one place that builds reqwest clients"
 )]
 pub(crate) fn builder() -> ClientBuilder {
-    // reqwest panics when no process-wide rustls provider is installed. An error here
-    // means one already is, and ring is the only provider in the build.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     Client::builder()

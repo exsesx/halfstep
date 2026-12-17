@@ -748,7 +748,6 @@ async fn chat_context_marks_a_conversation_written_in_before_and_after_migration
     assert!(marked(&listed, with_context.id));
     assert!(!marked(&listed, without.id));
 
-    // Back to a version 5 file, as the previous build left it.
     database
         .connect()
         .execute_batch(

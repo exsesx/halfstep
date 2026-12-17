@@ -53,10 +53,6 @@ pub struct LocalTime {
 pub fn local_time(unix_ms: u64) -> LocalTime {
     GREGORIAN.with(|calendar| {
         MINUTES.with_borrow_mut(|minutes| {
-            // A new calendar takes the default time zone when it is made; a kept one
-            // follows it here, so a change of time zone still shows. Pointer equality
-            // against the last default zone skips `calendar.timeZone()` and ObjC equality
-            // on the common steady-state path.
             let zone = NSTimeZone::defaultTimeZone();
             LAST_ZONE.with_borrow_mut(|last| {
                 let same_ptr = last.as_ref().is_some_and(|prev| {
@@ -89,7 +85,6 @@ pub fn local_time(unix_ms: u64) -> LocalTime {
 }
 
 fn read_local_time(calendar: &NSCalendar, unix_ms: u64) -> LocalTime {
-    // Milliseconds stay exact in an f64 for the next 285,000 years.
     let date = NSDate::dateWithTimeIntervalSince1970(unix_ms as f64 / 1000.);
     let units = NSCalendarUnit::Year
         | NSCalendarUnit::Month
@@ -116,8 +111,6 @@ fn read_local_time(calendar: &NSCalendar, unix_ms: u64) -> LocalTime {
 /// Without an answer from Foundation, the 24-hour clock.
 pub fn uses_24_hour_clock() -> bool {
     let locale = NSLocale::currentLocale();
-    // "j" asks for the locale's preferred hour field; a 12-hour clock adds "a",
-    // the AM/PM marker.
     let format =
         NSDateFormatter::dateFormatFromTemplate_options_locale(ns_string!("j"), 0, Some(&locale));
 

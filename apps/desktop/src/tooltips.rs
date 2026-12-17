@@ -272,8 +272,6 @@ impl TooltipLayer {
             return;
         }
 
-        // Only a neighbor of the last trigger shares its tooltip; anything else
-        // fades the old one out and starts cold, with the delay and entrance.
         let bounds = token.read(cx).bounds;
         // Hover listeners run in reverse paint order, so when the pointer jumps
         // straight onto a neighbor its enter arrives before the old leave.
@@ -313,7 +311,6 @@ impl TooltipLayer {
                 let text = text.clone();
                 Tooltip::element(move |window, cx| {
                     let selector = format!("tooltip {text}");
-                    // Lines after the first are a quieter detail, such as a cost.
                     let (lead, detail) = match text.split_once('\n') {
                         Some((lead, detail)) => (lead.to_owned(), Some(detail.to_owned())),
                         None => (text.to_string(), None),
@@ -649,7 +646,6 @@ mod tests {
     fn tooltip_sits_just_below_its_button(cx: &mut TestAppContext) {
         let (mut cx, _) = open(cx);
         let settings = header_button(&mut cx, "panel-header-primary");
-        // Small icon buttons are 24 px tall and centered in their slot.
         let button_bottom = settings.y + px(12.);
 
         hover(&mut cx, settings);
@@ -671,7 +667,6 @@ mod tests {
         hover(&mut cx, settings);
         wait(&mut cx, Duration::from_millis(600));
 
-        // One pointer move lands on the neighbor without crossing the gap.
         hover(&mut cx, collapse);
 
         assert_shown(&mut cx, "Collapse", "at once");

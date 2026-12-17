@@ -224,7 +224,6 @@ impl ChatView {
         });
         let abort = work.abort_handle();
         let task = cx.spawn(async move |view, cx| {
-            // Dropping this task aborts the request through the guard.
             let _abort = AbortOnDrop(abort);
             let result = work.await.unwrap_or(Ok(None));
             let _ = view.update(cx, |this, cx| this.suggestion_arrived(anchor, result, cx));
