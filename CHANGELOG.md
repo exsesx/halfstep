@@ -2,7 +2,7 @@
 
 Generated from [Conventional Commits](https://www.conventionalcommits.org/).
 
-## 0.2.4 (2026-12-01)
+## 0.2.4 (2026-12-17)
 
 ### Documentation
 
@@ -27,6 +27,12 @@ Generated from [Conventional Commits](https://www.conventionalcommits.org/).
 - Use the stable Rust toolchain (afe8e54)
 
 - Verify the install before quitting Halfstep and tighten packaging (53d2cdb)
+
+- **deps:** Upgrade GPUI Kit to 1.0.0 on official GPUI 0.3.0 (af77769)
+
+### Performance
+
+- Switch to gpui-fast and optimize runtime performance (25224fd)
 
 ### Refactoring
 
