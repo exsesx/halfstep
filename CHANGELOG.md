@@ -2,6 +2,16 @@
 
 Generated from [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.2.7 (2026-12-21)
+
+### Features
+
+- **desktop:** Adopt gpui-kit 1.1 link hover, a11y ids, and toasts (2a8e896)
+
+### Maintenance
+
+- **deps:** Upgrade gpui-kit to 1.1.0 and gpui-fast to 0.1.24 (7070066)
+
 ## 0.2.6 (2026-12-17)
 
 ### Documentation

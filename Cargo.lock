@@ -3308,7 +3308,7 @@ dependencies = [
 
 [[package]]
 name = "halfstep"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "async-channel",
  "bezel-mermaid",
@@ -3328,7 +3328,7 @@ dependencies = [
 
 [[package]]
 name = "halfstep-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "async-channel",
  "base64 0.23.1",
@@ -3346,7 +3346,7 @@ dependencies = [
 
 [[package]]
 name = "halfstep-macos"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -3365,7 +3365,7 @@ dependencies = [
 
 [[package]]
 name = "halfstep-providers"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "async-stream",
  "base64 0.23.1",
