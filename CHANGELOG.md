@@ -14,6 +14,8 @@ Generated from [Conventional Commits](https://www.conventionalcommits.org/).
 
 - Harden dependencies, CI, and public-facing copy (41ae2ea)
 
+- Upload only the release notes, not the app bundle (3230ba5)
+
 ## 0.2.6 (2026-12-17)
 
 ### Documentation
