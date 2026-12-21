@@ -20,7 +20,7 @@ publish = false
 # their output, so upgrades are deliberate. Keep resvg aligned with GPUI.
 async-channel = "2.5"
 base64 = "0.23"
-bezel-mermaid = "=0.2.24"
+bezel-mermaid = "=0.3.0"
 block2 = "0.6.2"
 futures-util = "0.3"
 global-hotkey = "0.9"

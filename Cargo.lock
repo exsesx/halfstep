@@ -667,9 +667,9 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bezel-mermaid"
-version = "0.2.24"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25350ae7ddad3be51272ef36ff76fc4bcb5501554a38d2a4b8a5025e6cb6a7be"
+checksum = "de4a7635cd55075174c85dffdb63e544784135f744af07dcd41b5c8d2aee87de"
 dependencies = [
  "chrono",
  "indexmap 2.14.2",
@@ -7899,7 +7899,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
