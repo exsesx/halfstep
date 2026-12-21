@@ -23,7 +23,7 @@ bezel-mermaid = "=0.2.24"
 block2 = "0.6.2"
 futures-util = "0.3"
 global-hotkey = "0.9"
-gpui-kit = { version = "=1.0.0", default-features = false }
+gpui-kit = { version = "=1.1.0", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 markdown = "1.0"
 objc2 = "0.6.3"
