@@ -17,7 +17,7 @@ futures-util.workspace = true
 openidconnect = { version = "4", default-features = false }
 # One reqwest for Halfstep and Rig: rustls with ring, trusting the macOS trust store.
 reqwest = { version = "0.13", default-features = false, features = ["charset", "form", "gzip", "http2", "json", "rustls-no-provider", "stream", "system-proxy"] }
-rig-core = { version = "=0.46.0", default-features = false }
+rig-core = { version = "=0.47.2", default-features = false }
 rig-reqwest = { version = "=0.46.0", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
@@ -33,7 +33,7 @@ security-framework = "3.7"
 
 [dev-dependencies]
 rand = "0.8"
-rig-core = { version = "=0.46.0", default-features = false, features = ["test-utils"] }
+rig-core = { version = "=0.47.2", default-features = false, features = ["test-utils"] }
 rsa = { version = "0.9", features = ["pem"] }
 tracing-subscriber.workspace = true
 
