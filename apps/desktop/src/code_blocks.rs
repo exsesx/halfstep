@@ -357,6 +357,7 @@ impl Render for CodeBlockView {
                                                             expand_scale,
                                                         ))),
                                                 )
+                                                .accessibility_id("code-block.expand-diagram")
                                                 .accessibility_label("Expand diagram")
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     if let Some(diagram) = &this.diagram {
@@ -397,6 +398,7 @@ impl Render for CodeBlockView {
                                                     source_scale,
                                                 ))),
                                             )
+                                            .accessibility_id("code-block.toggle-source")
                                             .accessibility_label(source_label)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.show_source = !this.show_source;
@@ -435,6 +437,7 @@ impl Render for CodeBlockView {
                                             )
                                             .selected(self.wrapped)
                                             .toggled(self.wrapped)
+                                            .accessibility_id("code-block.wrap")
                                             .accessibility_label(if self.wrapped {
                                                 "Disable code wrapping"
                                             } else {
@@ -492,6 +495,7 @@ impl Render for CodeBlockView {
                                 .h(height)
                                 .px(metrics.spacing(8.))
                                 .py_0()
+                                .accessibility_id("code-block.editor")
                                 .aria_label("Code block"),
                         )
                         // Unwrapped lines run past the card's edge and fade out

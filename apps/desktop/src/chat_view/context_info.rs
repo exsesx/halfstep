@@ -4,10 +4,13 @@
 use gpui_kit::component::{
     ActiveTheme, Sizable, h_flex,
     hover_card::HoverCard,
+    label::Label,
     table::{Table, TableBody, TableCell, TableRow},
     v_flex,
 };
-use gpui_kit::{AnyElement, App, IntoElement, ParentElement, Styled, div, prelude::*, relative};
+use gpui_kit::{
+    AnyElement, App, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, relative,
+};
 use halfstep_core::{ModelSelection, Role, RunStatus, SessionSnapshot, split_message};
 
 use super::{attachments, counted, in_transcript};
@@ -129,7 +132,13 @@ pub(super) fn render(
     };
     let models = match info.models.as_slice() {
         [] => None,
-        [only] => Some(div().child(only.name.clone()).into_any_element()),
+        [only] => Some(
+            Label::new(only.name.clone())
+                .id("context-info-model")
+                .selectable(true)
+                .text_right()
+                .into_any_element(),
+        ),
         several => {
             let list = several
                 .iter()
@@ -191,9 +200,14 @@ pub(super) fn render(
         })
         .into_iter()
         .chain(info.rows().into_iter().chain(extra).map(|(label, value)| {
-            TableRow::new()
-                .child(label_cell(label))
-                .child(TableCell::new().text_right().child(value))
+            TableRow::new().child(label_cell(label)).child(
+                TableCell::new().text_right().child(
+                    Label::new(value)
+                        .id(SharedString::from(format!("context-info-value-{label}")))
+                        .selectable(true)
+                        .text_right(),
+                ),
+            )
         }));
 
     let metrics = UiMetrics::read(cx);
@@ -205,6 +219,7 @@ pub(super) fn render(
         .small()
         .mt(metrics.spacing(14.5))
         .mb(metrics.spacing(10.))
+        .accessibility_id("context.info")
         .accessibility_label("Conversation info")
         .border_1()
         .border_color(cx.theme().border)

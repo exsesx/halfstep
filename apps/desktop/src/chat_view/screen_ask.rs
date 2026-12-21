@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use gpui_kit::{Context, Task};
+use gpui_kit::{Context, Task, Window};
 use halfstep_core::MAX_IMAGES_PER_MESSAGE;
 
 use super::{ChatView, Screen, export::ToastKind};
@@ -22,7 +22,12 @@ impl ChatView {
     ///
     /// Writes no text and sends nothing, so each press only adds a screenshot.
     /// Returns false, with a toast saying why, when the capture could not start.
-    pub(crate) fn ask_about_screen(&mut self, display_id: u32, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn ask_about_screen(
+        &mut self,
+        display_id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.capture_screen(display_id, cx) {
             return true;
         }
@@ -35,7 +40,7 @@ impl ChatView {
             format!("A message holds up to {MAX_IMAGES_PER_MESSAGE} images and PDFs.")
         };
         self.screen = Screen::Conversation;
-        self.show_toast(toast, ToastKind::Info, cx);
+        self.show_toast(toast, ToastKind::Info, window, cx);
 
         false
     }
@@ -43,7 +48,7 @@ impl ChatView {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{TestAppContext, VisualTestContext, px, size};
+    use gpui_kit::{TestAppContext, VisualTestContext, component::WindowExt as _, px, size};
 
     use super::*;
     use crate::{appearance::UiMetrics, chat_view::alignment_tests::fixture};
@@ -63,17 +68,18 @@ mod tests {
             });
         let mut window_cx = VisualTestContext::from_window(window, cx);
 
-        let started =
-            window_cx.update(|_, cx| view.update(cx, |chat, cx| chat.ask_about_screen(1, cx)));
+        let started = window_cx
+            .update(|window, cx| view.update(cx, |chat, cx| chat.ask_about_screen(1, window, cx)));
 
         assert!(!started);
+        assert_eq!(
+            window_cx.update(|window, cx| window.notifications(cx).len()),
+            1
+        );
         view.read_with(&window_cx, |chat, cx| {
             assert!(!chat.capture.running);
             assert_eq!(chat.input.read(cx).value().as_ref(), "");
-            assert_eq!(
-                chat.toasts.shown.as_ref().map(|toast| toast.text.as_ref()),
-                Some(BUSY_TOAST)
-            );
+            assert_eq!(chat.last_toast.as_deref(), Some(BUSY_TOAST));
         });
     }
 }

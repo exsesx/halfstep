@@ -217,6 +217,7 @@ pub(crate) fn fast_mode_button(
             tip,
             ui_kit::toggle_icon_button("fast-mode", icon, on, cx)
                 .debug_selector(|| "composer-fast-mode".to_owned())
+                .accessibility_id("composer.fast-mode")
                 .accessibility_label(label)
                 .on_click(move |_, window, cx| on_toggle(window, cx)),
         )

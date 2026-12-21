@@ -829,6 +829,7 @@ impl ChatView {
                     .with_size(metrics.control_size())
                     .icon(Icon::new(assets::IconName::FileText))
                     .label(label)
+                    .accessibility_id(format!("attachment.image-{index}"))
                     .accessibility_label(format!("Preview {name}"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.preview_sent_pdf(session, &pdf, window, cx);
@@ -845,6 +846,7 @@ impl ChatView {
                 .outline()
                 .with_size(metrics.control_size())
                 .label(format!("{name} · {} × {}", image.width, image.height))
+                .accessibility_id(format!("attachment.image-{index}"))
                 .accessibility_label(format!("Preview {name}"))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.preview_image(session, id, title.clone(), dimensions, window, cx);
@@ -860,6 +862,7 @@ impl ChatView {
                     text.name,
                     readable_size(text.text.len())
                 ))
+                .accessibility_id(format!("attachment.text-{index}"))
                 .accessibility_label("Preview attached text")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.preview_sent_text(message, index, window, cx);

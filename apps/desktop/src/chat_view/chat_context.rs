@@ -271,6 +271,7 @@ impl ChatView {
                 .with_size(metrics.control_size())
                 .bordered(false)
                 .disabled(self.busy)
+                .accessibility_id("context.instructions")
                 .aria_label("Chat context"),
             ring,
             cx,

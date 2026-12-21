@@ -1190,6 +1190,7 @@ impl ConnectionsView {
                     .child(
                         Switch::new(("provider-switch", index))
                             .with_size(metrics.control_size())
+                            .accessibility_id(format!("providers.switch-{index}"))
                             .accessibility_label(format!("Use {name}"))
                             .checked(on)
                             .disabled(self.busy())
@@ -1224,6 +1225,7 @@ impl ConnectionsView {
                                 .focus_bordered(self.key_ring)
                                 .id("provider-api-key")
                                 .disabled(self.busy())
+                                .accessibility_id("providers.api-key")
                                 .aria_label(format!("{} API key", provider.display_name())),
                         ),
                     )
@@ -1375,6 +1377,7 @@ impl ConnectionsView {
                     })
                     .text_color(star_color),
                 )
+                .accessibility_id(format!("providers.star-{index}"))
                 .accessibility_label(format!("{star_label} {name}"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     // The row behind the star would otherwise also use the model.
@@ -1531,6 +1534,7 @@ impl ConnectionsView {
                     .focus_bordered(self.search_ring)
                     .id("model-search")
                     .cleanable(true)
+                    .accessibility_id("providers.model-search")
                     .aria_label("Search models"),
             )
             .children(self.scope_notes(Scope::Models, cx))

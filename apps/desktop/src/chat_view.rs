@@ -16,6 +16,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::{Textarea, TextareaState},
+    label::Label,
     marker::{Marker, MarkerContent, MarkerLoadingStyle},
     menu::{DropdownMenu, PopupMenu, PopupMenuItem},
     message::{Message as MessageRow, MessageAlignment, MessageContent, MessageFooter},
@@ -265,9 +266,13 @@ pub(crate) struct ChatView {
     outline: outline::Outline,
     /// The transcript row under the pointer, whose actions show.
     message_hover: Option<usize>,
+    /// The link URL currently hovered in a message's Markdown view, shown as a
+    /// browser-style preview pill in the transcript's bottom corner.
+    hovered_link: Option<SharedString>,
     history: history::History,
-    /// A brief confirmation, such as "Copied", and the task that hides it.
-    toasts: export::Toasts,
+    /// The last transient toast message pushed, inspected by unit tests.
+    #[cfg(test)]
+    pub(super) last_toast: Option<SharedString>,
     /// Whether times use the 24-hour clock, as the system shows them; read again
     /// each time the window becomes active, since the setting is changed elsewhere.
     clock_24h: bool,
@@ -354,8 +359,10 @@ impl ChatView {
             scroller,
             outline: outline::Outline::new(cx),
             message_hover: None,
+            hovered_link: None,
             history,
-            toasts: export::Toasts::default(),
+            #[cfg(test)]
+            last_toast: None,
             clock_24h: halfstep_macos::uses_24_hour_clock(),
             events_task: None,
             reveal_task: None,
@@ -766,6 +773,7 @@ impl ChatView {
             self.outline.hover = None;
             self.outline.cursor = None;
             self.message_hover = None;
+            self.hovered_link = None;
             self.outline.rows.borrow_mut().forget_overflow();
             self.scroller
                 .update(cx, |scroller, cx| scroller.reset(0, cx));
@@ -1199,7 +1207,7 @@ impl ChatView {
                 this.busy = false;
                 match result {
                     Ok(_) => {
-                        this.note_paused_reply(paused, cx);
+                        this.note_paused_reply(paused, window, cx);
                         attachments::release_drafts(std::mem::take(&mut this.pending_images), cx);
                         this.pending_texts.clear();
                         if this.input.read(cx).value().as_ref() == text {
@@ -1246,10 +1254,16 @@ impl ChatView {
 
     /// Says which conversation's reply a send just paused, since it happened out
     /// of sight.
-    fn note_paused_reply(&mut self, title: Option<String>, cx: &mut Context<Self>) {
+    fn note_paused_reply(
+        &mut self,
+        title: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(title) = title {
             self.show_notice(
                 format!("Paused the reply in “{title}”. Resume it there."),
+                window,
                 cx,
             );
         }
@@ -1261,15 +1275,16 @@ impl ChatView {
         &mut self,
         id: SessionId,
         operation: impl Future<Output = Result<SessionSnapshot, ChatError>> + 'static,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let paused = self.reply_paused_by(id);
         self.error = None;
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let result = operation.await;
-            let _ = view.update(cx, |this, cx| {
+            let _ = view.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok(_) => this.note_paused_reply(paused, cx),
+                    Ok(_) => this.note_paused_reply(paused, window, cx),
                     Err(error) => this.error = Some(error.to_string()),
                 }
                 cx.notify();
@@ -1319,7 +1334,7 @@ impl ChatView {
         self.session_command(async move { engine.stop(id).await }, cx);
     }
 
-    fn resume(&mut self, cx: &mut Context<Self>) {
+    fn resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(selection) = self.selection.clone() else {
             self.error = Some("Connect a provider and choose a model before resuming.".to_owned());
             cx.emit(ChatEvent::OpenConnections);
@@ -1333,15 +1348,21 @@ impl ChatView {
         self.replying_command(
             id,
             async move { engine.resume_with_selection(id, selection).await },
+            window,
             cx,
         );
     }
 
-    fn steer_now(&mut self, message: MessageId, cx: &mut Context<Self>) {
+    fn steer_now(&mut self, message: MessageId, window: &mut Window, cx: &mut Context<Self>) {
         let Some((engine, id)) = self.open_session() else {
             return;
         };
-        self.replying_command(id, async move { engine.steer_now(id, message).await }, cx);
+        self.replying_command(
+            id,
+            async move { engine.steer_now(id, message).await },
+            window,
+            cx,
+        );
     }
 
     fn remove_queued(&mut self, message: MessageId, window: &mut Window, cx: &mut Context<Self>) {
@@ -1790,10 +1811,15 @@ impl ChatView {
         self.error.as_ref().or(saved).cloned()
     }
 
-    /// Shows `text` as a floating toast until it has had time to be read, so it never
+    /// Shows `text` as a non-closable Kit notification that autohides, so it never
     /// moves the composer. Notices asking for an action are set directly and stay.
-    fn show_notice(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.show_toast(text, export::ToastKind::Info, cx);
+    fn show_notice(
+        &mut self,
+        text: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_toast(text, export::ToastKind::Info, window, cx);
     }
 
     fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
@@ -2000,18 +2026,23 @@ impl ChatView {
 
         let metrics = UiMetrics::read(cx);
         let link_owner = cx.weak_entity();
+        let hover_owner = cx.weak_entity();
         let text = TextView::new(self.message_views[index].text(cx))
             .plugin(self.message_views[index].code_blocks.clone())
             .when_some(citations, |text, citations| text.plugin(citations))
             .selectable(true)
             .stream_fade(true)
-            .on_link_click(move |link, _, _, cx| {
+            .on_link_hover(move |link, _, cx| {
+                let _ = hover_owner.update(cx, |this, cx| this.hover_link(link.cloned(), cx));
+            })
+            .on_link_click(move |link, _, window, cx| {
                 if let Some(url) = conversation_web_link(link.as_ref()) {
                     cx.open_url(url.as_str());
                 } else {
                     let _ = link_owner.update(cx, |this, cx| {
                         this.show_notice(
                             "Only valid HTTP and HTTPS links can be opened from a conversation.",
+                            window,
                             cx,
                         );
                     });
@@ -2149,6 +2180,13 @@ impl ChatView {
         }
     }
 
+    fn hover_link(&mut self, link: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.hovered_link != link {
+            self.hovered_link = link;
+            cx.notify();
+        }
+    }
+
     fn render_conversation(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let metrics = UiMetrics::read(cx);
         let has_messages = self
@@ -2204,6 +2242,24 @@ impl ChatView {
                 self.scroller.clone(),
                 cx.weak_entity(),
             ))
+            .when_some(self.hovered_link.clone(), |this, url| {
+                this.child(
+                    div()
+                        .debug_selector(|| "hovered-link".to_owned())
+                        .absolute()
+                        .left(metrics.panel_gutter())
+                        .bottom(metrics.spacing(6.))
+                        .max_w(relative(0.85))
+                        .popover_style(cx)
+                        .rounded(cx.theme().radius)
+                        .px(metrics.spacing(8.))
+                        .py(metrics.spacing(3.))
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .truncate()
+                        .child(url),
+                )
+            })
             .when(!has_messages, |this| {
                 this.child(
                     v_flex()
@@ -2394,6 +2450,7 @@ impl ChatView {
                                 .text_color(cx.theme().muted_foreground),
                         ),
                 )
+                .accessibility_id("composer.model")
                 .accessibility_label(model_button_label),
                 model_menu,
             ),
@@ -2454,6 +2511,7 @@ impl ChatView {
                                             .h(composer_editor_height(metrics))
                                             .appearance(false)
                                             .bordered(false)
+                                            .accessibility_id("composer.input")
                                             .aria_label(input_label)
                                             .on_paste(move |item, window, cx| {
                                                 paste_target
@@ -2524,9 +2582,10 @@ impl ChatView {
                                                 .ghost()
                                                 .with_size(metrics.control_size())
                                                 .label("Resume")
-                                                .on_click(
-                                                    cx.listener(|this, _, _, cx| this.resume(cx)),
-                                                ),
+                                                .accessibility_id("composer.resume")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.resume(window, cx)
+                                                })),
                                         )
                                     })
                                     .when(streaming, |this| {
@@ -2556,6 +2615,7 @@ impl ChatView {
                                                 || self.engine.is_none()
                                                 || !self.has_draft(cx),
                                         )
+                                        .accessibility_id("composer.send")
                                         .accessibility_label(send_label)
                                         .on_click(
                                             cx.listener(|this, _, window, cx| {
@@ -2669,6 +2729,7 @@ impl ChatView {
                             .ghost()
                             .with_size(metrics.control_size())
                             .label("Unpin")
+                            .accessibility_id(format!("context.unpin-{index}"))
                             .accessibility_label("Unpin message, keep it in conversation history")
                             .disabled(self.busy)
                             .on_click(
@@ -2734,11 +2795,11 @@ impl ChatView {
                         crate::model_names::display_name(&summary.selection),
                         cx,
                     ),
-                    div()
+                    Label::new(summary.summary.clone())
                         .id("context-summary")
+                        .selectable(true)
                         .py(metrics.spacing(8.))
                         .text_sm()
-                        .child(summary.summary.clone())
                         .into_any_element(),
                 ],
                 cx,
@@ -2820,33 +2881,6 @@ impl Render for ChatView {
         self.sync_suggestion(window, cx);
         let error = self.visible_error().map(|error| ui_kit::sentence(&error));
 
-        let toast = self.toasts.shown.clone().map(|toast| {
-            let pill = h_flex()
-                .id(("toast-pill", toast.key))
-                .debug_selector(|| "toast".to_owned())
-                .role(gpui_kit::Role::Status)
-                .popover_style(cx)
-                .rounded_full()
-                .px(metrics.spacing(12.))
-                .py(metrics.spacing(6.))
-                .gap(metrics.spacing(6.))
-                .text_sm()
-                .when(toast.kind == export::ToastKind::Done, |pill| {
-                    pill.child(
-                        Icon::new(assets::IconName::Check)
-                            .xsmall()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                })
-                .child(toast.text);
-
-            if toast.leaving {
-                ui_kit::leave_below(("toast-leave", toast.key), pill, cx)
-            } else {
-                ui_kit::screen_enter_from(("toast", toast.key), ui_kit::EnterFrom::Below, pill, cx)
-            }
-        });
-
         v_flex()
             .size_full()
             .min_h_0()
@@ -2919,14 +2953,6 @@ impl Render for ChatView {
                     ui_kit::screen_enter("screen-delete", self.render_delete(target, cx), cx)
                 }
             })
-            .relative()
-            .children(toast.map(|toast| {
-                div()
-                    .absolute()
-                    .left(metrics.panel_gutter())
-                    .bottom(metrics.spacing(16.))
-                    .child(toast)
-            }))
             .when_some(error, |this, error| {
                 this.child(
                     h_flex()
@@ -3042,14 +3068,6 @@ fn day_rule(index: usize, label: String, metrics: UiMetrics, cx: &App) -> impl I
                 .child(label),
         )
         .child(rule())
-}
-
-/// How long a brief message stays: long enough to read one word, and about
-/// 15 characters a second for longer text, up to 8 seconds.
-fn reading_time(text: &str) -> Duration {
-    let characters = text.chars().count() as u64;
-
-    Duration::from_millis((1_000 + characters * 65).clamp(1_600, 8_000))
 }
 
 /// The key hint as one line, with keys named per the user's setting, for the send
@@ -3351,6 +3369,7 @@ fn context_ring(readout: ContextReadout, metrics: UiMetrics, cx: &App) -> impl I
         .size(metrics.text(28.))
         .m(-metrics.text(4.))
         .p(metrics.text(4.))
+        .accessibility_id("composer.context")
         .accessibility_label(readout.label.clone())
         .child(
             div()
@@ -3424,7 +3443,7 @@ fn compact_count(count: usize) -> String {
 #[cfg(test)]
 mod alignment_tests {
     use super::*;
-    use gpui_kit::component::Theme;
+    use gpui_kit::component::{Theme, WindowExt as _};
     use gpui_kit::{AppContext, Bounds, ClipboardItem, TestAppContext, VisualTestContext, size};
 
     pub(super) fn fixture(window: &mut Window, cx: &mut Context<ChatView>) -> ChatView {
@@ -3491,8 +3510,10 @@ mod alignment_tests {
             scroller: ChatView::new_scroller(message_views.len(), cx),
             outline: outline::Outline::new(cx),
             message_hover: None,
+            hovered_link: None,
             history,
-            toasts: export::Toasts::default(),
+            #[cfg(test)]
+            last_toast: None,
             clock_24h: true,
             message_views,
             events_task: None,
@@ -4329,12 +4350,13 @@ mod alignment_tests {
         let (draft, notice) = view.read_with(&window_cx, |chat, cx| {
             (
                 chat.input.read(cx).value().to_string(),
-                chat.toasts
-                    .shown
-                    .as_ref()
-                    .map(|toast| toast.text.to_string()),
+                chat.last_toast.as_ref().map(ToString::to_string),
             )
         });
+        assert_eq!(
+            window_cx.update(|window, cx| window.notifications(cx).len()),
+            1
+        );
         assert_eq!(
             draft, "Late edit",
             "an empty composer receives the late edit"
@@ -4352,12 +4374,14 @@ mod alignment_tests {
         let (draft, notice) = view.read_with(&window_cx, |chat, cx| {
             (
                 chat.input.read(cx).value().to_string(),
-                chat.toasts
-                    .shown
-                    .as_ref()
-                    .map(|toast| toast.text.to_string()),
+                chat.last_toast.as_ref().map(ToString::to_string),
             )
         });
+        assert_eq!(
+            window_cx.update(|window, cx| window.notifications(cx).len()),
+            1,
+            "a second toast replaces the previous one rather than stacking"
+        );
         assert_eq!(draft, "Late edit", "an existing draft is never overwritten");
         assert_eq!(
             notice.as_deref(),
@@ -4919,6 +4943,36 @@ mod alignment_tests {
             "card to text {gap:?}"
         );
     }
+
+    #[gpui::test]
+    fn hovering_a_link_shows_and_clears_the_url_preview_pill(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(UiMetrics::default());
+        });
+        let (window, view) =
+            crate::test_support::open_window(cx, Some(size(px(520.), px(600.))), |window, cx| {
+                fixture(window, cx)
+            });
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+
+        draw(&mut window_cx);
+        assert!(window_cx.debug_bounds("hovered-link").is_none());
+
+        window_cx.update(|_, cx| {
+            view.update(cx, |chat, cx| {
+                chat.hover_link(Some("https://example.com/docs".into()), cx)
+            });
+        });
+        draw(&mut window_cx);
+        assert!(window_cx.debug_bounds("hovered-link").is_some());
+
+        window_cx.update(|_, cx| {
+            view.update(cx, |chat, cx| chat.hover_link(None, cx));
+        });
+        draw(&mut window_cx);
+        assert!(window_cx.debug_bounds("hovered-link").is_none());
+    }
 }
 
 #[cfg(test)]
@@ -4939,19 +4993,6 @@ mod tests {
         assert!(super::has_fenced_code("  ~~~\ncode\n~~~"));
         assert!(!super::has_fenced_code("use `inline` code"));
         assert!(!super::has_fenced_code("plain text"));
-    }
-
-    #[test]
-    fn brief_messages_stay_long_enough_to_read() {
-        use super::reading_time;
-        use std::time::Duration;
-
-        assert_eq!(reading_time("Copied"), Duration::from_millis(1_600));
-        assert!(
-            reading_time("Finishing the last request. Try again in a moment.")
-                > Duration::from_secs(3)
-        );
-        assert_eq!(reading_time(&"x".repeat(500)), Duration::from_secs(8));
     }
 
     #[test]

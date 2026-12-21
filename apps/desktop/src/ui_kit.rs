@@ -13,6 +13,7 @@ use gpui_kit::component::{
     button::{Button, ButtonCustomVariant, ButtonGroup, ButtonRounded, ButtonVariants},
     h_flex,
     kbd::Kbd,
+    label::Label,
     v_flex,
 };
 use gpui_kit::{
@@ -192,9 +193,12 @@ pub(crate) fn menu_trigger(
     label: &'static str,
     cx: &App,
 ) -> Button {
+    let id = id.into();
+
     sized_like_icon_button(
-        quiet(Button::new(id), cx)
+        quiet(Button::new(id.clone()), cx)
             .icon(Icon::new(icon))
+            .accessibility_id(id.to_string())
             .accessibility_label(label),
         UiMetrics::read(cx),
     )
@@ -211,8 +215,9 @@ pub(crate) fn icon_button(
         id: id.clone(),
         label,
         shortcut: None,
-        button: Button::new(id)
+        button: Button::new(id.clone())
             .icon(Icon::new(icon))
+            .accessibility_id(id.to_string())
             .accessibility_label(label),
     }
 }
@@ -356,6 +361,7 @@ impl RenderOnce for CopyButton {
                 })
                 .transform(Transformation::scale(size(scale, scale))),
             )
+            .accessibility_id(self.id.to_string())
             .accessibility_label(label)
             .when_some(self.focus, |button, focus| button.track_focus(&focus))
             .on_click(move |_, _, cx| copy(&click_state, text(cx), cx)),
@@ -567,35 +573,6 @@ pub(crate) fn screen_enter(
     screen_enter_from(id, EnterFrom::Below, screen, cx)
 }
 
-/// How long content takes to leave: shorter than its entrance, so dismissal
-/// never lags.
-pub(crate) const LEAVE: Duration = Duration::from_millis(150);
-
-/// Fades `content` out as it sinks a few points, the reverse of
-/// [`screen_enter`]; the caller removes it after [`LEAVE`]. Reduce Motion keeps
-/// only the fade.
-pub(crate) fn leave_below(
-    id: impl Into<ElementId>,
-    content: impl IntoElement,
-    cx: &App,
-) -> AnyElement {
-    let travel = if cx.reduce_motion() {
-        px(0.)
-    } else {
-        SCREEN_TRAVEL
-    };
-
-    div()
-        .relative()
-        .child(content)
-        .with_animation(
-            id,
-            Animation::new(LEAVE).with_easing(ease_out()),
-            move |element, delta| element.opacity(1. - delta).top(travel * delta),
-        )
-        .into_any_element()
-}
-
 /// Where entering content comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EnterFrom {
@@ -790,11 +767,13 @@ pub(crate) fn detail_row(
         .line_height(relative(1.3))
         .child(div().flex_shrink_0().child(label))
         .child(
-            div()
+            Label::new(value)
+                .id(SharedString::from(format!("detail-row-{label}")))
+                .selectable(true)
                 .min_w_0()
                 .text_right()
-                .text_color(cx.theme().muted_foreground)
-                .child(value.into()),
+                .line_height(relative(1.3))
+                .text_color(cx.theme().muted_foreground),
         )
         .into_any_element()
 }

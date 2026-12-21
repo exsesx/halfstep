@@ -3,8 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui_kit::component::{Sizable, button::Button};
-use gpui_kit::{AnyElement, App, prelude::*};
+use gpui_kit::component::{ActiveTheme, Sizable, button::Button, label::Label};
+use gpui_kit::{AnyElement, App, prelude::*, relative};
 
 use crate::{
     appearance::UiMetrics,
@@ -77,6 +77,7 @@ pub(crate) fn about_sections(info: &AboutInfo, cx: &App) -> Vec<AnyElement> {
             .outline()
             .with_size(metrics.control_size())
             .label(label)
+            .accessibility_id(id)
             .on_click(move |_, _, cx| open(cx, &path))
             .into_any_element()
     };
@@ -108,7 +109,12 @@ pub(crate) fn about_sections(info: &AboutInfo, cx: &App) -> Vec<AnyElement> {
             "Halfstep",
             [setting_row(
                 "Version",
-                info.version.clone(),
+                Label::new(info.version.clone())
+                    .id("about-version")
+                    .selectable(true)
+                    .text_xs()
+                    .line_height(relative(1.4))
+                    .text_color(cx.theme().muted_foreground),
                 Some(copy_text_button("copy-version", info.report.clone()).into_any_element()),
                 cx,
             )

@@ -157,11 +157,11 @@ impl ChatView {
             _events: events,
         });
         if let Some(engine) = self.engine.clone() {
-            cx.spawn(async move |view, cx| {
+            cx.spawn_in(window, async move |view, cx| {
                 let Err(error) = engine.hold_pending(session, message).await else {
                     return;
                 };
-                let _ = view.update(cx, |this, cx| {
+                let _ = view.update_in(cx, |this, window, cx| {
                     if this
                         .queued_edit
                         .as_ref()
@@ -170,9 +170,11 @@ impl ChatView {
                         this.queued_edit = None;
                     }
                     match error {
-                        ChatError::AlreadySent => {
-                            this.show_notice("Already sent; it can no longer be edited.", cx)
-                        }
+                        ChatError::AlreadySent => this.show_notice(
+                            "Already sent; it can no longer be edited.",
+                            window,
+                            cx,
+                        ),
                         error => this.error = Some(error.to_string()),
                     }
                     cx.notify();
@@ -296,7 +298,7 @@ impl ChatView {
     ) {
         if self.has_draft(cx) {
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-            self.show_notice(copied, cx);
+            self.show_notice(copied, window, cx);
         } else {
             let parts = split_message(text);
             let typed = parts.typed.to_owned();
@@ -304,7 +306,7 @@ impl ChatView {
                 .extend(parts.attachments.iter().map(PendingText::restored));
             self.input
                 .update(cx, |input, cx| input.set_value(typed, window, cx));
-            self.show_notice(in_composer, cx);
+            self.show_notice(in_composer, window, cx);
         }
         cx.notify();
     }
@@ -380,6 +382,7 @@ impl ChatView {
                                         .with_size(metrics.control_size())
                                         .appearance(false)
                                         .bordered(false)
+                                        .accessibility_id("pending.edit")
                                         .aria_label("Edit queued message"),
                                 )
                                 .child(self.render_key_hint(
@@ -442,12 +445,13 @@ impl ChatView {
                                 )
                                 .h(ui_kit::icon_button_size(metrics))
                                 .label("Steer")
+                                .accessibility_id(format!("pending.steer-{index}"))
                                 .accessibility_label(
                                     "Steer now: stop the current reply and answer this message",
                                 )
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.steer_now(id, cx)),
-                                ),
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| this.steer_now(id, window, cx),
+                                )),
                             )
                             .flex_none(),
                         )
@@ -473,6 +477,7 @@ impl ChatView {
                                 metrics,
                             )
                             .size(ui_kit::icon_button_size(metrics))
+                            .accessibility_id(format!("pending.more-{index}"))
                             .accessibility_label("More actions for queued message")
                             .dropdown_menu_with_anchor(
                                 gpui_kit::Anchor::BottomRight,

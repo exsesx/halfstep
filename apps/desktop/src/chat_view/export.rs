@@ -3,7 +3,8 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::{AppContext as _, ClipboardItem, Context, SharedString, Window};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, WindowExt, notification::Notification};
+use gpui_kit::{AppContext as _, ClipboardItem, Context, SharedString, Styled, Window, assets};
 use halfstep_core::{Role, SessionSnapshot, split_message};
 
 use super::{ChatView, in_transcript, timestamps};
@@ -154,9 +155,9 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.export(format, window, cx, move |this, text, _, cx| {
+        self.export(format, window, cx, move |this, text, window, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            this.show_toast("Copied", ToastKind::Done, cx);
+            this.show_toast("Copied", ToastKind::Done, window, cx);
         });
     }
 
@@ -188,13 +189,13 @@ impl ChatView {
                 let Ok(Ok(Some(path))) = picked else {
                     return;
                 };
-                this.export(format, window, cx, move |_, text, _, cx| {
-                    cx.spawn(async move |view, cx| {
+                this.export(format, window, cx, move |_, text, window, cx| {
+                    cx.spawn_in(window, async move |view, cx| {
                         let written = cx
                             .background_spawn(async move { write_replacing(&path, &text) })
                             .await;
-                        let _ = view.update(cx, |this, cx| match written {
-                            Ok(()) => this.show_toast("Saved", ToastKind::Done, cx),
+                        let _ = view.update_in(cx, |this, window, cx| match written {
+                            Ok(()) => this.show_toast("Saved", ToastKind::Done, window, cx),
                             Err(error) => {
                                 this.error = Some(format!("Could not save the export: {error}."));
                                 cx.notify();
@@ -216,69 +217,38 @@ pub(super) enum ToastKind {
     Info,
 }
 
-/// A brief message at the bottom left, such as "Copied".
-#[derive(Clone)]
-pub(super) struct Toast {
-    pub text: SharedString,
-    pub kind: ToastKind,
-    /// Counts toasts, so each one's entrance plays and only the latest hides.
-    pub key: usize,
-    /// Set while it animates out, just before it is removed.
-    pub leaving: bool,
-}
-
-/// The toast shown, if any, and the task that hides it.
-#[derive(Default)]
-pub(super) struct Toasts {
-    pub shown: Option<Toast>,
-    pub task: Option<gpui_kit::Task<()>>,
-}
+/// Keys Halfstep's transient toast notification, so a new toast replaces the
+/// previous one instead of stacking.
+struct ChatToast;
 
 impl ChatView {
-    /// Shows `text` at the bottom left for as long as it takes to read, then lets
-    /// it sink away.
+    /// Shows `text` as a non-closable Kit notification that autohides.
     pub(super) fn show_toast(
         &mut self,
         text: impl Into<SharedString>,
         kind: ToastKind,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let text = text.into();
-        let key = self.toasts.shown.as_ref().map_or(0, |toast| toast.key + 1);
-        let shown_for = super::reading_time(&text);
-        self.toasts.shown = Some(Toast {
-            text,
-            kind,
-            key,
-            leaving: false,
-        });
-        self.toasts.task = Some(cx.spawn(async move |view, cx| {
-            let latest = |this: &ChatView| {
-                this.toasts
-                    .shown
-                    .as_ref()
-                    .is_some_and(|toast| toast.key == key)
-            };
+        #[cfg(test)]
+        {
+            self.last_toast = Some(text.clone());
+        }
 
-            cx.background_executor().timer(shown_for).await;
-            let _ = view.update(cx, |this, cx| {
-                if latest(this) {
-                    if let Some(toast) = this.toasts.shown.as_mut() {
-                        toast.leaving = true;
-                    }
-                    cx.notify();
-                }
-            });
+        let mut notification = Notification::new()
+            .id::<ChatToast>()
+            .message(text)
+            .closable(false);
+        if kind == ToastKind::Done {
+            notification = notification.icon(
+                Icon::new(assets::IconName::Check)
+                    .xsmall()
+                    .text_color(cx.theme().muted_foreground),
+            );
+        }
 
-            cx.background_executor().timer(crate::ui_kit::LEAVE).await;
-            let _ = view.update(cx, |this, cx| {
-                if latest(this) {
-                    this.toasts.shown = None;
-                    cx.notify();
-                }
-            });
-        }));
-        cx.notify();
+        window.push_notification(notification, cx);
     }
 }
 

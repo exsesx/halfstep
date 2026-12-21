@@ -637,6 +637,7 @@ impl Render for ImagePreview {
                                             .ghost()
                                             .with_size(metrics.control_size())
                                             .icon(assets::IconName::ChevronLeft)
+                                            .accessibility_id("preview.prev-page")
                                             .accessibility_label("Previous page")
                                             .disabled(requested <= 1)
                                             .on_click(
@@ -659,6 +660,7 @@ impl Render for ImagePreview {
                                             .ghost()
                                             .with_size(metrics.control_size())
                                             .icon(assets::IconName::ChevronRight)
+                                            .accessibility_id("preview.next-page")
                                             .accessibility_label("Next page")
                                             .disabled(requested >= count)
                                             .on_click(
@@ -691,6 +693,7 @@ impl Render for ImagePreview {
                                         Button::new("preview-zoom-out")
                                             .debug_selector(|| "preview-zoom-out".to_owned())
                                             .icon(assets::IconName::Minus)
+                                            .accessibility_id("preview.zoom-out")
                                             .accessibility_label("Zoom out")
                                             .disabled(self.viewport.zoom <= 1.)
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -701,6 +704,7 @@ impl Render for ImagePreview {
                                         Button::new("preview-zoom-in")
                                             .debug_selector(|| "preview-zoom-in".to_owned())
                                             .icon(assets::IconName::Plus)
+                                            .accessibility_id("preview.zoom-in")
                                             .accessibility_label("Zoom in")
                                             .disabled(self.viewport.zoom >= MAX_ZOOM)
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -711,6 +715,7 @@ impl Render for ImagePreview {
                                         Button::new("preview-fit")
                                             .debug_selector(|| "preview-fit".to_owned())
                                             .icon(assets::IconName::Minimize)
+                                            .accessibility_id("preview.fit")
                                             .accessibility_label("Fit in preview")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.viewport.fit();
@@ -747,6 +752,7 @@ impl Render for ImagePreview {
                                     .ghost()
                                     .with_size(metrics.control_size())
                                     .icon(assets::IconName::Close)
+                                    .accessibility_id("preview.close")
                                     .accessibility_label("Close preview")
                                     .on_click(|_, window, cx| window.close_dialog(cx)),
                             )),

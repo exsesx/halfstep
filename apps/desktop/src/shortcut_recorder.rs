@@ -340,6 +340,7 @@ impl Render for ShortcutRecorder {
             .w_full()
             .track_focus(&self.focus_handle)
             .selected(recording)
+            .accessibility_id(self.field_id)
             .accessibility_label(label)
             .child(content)
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {

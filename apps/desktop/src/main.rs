@@ -601,7 +601,7 @@ impl Halfstep {
         let display_id = halfstep_macos::display_under_pointer();
         let started = self
             .chat
-            .update(cx, |chat, cx| chat.ask_about_screen(display_id, cx));
+            .update(cx, |chat, cx| chat.ask_about_screen(display_id, window, cx));
 
         if !started {
             self.show_capture_problem(window, cx);
@@ -1488,6 +1488,7 @@ fn collapsed_pill(open: Button, cx: &App) -> gpui_kit::Div {
                         .focus_ring(false)
                         .small()
                         .size_full()
+                        .accessibility_id("pill.open")
                         .accessibility_label("Open Halfstep")
                         .child(
                             Icon::default()

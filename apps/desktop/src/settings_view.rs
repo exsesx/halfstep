@@ -421,6 +421,7 @@ impl SettingsView {
     ) -> Switch {
         Switch::new(id)
             .with_size(UiMetrics::read(cx).control_size())
+            .accessibility_id(id)
             .accessibility_label(label)
             .checked(checked)
             .on_click(cx.listener(move |this, enabled: &bool, _, cx| {
@@ -496,6 +497,7 @@ impl SettingsView {
                         Slider::new(&self.opacity_slider)
                             .w_full()
                             .disabled(self.opaque_window)
+                            .accessibility_id("settings.opacity")
                             .accessibility_label("Window opacity, percent"),
                     ),
             )
@@ -537,6 +539,7 @@ impl SettingsView {
             .outline()
             .with_size(metrics.control_size())
             .label("Quit")
+            .accessibility_id("settings.quit")
             .accessibility_label("Quit Halfstep")
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::Quit)));
 
@@ -734,6 +737,7 @@ impl SettingsView {
                     Textarea::new(&self.instructions_input)
                         .with_size(metrics.control_size())
                         .bordered(false)
+                        .accessibility_id("settings.instructions")
                         .aria_label("Instructions"),
                     instructions_ring,
                     cx,
@@ -816,6 +820,7 @@ impl SettingsView {
                 .outline()
                 .with_size(metrics.control_size())
                 .icon(icon)
+                .accessibility_id(id)
                 .accessibility_label(label)
                 .disabled(stepped_compact_at(current, delta) == current)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

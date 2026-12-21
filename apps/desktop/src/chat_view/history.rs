@@ -149,7 +149,8 @@ impl ChatView {
                 .child(
                     Input::new(&input)
                         .with_size(metrics.control_size())
-                        .focus_bordered(ring),
+                        .focus_bordered(ring)
+                        .accessibility_id("history.rename"),
                 )
                 .footer(
                     DialogFooter::new()
@@ -263,6 +264,7 @@ impl ChatView {
         let mut command = Command::new(&self.history.search)
             .searchable(false)
             .bordered(false)
+            .accessibility_id("history.list")
             .max_h(gpui_kit::relative(1.))
             .flex_1()
             .min_h_0()
@@ -440,6 +442,7 @@ impl ChatView {
                                 Icon::new(assets::IconName::Search)
                                     .text_color(cx.theme().muted_foreground),
                             )
+                            .accessibility_id("history.search")
                             .aria_label("Search conversations"),
                     ),
             )
