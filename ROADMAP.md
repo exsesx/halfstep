@@ -29,7 +29,7 @@ plan, not a promise. Items move between releases, and some will be dropped.
 - Privacy: site icons only for cited sources, no earlier copies kept when you edit
   a queued message or chat context, and signing out removes the saved account.
 - Reliability fixes from the 0.1 review.
-- 0.2.1: an option to hide the menu bar item, for a cleaner menu bar when you open
+- 0.2.1: an option to hide the menu bar item for a cleaner menu bar when you open
   Halfstep by shortcut, and a Quit button in Settings.
 - 0.2.2: the Ask about screen shortcut attaches the screenshot to the draft and
   sends nothing, so you can add several and write your own question.
@@ -38,12 +38,16 @@ plan, not a promise. Items move between releases, and some will be dropped.
 - 0.2.4: fixes from a review of the whole app. Search in Conversations filters the
   list, an edited queued message is kept when you leave it, PDF previews are sharp,
   a declined sign-in ends at once, and a file too large for the model says so.
+- 0.2.5: Gemini API key support, including model discovery, thinking levels, PDFs,
+  and web search.
+- 0.2.6: architecture decision records, inline comment ratchet, and `mise run start`.
+- 0.2.7: link URL previews on hover, stable accessibility identifiers, selectable
+  metadata labels, and native toast notifications via GPUI Kit 1.1.
 
 ## 0.3 (next)
 
-- Zero data retention on OpenRouter, and clear guidance for OpenAI and Anthropic
-  accounts that have a retention agreement.
-- Keep focus in your active app while sending a quick prompt.
+- Zero data retention on OpenRouter, and clear guidance for OpenAI, Anthropic, and
+  Gemini accounts that have a retention agreement.
 - Inline charts and boxes in replies.
 - Conversation actions (rename, regenerate title, delete) reachable without a
   right-click.

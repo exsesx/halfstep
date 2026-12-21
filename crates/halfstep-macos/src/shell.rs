@@ -100,7 +100,7 @@ pub enum MenuBarAction {
     Hide,
     /// Toggle the panel after the registered global shortcut is pressed.
     ToggleWindow,
-    /// Capture the screen and ask about it after the ask-about-screen shortcut is pressed.
+    /// Attach a screenshot of the display under the pointer after the ask-about-screen shortcut is pressed.
     AskAboutScreen,
     /// Refresh rendering after macOS accessibility display preferences change.
     AccessibilityChanged,

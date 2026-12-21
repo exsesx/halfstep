@@ -1105,15 +1105,10 @@ mod tests {
     fn signed_identity_requires_signature_issuer_audience_expiry_and_nonce() {
         use openidconnect::{
             PrivateSigningKey,
-            core::{CoreIdTokenClaims, CoreJwsSigningAlgorithm, CoreRsaPrivateSigningKey},
+            core::{CoreIdTokenClaims, CoreJwsSigningAlgorithm},
         };
 
-        // This public fixture was generated only for tests and authorizes no real account.
-        let key = CoreRsaPrivateSigningKey::from_pem(
-            include_str!("../tests/fixtures/id-token-test-only.pem"),
-            None,
-        )
-        .unwrap();
+        let key = test_key();
         let claims = serde_json::json!({
             "iss": ISSUER, "aud": ["test-client"], "sub": "test-subject",
             "exp": now() + 3600, "iat": now(), "nonce": "test-nonce", "email": "test@example.invalid"
@@ -1123,7 +1118,7 @@ mod tests {
 
             CoreIdToken::new(
                 claims,
-                &key,
+                key,
                 CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
                 None,
                 None,
@@ -1243,12 +1238,18 @@ mod tests {
         assert!(!second_query.contains_key("prompt"));
     }
 
-    fn test_key() -> openidconnect::core::CoreRsaPrivateSigningKey {
-        openidconnect::core::CoreRsaPrivateSigningKey::from_pem(
-            include_str!("../tests/fixtures/id-token-test-only.pem"),
-            None,
-        )
-        .unwrap()
+    fn test_key() -> &'static openidconnect::core::CoreRsaPrivateSigningKey {
+        use rsa::pkcs1::{EncodeRsaPrivateKey as _, LineEnding};
+        use std::sync::OnceLock;
+
+        static KEY: OnceLock<openidconnect::core::CoreRsaPrivateSigningKey> = OnceLock::new();
+
+        KEY.get_or_init(|| {
+            let private = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+            let pem = private.to_pkcs1_pem(LineEnding::LF).unwrap();
+
+            openidconnect::core::CoreRsaPrivateSigningKey::from_pem(&pem, None).unwrap()
+        })
     }
 
     fn renewed_identity(subject: &str) -> String {
@@ -1262,7 +1263,7 @@ mod tests {
 
         CoreIdToken::new(
             claims,
-            &test_key(),
+            test_key(),
             CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
             None,
             None,
@@ -1541,7 +1542,7 @@ mod tests {
         .unwrap();
         let id_token = CoreIdToken::new(
             claims,
-            &test_key(),
+            test_key(),
             CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
             None,
             None,

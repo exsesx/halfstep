@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   CARGO_TERM_COLOR: never
@@ -25,7 +25,7 @@ jobs:
     # Xcode 26's actool crashes compiling the Icon Composer .icon on a macOS 15 host,
     # so packaging needs a macOS 26 image, whose default Xcode is 26.
     runs-on: macos-26
-    timeout-minutes: 120
+    timeout-minutes: 60
 
     steps:
       - name: Check out source and release tags
@@ -33,7 +33,7 @@ jobs:
         # Pull requests test the branch tip: the default merge commit message is not a
         # Conventional Commit, and the changelog step rejects it.
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -80,7 +80,7 @@ jobs:
       - name: Validate developer tasks
         run: mise tasks validate
 
-      - name: Check formatting, Clippy, tests, and docs
+      - name: Check formatting, comments, Clippy, tests, and docs
         run: mise run check
 
       - name: Build the development app bundle
@@ -101,7 +101,7 @@ jobs:
           fi
 
       - name: Upload development build and release notes
-        if: steps.packaging.outputs.package == 'true'
+        if: steps.packaging.outputs.package == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: halfstep-macos-arm64-${{ github.sha }}
@@ -115,7 +115,7 @@ jobs:
     name: Check minimum macOS (Apple Silicon)
     if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 60
 
     steps:
       - name: Check out source
@@ -134,5 +134,5 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Check formatting, Clippy, tests, and docs
+      - name: Check formatting, comments, Clippy, tests, and docs
         run: mise run check

@@ -1,5 +1,5 @@
 {
-  "max_total": 346,
+  "max_total": 345,
   "files": {
     "apps/desktop/src/appearance.rs": 6,
     "apps/desktop/src/chat_view.rs": 85,
@@ -44,7 +44,6 @@
     "crates/halfstep-macos/src/screen_capture.rs": 2,
     "crates/halfstep-macos/src/shell.rs": 1,
     "crates/halfstep-providers/src/connections.rs": 3,
-    "crates/halfstep-providers/src/oauth.rs": 1,
     "crates/halfstep-providers/src/reasoning.rs": 1,
     "crates/halfstep-providers/src/responses.rs": 1,
     "crates/halfstep-providers/src/rig_backend.rs": 3,

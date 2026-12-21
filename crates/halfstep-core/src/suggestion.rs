@@ -427,7 +427,8 @@ mod tests {
         let mut session = conversation(&[("intro", "Hi Alex, I'm Sam.")]);
         let instructions_only = next_message_request(&session, "Never use em dashes.").unwrap();
 
-        session.chat_context = Some("  I am Sam, migrating a Go service to Postgres 17.\n".to_owned());
+        session.chat_context =
+            Some("  I am Sam, migrating a Go service to Postgres 17.\n".to_owned());
         let both = next_message_request(&session, "Never use em dashes.").unwrap();
         let context_only = next_message_request(&session, "").unwrap();
 
@@ -454,11 +455,7 @@ mod tests {
             "instructions come before chat context, as in a reply"
         );
         assert_eq!(both.messages.len(), 2);
-        assert!(
-            !both.messages[1]
-                .content
-                .contains("migrating a Go service")
-        );
+        assert!(!both.messages[1].content.contains("migrating a Go service"));
     }
 
     #[test]

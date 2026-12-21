@@ -83,8 +83,8 @@
 //!   `Backend` as `RequestPurpose::Title`.
 //!
 //! Tests run the real Rig encoders, a local mock HTTP server for the Responses adapter,
-//! OAuth callbacks, and signed test ID tokens (the key in `tests/fixtures` authorizes
-//! nothing). They use a memory credential vault and never read real credentials or
+//! OAuth callbacks, and signed test ID tokens (using an ephemeral in-memory key). They use
+//! a memory credential vault and never read real credentials or
 //! make live inference calls, so sign-in, token rotation, revocation, and API-key
 //! inference are checked by hand.
 

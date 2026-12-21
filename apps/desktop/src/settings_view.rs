@@ -521,13 +521,6 @@ impl SettingsView {
             |settings, enabled| settings.hide_from_screen_sharing = enabled,
             cx,
         );
-        let standard_pointer = self.switch(
-            "standard-pointer",
-            "Keep the standard pointer",
-            self.settings.standard_pointer,
-            |settings, enabled| settings.standard_pointer = enabled,
-            cx,
-        );
         let hide_from_menu_bar = self.switch(
             "hide-from-menu-bar",
             "Hide from the menu bar",
@@ -571,35 +564,29 @@ impl SettingsView {
                 cx,
             ),
             settings_section(
-                "Privacy",
-                [
-                    screen_sharing_setting(hide_from_screen_sharing, cx),
-                    setting_row(
-                        "Keep the standard pointer",
-                        "The pointer stays an arrow over Halfstep instead of a hand, text or drag cursor, to avoid cursor shape changes during screen shares and recordings.",
-                        Some(standard_pointer.into_any_element()),
-                        cx,
-                    )
-                    .into_any_element(),
-                    setting_row(
-                        "Hide from the menu bar",
-                        "Removes Halfstep's menu bar icon. Open Halfstep with a global shortcut or by launching it again, and quit it below.",
-                        Some(hide_from_menu_bar.into_any_element()),
-                        cx,
-                    )
-                    .into_any_element(),
-                ],
+                "Screen sharing",
+                [screen_sharing_setting(hide_from_screen_sharing, cx)],
                 cx,
             ),
             settings_section(
                 "App",
-                [setting_row(
-                    "Quit Halfstep",
-                    "Closes Halfstep. Conversations are saved first.",
-                    Some(quit.into_any_element()),
-                    cx,
-                )
-                .debug_selector(|| "quit-row".to_owned())],
+                [
+                    setting_row(
+                        "Hide from the menu bar",
+                        "Hide the menu bar icon if you prefer opening Halfstep with a global shortcut or by launching it again. Quit it below.",
+                        Some(hide_from_menu_bar.into_any_element()),
+                        cx,
+                    )
+                    .into_any_element(),
+                    setting_row(
+                        "Quit Halfstep",
+                        "Closes Halfstep. Conversations are saved first.",
+                        Some(quit.into_any_element()),
+                        cx,
+                    )
+                    .debug_selector(|| "quit-row".to_owned())
+                    .into_any_element(),
+                ],
                 cx,
             ),
         ]
@@ -777,7 +764,7 @@ impl SettingsView {
                     .child(self.shortcut_recorder.clone()),
                     setting_row(
                         "Ask about screen",
-                        "Optional. From any app, sends a screenshot of the display under the pointer and shows the answer.",
+                        "Optional. From any app, attaches a screenshot of the display under the pointer to the draft without sending.",
                         None,
                         cx,
                     )
@@ -846,14 +833,34 @@ impl SettingsView {
             )
             .child(compact_at_higher);
 
-        vec![settings_section(
-            "Context",
-            [compaction_setting(
-                compact_at_control.into_any_element(),
-                cx,
-            )],
+        let standard_pointer = self.switch(
+            "standard-pointer",
+            "Keep the standard pointer",
+            self.settings.standard_pointer,
+            |settings, enabled| settings.standard_pointer = enabled,
             cx,
-        )]
+        );
+
+        vec![
+            settings_section(
+                "Context",
+                [compaction_setting(
+                    compact_at_control.into_any_element(),
+                    cx,
+                )],
+                cx,
+            ),
+            settings_section(
+                "Pointer",
+                [setting_row(
+                    "Keep the standard pointer",
+                    "Keep the arrow cursor over Halfstep to avoid cursor shape changes during screen shares and recordings.",
+                    Some(standard_pointer.into_any_element()),
+                    cx,
+                )],
+                cx,
+            ),
+        ]
     }
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1032,7 +1039,7 @@ fn compaction_setting(threshold: AnyElement, cx: &App) -> AnyElement {
 fn screen_sharing_setting(switch: impl IntoElement, cx: &App) -> AnyElement {
     setting_row(
         "Hide from screen sharing",
-        "Keeps Halfstep out of screen shares, recordings and screenshots. Turn off to take a screenshot of it. Some apps may still capture it.",
+        "Keep personal chats out of screen shares, demos, and recordings. Turn off to take a screenshot of Halfstep. Best effort; some capture apps still include it.",
         Some(
             h_flex()
                 .debug_selector(|| "screen-sharing-switch".to_owned())

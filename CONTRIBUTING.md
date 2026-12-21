@@ -17,10 +17,12 @@ The first Cargo command installs the stable Rust toolchain if needed. Changelog 
 | `mise run start` | Start the desktop app in development mode. |
 | `mise run fmt` | Format all Rust code with rustfmt defaults. |
 | `mise run fmt-check` | Check formatting without modifying files. |
+| `mise run comments` | Enforce the inline comment policy and ratchet ([ADR 0006](docs/adr/0006-comment-policy-and-ratchet.md)). |
+| `mise run comments-ratchet` | Tighten `.comment-ratchet.json` after removing legacy inline comments. |
 | `mise run clippy` | Lint all workspace targets and features, treating warnings as errors. |
 | `mise run test` | Run workspace tests and doc tests. |
 | `mise run doc` | Build workspace docs and reject documentation warnings. |
-| `mise run check` | Run formatting, Clippy, tests, and docs sequentially, matching CI. |
+| `mise run check` | Run formatting, comment checks, Clippy, tests, and docs sequentially, matching CI. |
 | `mise run build` | Build the optimized desktop executable. |
 | `mise run package` | Build `dist/Halfstep.app` and `dist/Halfstep-macos-arm64.zip`. |
 | `mise run install` | Package, then replace `/Applications/Halfstep.app`. Quits a running Halfstep first and reopens it afterward. |
@@ -33,7 +35,7 @@ The optional audit tool can be installed with `cargo install cargo-audit --locke
 
 ## Commits and changelog
 
-Use [Conventional Commits](https://www.conventionalcommits.org/), such as `feat(capture): add window selection`, `fix(macos): handle cancelled permission requests`, or `docs: explain local setup`. Common types are `feat`, `fix`, `perf`, `docs`, `refactor`, `test`, `build`, `ci`, `chore`, `style`, and `revert`. Mark breaking changes with `!` or a `BREAKING CHANGE:` footer.
+Use [Conventional Commits](https://www.conventionalcommits.org/), such as `feat(capture): scale display previews`, `fix(macos): handle cancelled permission requests`, or `docs: explain local setup`. Common types are `feat`, `fix`, `perf`, `docs`, `refactor`, `test`, `build`, `ci`, `chore`, `style`, and `revert`. Mark breaking changes with `!` or a `BREAKING CHANGE:` footer.
 
 ```sh
 mise run changelog

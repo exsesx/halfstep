@@ -15,8 +15,7 @@ use super::{ChatView, Screen, history};
 use crate::appearance::UiMetrics;
 
 // Kit draws a placeholder without wrapping, so it breaks its own lines.
-const PLACEHOLDER: &str =
-    "For example: I'm migrating a Go service from Postgres 15 to 17.\nFlag breaking changes and skip basics.";
+const PLACEHOLDER: &str = "For example: I'm migrating a Go service from Postgres 15 to 17.\nFlag breaking changes and skip basics.";
 
 /// The chat context field, loaded from the conversation when the Context screen
 /// opens and saved when it loses focus.

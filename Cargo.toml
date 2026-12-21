@@ -12,6 +12,7 @@ version = "0.2.7"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
+repository = "https://github.com/exsesx/halfstep"
 publish = false
 
 [workspace.dependencies]

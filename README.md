@@ -2,20 +2,18 @@
 
 A small, summoned chat companion for macOS, built in Rust with GPUI Kit.
 
-**Status: early development build.** Halfstep combines a graphite native shell with
-durable local conversations and explicit provider connections. ChatGPT sign-in is
-the default; OpenAI, Anthropic, and OpenRouter API keys are alternatives. Provider
-contracts are tested offline. ChatGPT sign-in, text inference, and a synthetic
-image with a follow-up have passed live checks; API-key providers still need live
-verification with explicitly supplied credentials.
+**Status: early development.** Halfstep combines a native macOS shell with durable
+local conversations and explicit provider connections. ChatGPT sign-in is the
+default; OpenAI, Anthropic, Gemini, and OpenRouter API keys are supported as
+explicit alternatives. Provider wire contracts are tested offline; API-key
+connections still rely on manual end-to-end verification with your own credentials.
 
 ## Why Halfstep
 
-Halfstep started after using floating AI overlays that answered one question at
-a time. They were handy for a quick
-question, but it was not a harness around the model: every request was fire and
-forget, with no thread memory and no awareness of what came before. The forgetting
-was the worst part.
+Halfstep started after using floating AI overlays that answered one question at a
+time. They were handy for a quick lookup, but they were not a harness around the
+model: every request was fire and forget, with no thread memory and no awareness of
+what came before. The forgetting was the worst part.
 
 Halfstep is built the other way around. Every conversation is a thread that
 remembers. History stays on your Mac, long chats are summarized instead of
@@ -25,21 +23,25 @@ reply, and you can pick any conversation back up later.
 ## Run
 
 Development currently targets Apple Silicon with macOS 15 or later. Install Xcode
-with its command-line tools and Rust through rustup. The repository uses the stable Rust
-toolchain and resolves dependencies through `Cargo.lock`.
+with its command-line tools and Rust 1.99 or later through rustup. The repository uses
+the stable Rust toolchain and resolves dependencies through `Cargo.lock`.
 
 ```sh
 cargo run --locked -p halfstep
 ```
 
+Running from `cargo run` launches without an `.app` bundle `Info.plist`, so macOS
+Screen Recording, Microphone, and Speech Recognition prompts behave best when
+packaged with `mise run package`.
+
 Use **Collapse** to keep a small draggable overlay on screen. Click the overlay to
 reopen the conversation. Halfstep has no Dock icon or application menu; its menu bar
 item opens the panel, Settings, and Quit. A global toggle shortcut can be configured
-and is unset by default. **Hide from the menu bar**, off by default, removes that item;
+and is unset by default. **Hide from the menu bar**, off by default, removes that icon for a cleaner menu bar;
 open Halfstep with a shortcut or by launching it again, and quit from Settings >
 General.
 
-Settings has General, Chat, Shortcuts, Providers and Advanced tabs. They cover
+Settings has General, Chat, Shortcuts, Providers, Advanced and About tabs. They cover
 appearance, density, 50–100% window opacity, which key sends, key labels, standing
 instructions sent with every reply, web search, the global shortcuts, and when long
 conversations are summarized. Preferences save in
@@ -48,8 +50,10 @@ conversations are summarized. Preferences save in
 The panel uses native Liquid Glass on macOS 26 and later, with native vibrancy on
 older supported versions. The material follows the selected appearance and respects
 Reduce Transparency and Increase Contrast. **Hide from screen sharing**, on by
-default, asks macOS to leave Halfstep's windows out of screen sharing and other apps'
-screenshots; this is best effort.
+default, asks macOS to keep Halfstep's windows out of screen shares, demos, and
+recordings so personal chats do not appear on shared screens. This is best effort:
+other screen-capture apps can ignore macOS window-sharing exclusion, so Halfstep
+cannot guarantee its windows stay out of third-party recordings.
 
 Open **Settings > Providers**, connect the provider you want, load its models, and
 select one before sending. API credentials stay in macOS Keychain. Nothing silently
@@ -67,13 +71,13 @@ modes preserve the actual conversation rather than starting unrelated prompts.
 Images attach by drop, paste or Finder copy, PDFs up to 20 MB and 100 pages go to
 every provider, and a long paste or text file becomes a card sent with the message.
 The microphone button dictates into the composer with on-device speech recognition.
-**Web search**, off by default, lets replies use the provider's own search and page
+**Search the web**, off by default, lets replies use the provider's own search and page
 reading, with sources shown as citations.
 
 **Suggest my next message**, off by default in Settings, shows a guess at your
 next message in the empty composer after each reply; Tab fills it in without
-sending. It uses the fast model on the chat model's connection (Claude Haiku 5.5 or
-GPT-6 Luna) unless you choose the chat model itself.
+sending. It uses the fast model on the chat model's connection (Claude Haiku 5.5,
+GPT-6 Luna, or Gemini Flash-Lite) unless you choose the chat model itself.
 
 Markdown code blocks have Copy and wrap/unwrap controls, and Mermaid diagrams draw in
 the panel. History, Markdown or JSON export, deletion, and a context inspector are
@@ -102,7 +106,7 @@ mise run package
 mise run changelog
 ```
 
-`check` runs formatting checks, Clippy, tests, and documentation checks.
+`check` runs formatting checks, comment policy checks, Clippy, tests, and documentation checks.
 `package` creates a development bundle at `dist/Halfstep.app` and
 `dist/Halfstep-macos-arm64.zip`. It signs with `HALFSTEP_CODESIGN_IDENTITY`, or with
 the keychain's only Apple Development identity, so Keychain and Screen Recording keep
@@ -119,14 +123,12 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for all tasks and the release workflow.
 ## Current scope
 
 - **Continue with ChatGPT** uses OpenAI's documented public sign-in flow.
-- OpenAI, Anthropic, and OpenRouter use Rig 0.46.0 with explicit API credentials.
+- OpenAI, Anthropic, Gemini, and OpenRouter use Rig 0.46.0 with explicit API credentials.
 - A Rust session actor and SQLite own accepted input, queue, and history.
 - Explicit screenshots attach to the next message with preview and removal before Send.
 - Dictation is the only audio input. System audio, ambient sensing, recall of
   summarized messages, and distribution updates are not implemented. See the
   [roadmap](ROADMAP.md) for what is planned.
-
-Other screen-capture apps can ignore macOS window-sharing exclusion, so Halfstep cannot guarantee its windows stay out of third-party recordings.
 
 See [privacy and data handling](PRIVACY.md) for what is stored locally and what
 leaves the Mac. Architecture is documented in each crate's rustdoc: run

@@ -97,7 +97,7 @@ pub(crate) struct Settings {
     pub composer_mode: ComposerMode,
     pub opacity: u8,
     pub toggle_shortcut: Option<String>,
-    /// Global shortcut that captures the screen and sends it with a generic prompt.
+    /// Global shortcut that captures the display under the pointer and attaches it to the draft.
     pub ask_screen_shortcut: Option<String>,
     pub model_selection: Option<ModelSelection>,
     /// Starred models offered by the composer's model menu.
@@ -127,7 +127,8 @@ pub(crate) struct Settings {
     /// to leave them out. On by default; best effort only.
     pub hide_from_screen_sharing: bool,
     /// Whether the pointer stays the standard arrow over Halfstep, never a hand,
-    /// text or drag cursor, to avoid cursor shape changes during screen shares and recordings.
+    /// text or drag cursor, to avoid cursor shape changes during screen shares
+    /// and recordings.
     pub standard_pointer: bool,
     /// Whether Halfstep's menu bar item is hidden. Off by default; the panel,
     /// global shortcuts and relaunching still open Halfstep, and Settings can quit it.

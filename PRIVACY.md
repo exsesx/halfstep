@@ -104,14 +104,16 @@ Replies ask the provider to cache the conversation so the next reply can reuse i
 Anthropic requests carry a 5-minute cache marker. OpenRouter requests carry an
 ephemeral cache marker except for model IDs starting with `openai/`, `deepseek/`,
 `x-ai/`, or `groq/`, whose upstreams cache automatically. OpenAI API requests carry
-the conversation's random ID as `prompt_cache_key`. Cache retention follows the
-provider's policy. Summaries, suggestions and titles do not request caching,
-but an upstream may still cache automatically.
+the conversation's random ID as `prompt_cache_key`, while ChatGPT and Gemini cache
+implicitly without extra request fields. Cache retention follows the provider's
+policy. Summaries, suggestions and titles do not request caching, but an upstream
+may still cache automatically.
 
-ChatGPT requests use `store: false`. This is a request setting, not a promise about
-all provider-side logging or retention. Provider terms and account controls still
-apply. OpenAI API, Anthropic, and OpenRouter credentials use their own billing and
-data policies, separately from a ChatGPT plan.
+ChatGPT, OpenAI API, and Gemini Interactions API requests use `store: false`. This
+is a request setting, not a promise about all provider-side logging or retention.
+Provider terms and account controls still apply. OpenAI API, Anthropic, Gemini, and
+OpenRouter credentials use their own billing and data policies, separately from a
+ChatGPT plan.
 
 Screen capture is an explicit one-shot action. It excludes Halfstep from its own
 capture and encodes a JPEG in memory, with a maximum 2576-pixel long edge and 5 MiB
@@ -150,11 +152,12 @@ in the composer, and it is sent only when you send the message. macOS asks for
 Microphone and Speech Recognition access on first use.
 
 Hide from screen sharing is on by default: Halfstep's windows ask macOS to leave them
-out of screen sharing, recordings and screenshots taken by other apps. This is best
-effort, since an app that captures the screen can ignore the request, so it cannot
-guarantee its windows stay out of another application's screen recording. The optional
-Keep the standard pointer setting keeps the arrow cursor over Halfstep to avoid cursor
-shape changes during screen shares and recordings.
+out of screen sharing, demos, recordings and screenshots taken by other apps so personal
+chats do not appear on shared screens. This is best effort, since an app that captures
+the screen can ignore the request, so it cannot guarantee its windows stay out of
+another application's screen recording. The optional Keep the standard pointer setting
+(Settings > Advanced) keeps the arrow cursor over Halfstep to avoid cursor shape changes
+during screen shares and recordings.
 
 Image previews remain inside Halfstep. They do not open Quick Look or create a
 temporary screenshot file for an external viewer.
@@ -181,8 +184,9 @@ ChatGPT sign-in, model catalog, and short response were verified during developm
 on November 1, 2026. Other providers, live token renewal/revocation, and a full
 network-traffic audit remain unverified.
 
-This is a development build, not a security certification. As of 0.1
-(November 2026), `cargo audit` reports one open advisory (RUSTSEC-2023-0071, RSA
-private-key timing) in a dependency; Halfstep uses that code only to verify
-public RS256 signatures, and the timing attack needs private-key operations, so
-it does not apply.
+This is a development build, not a security certification. As of 0.2.7
+(December 2026), `cargo audit` reports one open vulnerability advisory
+(RUSTSEC-2023-0071, RSA private-key timing) in a transitive dependency (`rsa` via
+`openidconnect`); Halfstep's production code uses that crate only for public
+signature verification, and the timing attack requires private-key operations (unit
+tests generate an ephemeral in-memory key only for offline token fixtures).
