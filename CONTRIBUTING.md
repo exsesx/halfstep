@@ -19,10 +19,11 @@ The first Cargo command installs the stable Rust toolchain if needed. Changelog 
 | `mise run fmt-check` | Check formatting without modifying files. |
 | `mise run comments` | Enforce the inline comment policy and ratchet ([ADR 0006](docs/adr/0006-comment-policy-and-ratchet.md)). |
 | `mise run comments-ratchet` | Tighten `.comment-ratchet.json` after removing legacy inline comments. |
+| `mise run licenses` | Check that every crate linked into the app has an accepted license and its notice text. |
 | `mise run clippy` | Lint all workspace targets and features, treating warnings as errors. |
 | `mise run test` | Run workspace tests and doc tests. |
 | `mise run doc` | Build workspace docs and reject documentation warnings. |
-| `mise run check` | Run formatting, comment checks, Clippy, tests, and docs sequentially, matching CI. |
+| `mise run check` | Run formatting, comment and license checks, Clippy, tests, and docs sequentially, matching CI. |
 | `mise run build` | Build the optimized desktop executable. |
 | `mise run package` | Build `dist/Halfstep.app` and `dist/Halfstep-macos-arm64.zip`. |
 | `mise run install` | Package, then replace `/Applications/Halfstep.app`. Quits a running Halfstep first and reopens it afterward. |
@@ -67,7 +68,9 @@ HALFSTEP_NOTARY_PROFILE='your-notary-profile' \
 mise run package
 ```
 
-Without `HALFSTEP_NOTARY_PROFILE`, packaging skips notarization and labels the result for local testing. Configure the profile separately with `xcrun notarytool store-credentials`; do not put Apple credentials in the repository. The bundle includes `LICENSE` and `THIRD_PARTY_NOTICES.md`, but the latter still needs a complete dependency license audit before public distribution.
+Without `HALFSTEP_NOTARY_PROFILE`, packaging skips notarization and labels the result for local testing. Configure the profile separately with `xcrun notarytool store-credentials`; do not put Apple credentials in the repository. The bundle includes `LICENSE`, a `THIRD_PARTY_NOTICES.md` generated from the locked dependencies, and the Rust standard library's notices.
+
+When `mise run licenses` reports a crate, review its license before adding it to `ACCEPTED` in `scripts/third-party-notices.py`. If the crate ships no license file, add its repository's text to `packaging/licenses`.
 
 Moving from the Apple Development certificate to Developer ID changes the app's designated requirement. Users must re-grant Screen Recording, Microphone, and Speech Recognition access once. Include this migration in that release's notes and verify the permission flows on a real Mac.
 

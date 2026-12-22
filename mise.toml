@@ -29,11 +29,16 @@ run = "python3 scripts/check-comments.py"
 description = "Tighten .comment-ratchet.json after removing legacy // comments"
 run = "python3 scripts/check-comments.py --update"
 
+[tasks.licenses]
+description = "Check that every linked crate has an accepted license and its notice text"
+run = "python3 scripts/third-party-notices.py"
+
 [tasks.check]
-description = "Run the same formatting, lint, test, and docs checks as CI"
+description = "Run the same formatting, license, lint, test, and docs checks as CI"
 run = [
     { task = "fmt-check" },
     { task = "comments" },
+    { task = "licenses" },
     { task = "clippy" },
     { task = "test" },
     { task = "doc" },

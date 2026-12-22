@@ -101,7 +101,10 @@ mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$target_dir/aarch64-apple-darwin/release/halfstep" "$bundle/Contents/MacOS/halfstep"
 cp packaging/macos/Info.plist "$bundle/Contents/Info.plist"
 cp LICENSE "$bundle/Contents/Resources/LICENSE"
-cp THIRD_PARTY_NOTICES.md "$bundle/Contents/Resources/THIRD_PARTY_NOTICES.md"
+python3 scripts/third-party-notices.py --output "$bundle/Contents/Resources/THIRD_PARTY_NOTICES.md"
+# The standard library is linked too; the toolchain ships its notices.
+cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" \
+    "$bundle/Contents/Resources/RUST_STANDARD_LIBRARY_COPYRIGHT.html"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $package_version" "$bundle/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $package_version" "$bundle/Contents/Info.plist"
 icon_info="$target_dir/halfstep-icon-info.plist"
@@ -151,7 +154,7 @@ fi
 printf 'App bundle: %s/%s\n' "$project_root" "$bundle"
 /usr/bin/codesign --display --requirements - "$bundle" 2>/dev/null | sed -n 's/^designated => /Designated requirement: /p'
 if [ -n "$notary_profile" ]; then
-    printf '%s\n' 'Notarized and stapled. Complete the third-party notice audit before public distribution.'
+    printf '%s\n' 'Notarized and stapled. Ready for distribution.'
 else
     printf '%s\n' 'Signed for local testing. Not notarized or ready for distribution.'
 fi
