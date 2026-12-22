@@ -22,6 +22,10 @@ pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
     clippy::disallowed_methods,
     reason = "the one place that builds reqwest clients"
 )]
+#[expect(
+    deprecated,
+    reason = "ring lacks post-quantum key exchange; replacing the provider is a separate decision"
+)]
 pub(crate) fn builder() -> ClientBuilder {
     let _ = rustls::crypto::ring::default_provider().install_default();
 

@@ -105,11 +105,11 @@ mod tests {
             Some(1_000_000)
         );
         assert_eq!(
-            context_window(&selection(Provider::Anthropic, "claude-fable-5-2")),
+            context_window(&selection(Provider::Anthropic, "claude-fable-5-3")),
             Some(1_000_000)
         );
         assert_eq!(
-            output_limit(&selection(Provider::Anthropic, "claude-fable-5-2")),
+            output_limit(&selection(Provider::Anthropic, "claude-fable-5-3")),
             Some(128_000)
         );
         assert_eq!(

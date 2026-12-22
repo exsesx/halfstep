@@ -347,7 +347,7 @@ mod tests {
 
     #[test]
     fn an_unlisted_model_borrows_its_nearest_older_siblings_levels_without_off() {
-        let fable = selection(Provider::Anthropic, "claude-fable-5-2");
+        let fable = selection(Provider::Anthropic, "claude-fable-5-3");
 
         let levels = reasoning_levels(&fable, &ModelMetadata::default());
 
@@ -360,10 +360,10 @@ mod tests {
         );
 
         let astra = reasoning_levels(
-            &selection(Provider::OpenAi, "gpt-6.2-astra"),
+            &selection(Provider::OpenAi, "gpt-6.3-astra"),
             &ModelMetadata::default(),
         )
-        .expect("gpt-6-astra is listed");
+        .expect("gpt-6.2-astra is listed");
         assert_eq!(astra.levels, [Low, Medium, High, XHigh, Max]);
         assert_eq!(astra.default, Some(Medium));
 
@@ -383,7 +383,7 @@ mod tests {
         };
 
         let levels = reasoning_levels(
-            &selection(Provider::Anthropic, "claude-fable-5-2"),
+            &selection(Provider::Anthropic, "claude-fable-5-3"),
             &metadata,
         );
 
@@ -453,7 +453,7 @@ mod tests {
     #[test]
     fn live_thinking_controls_override_the_catalog() {
         let sonnet = selection(Provider::Anthropic, "claude-sonnet-5-5");
-        let fable = selection(Provider::Anthropic, "claude-fable-5-2");
+        let fable = selection(Provider::Anthropic, "claude-fable-5-3");
         let opus = selection(Provider::Anthropic, "claude-opus-5-5");
 
         let catalog = reasoning_levels(&sonnet, &live(None)).unwrap();

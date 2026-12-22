@@ -3,8 +3,8 @@ use halfstep_core::{
     BackendError, ChatRequest, FailureKind, ImageInput, PDF_MIME_TYPE, Provider, Role,
 };
 use rig_core::message::{
-    Document, DocumentData, DocumentMediaType, DocumentSourceKind, Image, ImageMediaType, MimeType,
-    UserContent,
+    DocumentContent, DocumentData, DocumentMediaType, DocumentSourceKind, Image, ImageMediaType,
+    MimeType, UserContent,
 };
 use serde_json::{Value, json};
 
@@ -187,7 +187,7 @@ pub(crate) fn rig_content(attachment: &ImageInput) -> Result<UserContent, Backen
         return rig_image(attachment).map(UserContent::Image);
     }
 
-    Ok(UserContent::Document(Document {
+    Ok(UserContent::Document(DocumentContent {
         data: DocumentData::File(DocumentSourceKind::Base64(pdf_base64(attachment)?)),
         media_type: Some(DocumentMediaType::PDF),
         additional_params: None,

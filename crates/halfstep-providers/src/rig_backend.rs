@@ -406,7 +406,8 @@ mod tests {
 
         assert_eq!(body["max_tokens"], 128_000);
         assert_eq!(body["speed"], "fast");
-        assert!(body.get("thinking").is_none());
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert!(body.get("output_config").is_none(), "no effort was chosen");
         assert!(body.get("temperature").is_none());
         assert!(
             body.get("tool_choice")
@@ -1046,7 +1047,7 @@ mod tests {
         input.effort = Some(ReasoningEffort::High);
         let opus = reply_body(&input);
 
-        input.selection.model = "claude-fable-5-2".into();
+        input.selection.model = "claude-fable-5-3".into();
         input.effort = Some(ReasoningEffort::Max);
         let fable = reply_body(&input);
 

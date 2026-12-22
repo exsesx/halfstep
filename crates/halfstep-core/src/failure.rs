@@ -419,7 +419,7 @@ impl StorageFailure {
 impl From<&rusqlite::Error> for StorageFailure {
     fn from(error: &rusqlite::Error) -> Self {
         Self {
-            sqlite_code: error.sqlite_error().map(|error| error.extended_code),
+            sqlite_code: error.sqlite_error().map(|error| error.extended_code.get()),
         }
     }
 }

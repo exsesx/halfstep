@@ -1245,7 +1245,7 @@ mod tests {
         static KEY: OnceLock<openidconnect::core::CoreRsaPrivateSigningKey> = OnceLock::new();
 
         KEY.get_or_init(|| {
-            let private = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+            let private = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
             let pem = private.to_pkcs1_pem(LineEnding::LF).unwrap();
 
             openidconnect::core::CoreRsaPrivateSigningKey::from_pem(&pem, None).unwrap()
