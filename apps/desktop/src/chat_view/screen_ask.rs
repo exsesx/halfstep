@@ -15,6 +15,8 @@ pub(super) struct Capture {
     /// When the capture under way started; see [`ChatView::capture_in_flight`].
     pub started: Option<Instant>,
     pub task: Option<Task<()>>,
+    #[cfg(test)]
+    pub requested_displays: Vec<u32>,
 }
 
 impl ChatView {
