@@ -135,7 +135,7 @@ struct MessageView {
     content: String,
     /// Whether received text is still being released into `content` (see `reveal`).
     revealing: bool,
-    /// The table or diagram the reveal is waiting on, which shows as a status meanwhile.
+    /// The diagram or view the reveal is waiting on, which shows as a status meanwhile.
     held: Option<reveal::HeldBlock>,
     /// What `text` holds: `content` without attached text or the parentheses around citations.
     displayed: String,
