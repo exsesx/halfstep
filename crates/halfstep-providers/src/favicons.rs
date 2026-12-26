@@ -137,38 +137,44 @@ fn is_public_host(host: &str) -> bool {
 mod tests {
     use super::*;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
     /// A fetcher for a loopback stand-in of the service.
     fn local(service: String) -> Favicons {
         Favicons {
-            http: client().build().unwrap(),
+            http: client().no_proxy().build().unwrap(),
             service,
         }
     }
 
     /// Serves one reply on loopback and returns the service address and the
     /// request line it received.
-    async fn serve_once(
-        head: &'static str,
-        body: Vec<u8>,
-    ) -> (String, tokio::task::JoinHandle<String>) {
+    async fn serve_once(head: &str, body: Vec<u8>) -> (String, tokio::task::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let service = format!("http://{}/ip3", listener.local_addr().unwrap());
+        let reply = format!(
+            "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0; 4096];
-            let count = socket.read(&mut request).await.unwrap();
-            let reply = format!(
-                "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = socket.write_all(reply.as_bytes()).await;
+            let (mut socket, _) = tokio::time::timeout(REQUEST_TIMEOUT, listener.accept())
+                .await
+                .expect("the fixture must receive a request")
+                .unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            let request = lines.next_line().await.unwrap().expect("request line");
+
+            while let Some(header) = lines.next_line().await.unwrap() {
+                if header.is_empty() {
+                    break;
+                }
+            }
+
+            socket.write_all(reply.as_bytes()).await.unwrap();
             let _ = socket.write_all(&body).await;
 
-            let request = String::from_utf8_lossy(&request[..count]).into_owned();
-            request.lines().next().unwrap_or_default().to_owned()
+            request
         });
 
         (service, server)
@@ -214,15 +220,14 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn fetches_the_icon_by_host_name() {
-        let icon = vec![0, 0, 1, 0, 1, 0];
-        let (service, server) = serve_once("200 OK", icon.clone()).await;
+    const ICON: &[u8] = &[0, 0, 1, 0, 1, 0];
 
-        let fetched = local(service).fetch("github.com").await;
+    /// The listener accepts only one request. A forbidden fetch would take this one's place.
+    async fn assert_first_fetch(icons: &Favicons, server: tokio::task::JoinHandle<String>) {
+        let fetched = icons.fetch("github.com").await;
 
-        assert_eq!(fetched, Some(icon));
         assert_eq!(server.await.unwrap(), "GET /ip3/github.com.ico HTTP/1.1");
+        assert_eq!(fetched.as_deref(), Some(ICON));
     }
 
     #[tokio::test]
@@ -230,23 +235,32 @@ mod tests {
         let (missing, _) = serve_once("404 Not Found", b"fallback".to_vec()).await;
         let (oversized, _) = serve_once("200 OK", vec![0; MAX_ICON_BYTES + 1]).await;
         let (empty, _) = serve_once("200 OK", Vec::new()).await;
-        let (redirect, _) = serve_once(
-            "302 Found\r\nLocation: http://127.0.0.1:1/elsewhere.ico",
-            Vec::new(),
-        )
-        .await;
 
         assert_eq!(local(missing).fetch("example.org").await, None);
         assert_eq!(local(oversized).fetch("example.org").await, None);
         assert_eq!(local(empty).fetch("example.org").await, None);
-        assert_eq!(local(redirect).fetch("example.org").await, None);
+    }
+
+    #[tokio::test]
+    async fn redirects_never_reach_the_target() {
+        let (target, server) = serve_once("200 OK", ICON.to_vec()).await;
+        let redirect = format!("302 Found\r\nLocation: {target}/elsewhere.ico");
+        let (service, origin) = serve_once(&redirect, Vec::new()).await;
+
+        let fetched = local(service).fetch("example.org").await;
+
+        assert_eq!(origin.await.unwrap(), "GET /ip3/example.org.ico HTTP/1.1");
+        assert_first_fetch(&local(target), server).await;
+        assert_eq!(fetched, None);
     }
 
     #[tokio::test]
     async fn refused_hosts_never_reach_the_network() {
-        let unreachable = local("http://127.0.0.1:1/ip3".to_owned());
+        let (service, server) = serve_once("200 OK", ICON.to_vec()).await;
+        let icons = local(service);
 
-        assert_eq!(unreachable.fetch("router.local").await, None);
-        assert_eq!(unreachable.fetch("10.0.0.1").await, None);
+        assert_eq!(icons.fetch("router.local").await, None);
+        assert_eq!(icons.fetch("10.0.0.1").await, None);
+        assert_first_fetch(&icons, server).await;
     }
 }
