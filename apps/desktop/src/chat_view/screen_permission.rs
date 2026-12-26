@@ -255,32 +255,70 @@ impl ChatView {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{Entity, TestAppContext};
+
     use super::*;
+    use crate::chat_view::alignment_tests::fixture;
 
-    #[test]
-    fn a_second_denial_after_granting_asks_for_a_restart() {
-        let mut permission = ScreenPermission::default();
+    fn chat(cx: &mut TestAppContext) -> Entity<ChatView> {
+        cx.update(gpui_kit::init);
+        cx.set_global(UiMetrics::default());
 
-        permission.denied(Retry::Draft { display_id: 1 });
-        assert_eq!(permission.stage, Stage::Needed);
-
-        permission.stage = Stage::Verifying;
-        permission.denied(Retry::Draft { display_id: 1 });
-        assert_eq!(permission.stage, Stage::NeedsRestart);
-
-        permission.captured();
-        assert_eq!(permission.stage, Stage::Hidden);
+        crate::test_support::open_window(cx, None, fixture).1
     }
 
-    #[test]
-    fn granting_access_repeats_the_capture_that_was_denied() {
-        let mut permission = ScreenPermission::default();
-        let first = Retry::Draft { display_id: 7 };
+    #[gpui::test]
+    fn granting_access_repeats_the_capture_that_was_denied(cx: &mut TestAppContext) {
+        let view = chat(cx);
 
-        permission.denied(first);
-        assert_eq!(permission.retry, Some(first));
+        for display_id in [7, 42] {
+            view.update(cx, |chat, cx| assert!(chat.capture_screen(display_id, cx)));
+            cx.run_until_parked();
+        }
 
-        permission.denied(Retry::Draft { display_id: 1 });
-        assert_eq!(permission.retry, Some(Retry::Draft { display_id: 1 }));
+        view.update(cx, |chat, cx| {
+            assert_eq!(chat.screen_permission.stage, Stage::Needed);
+            chat.screen_permission.stage = Stage::Guiding;
+            chat.permission_guide_event(GuideEvent::Granted, cx);
+
+            assert_eq!(chat.screen_permission.stage, Stage::Verifying);
+            assert_eq!(chat.capture.requested_displays, [7, 42, 42]);
+        });
+        cx.run_until_parked();
+
+        view.update(cx, |chat, _| {
+            assert!(!chat.capture.running);
+            assert_eq!(chat.screen_permission.stage, Stage::NeedsRestart);
+
+            chat.screen_permission.captured();
+            assert_eq!(chat.screen_permission.stage, Stage::Hidden);
+        });
+    }
+
+    #[gpui::test]
+    fn closing_the_guide_or_granting_while_busy_leaves_the_retry_available(
+        cx: &mut TestAppContext,
+    ) {
+        let view = chat(cx);
+
+        view.update(cx, |chat, cx| {
+            chat.screen_permission
+                .denied(Retry::Draft { display_id: 7 });
+
+            chat.screen_permission.stage = Stage::Guiding;
+            chat.permission_guide_event(GuideEvent::Closed, cx);
+            assert_eq!(chat.screen_permission.stage, Stage::Needed);
+            assert!(chat.capture.requested_displays.is_empty());
+
+            chat.busy = true;
+            chat.screen_permission.stage = Stage::Guiding;
+            chat.permission_guide_event(GuideEvent::Granted, cx);
+            assert_eq!(chat.screen_permission.stage, Stage::Needed);
+            assert!(chat.capture.requested_displays.is_empty());
+
+            chat.busy = false;
+            chat.verify_screen_permission(cx);
+            assert_eq!(chat.capture.requested_displays, [7]);
+        });
     }
 }

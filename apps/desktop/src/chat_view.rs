@@ -1552,10 +1552,18 @@ impl ChatView {
         self.capture.running = true;
         self.capture.started = Some(Instant::now());
 
+        #[cfg(not(test))]
+        let capture = halfstep_macos::capture_display(display_id);
+        #[cfg(test)]
+        let capture = {
+            self.capture.requested_displays.push(display_id);
+            std::future::ready(Err(halfstep_macos::CaptureError::PermissionDenied))
+        };
+
         let (sender, receiver) = async_channel::bounded(1);
         let captured = sender.clone();
         cx.spawn(async move |_, _| {
-            let _ = captured.try_send(halfstep_macos::capture_display(display_id).await);
+            let _ = captured.try_send(capture.await);
         })
         .detach();
         let timer = cx.background_executor().timer(CAPTURE_TIMEOUT);
