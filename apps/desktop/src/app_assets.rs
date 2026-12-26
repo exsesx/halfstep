@@ -116,6 +116,10 @@ mod tests {
             ),
             ("chat_view/web.rs", include_str!("chat_view/web.rs")),
             ("code_blocks.rs", include_str!("code_blocks.rs")),
+            (
+                "code_blocks/reply_ui.rs",
+                include_str!("code_blocks/reply_ui.rs"),
+            ),
             ("connections_view.rs", include_str!("connections_view.rs")),
             ("image_preview.rs", include_str!("image_preview.rs")),
             ("model_picker.rs", include_str!("model_picker.rs")),

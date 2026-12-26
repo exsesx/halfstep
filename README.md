@@ -79,9 +79,10 @@ next message in the empty composer after each reply; Tab fills it in without
 sending. It uses the fast model on the chat model's connection (Claude Haiku 5.5,
 GPT-6 Luna, or Gemini Flash-Lite) unless you choose the chat model itself.
 
-Markdown code blocks have Copy and wrap/unwrap controls, and Mermaid diagrams draw in
-the panel. History, Markdown or JSON export, deletion, and a context inspector are
-available from the conversation view; the inspector also holds the conversation's
+Code blocks have Copy and wrap/unwrap controls. Mermaid diagrams and
+[charts and cards](#charts-and-cards-in-replies) appear directly in the panel.
+History, Markdown or JSON export, deletion, and a context inspector are available
+from the conversation view; the inspector also holds the conversation's
 chat context, sent with every reply in it. Context follows the selected model's context
 window and is shown in estimated tokens by a small ring below the composer. When a
 conversation reaches the summary threshold (90% of the window by default), the
@@ -95,6 +96,40 @@ An optional **Ask about screen** shortcut (Settings, unset by default) works fro
 app: it attaches a capture of the display under the pointer to the draft and changes
 nothing else, so the app you are using keeps focus. Press it again to add another
 screenshot, then open Halfstep and write what you want to know.
+
+### Charts and cards in replies
+
+Ask the model to put one JSON object in a `ui` code block. Give it an example in
+your message or standing instructions, since Halfstep doesn't add this format to
+prompts automatically. For example, to compare daily totals:
+
+````markdown
+```ui
+{"type": "bar", "title": "Commits", "data": [{"label": "Mon", "value": 4}, {"label": "Tue", "value": 7}]}
+```
+````
+
+| `type` | Fields |
+| --- | --- |
+| `bar`, `line`, `pie` | `data`: objects with a `label` and numeric `value` |
+| `stacked_bar` | `series`: names; `data`: objects with a `label` and a `values` array in series order |
+| `stats` | `items`: objects with a `label`, `value` and optional `note` |
+| `table` | `columns`: names; `rows`: arrays with one cell per column |
+| `key_value` | `items`: objects with a `label` and `value` |
+| `callout` | `text`; optional `tone`: `info` (default), `success`, `warning` or `error` |
+
+Every type accepts an optional `title`. Use plain text for labels and notes, and
+text or numbers for stats, table cells and key-value pairs. A line needs at least
+two points. Pie and stacked bars take nonnegative values, and a pie needs a positive
+total. Halfstep displays up to 50 items, 8 slices or series, and 6 columns per block.
+
+Titles, labels and column names fit on one line of up to 120 characters. Other
+text can span lines and contain up to 2,000 characters. Nonzero numbers must have
+an absolute value between `1e-12` and `9007199254740991`. For precise decimal
+values in cards or tables, use strings to avoid rounding.
+
+Use **Show source** to inspect the JSON. Invalid or unsupported blocks, including
+those with unknown fields or more than 32 KiB of JSON, stay visible as code.
 
 ## Develop
 

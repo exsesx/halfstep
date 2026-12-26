@@ -6,14 +6,14 @@
 //! that the backlog drains within [`CATCH_UP`]. Releases also stop short of Markdown
 //! that would change shape once more text arrives (a lone `-` that turns the line above
 //! into a heading, an unclosed `**`, a table header without its delimiter row), so
-//! earlier text never re-lays out mid-stream. A Mermaid diagram is held whole until its
-//! fence closes, since half of one draws a different diagram or none; the view shows a
-//! [`HeldBlock`] placeholder meanwhile. Everything is released once the reply stops
+//! earlier text never re-lays out mid-stream. A Mermaid diagram or a `ui` view is held whole
+//! until its fence closes, since half of one draws something else or nothing; the view
+//! shows a [`HeldBlock`] placeholder meanwhile. Everything is released once the reply stops
 //! streaming.
 
 use std::time::Duration;
 
-use crate::code_blocks::is_mermaid;
+use crate::code_blocks::{is_mermaid, is_reply_ui};
 
 /// How often held text is released. Matches the text view's own fade repaint interval,
 /// so a release and a fade step usually land in the same frame.
@@ -37,25 +37,36 @@ const INLINE_HOLD_LIMIT: usize = 96;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HeldBlock {
     Diagram,
+    ReplyUi,
 }
 
 impl HeldBlock {
+    /// The block a fence of this language draws, if it is one held whole.
+    fn in_fence(language: &str) -> Option<Self> {
+        if is_mermaid(language) {
+            Some(Self::Diagram)
+        } else if is_reply_ui(language) {
+            Some(Self::ReplyUi)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Diagram => "Drawing a diagram…",
+            Self::ReplyUi => "Preparing a preview…",
         }
     }
 }
 
-/// The diagram that text after `shown` starts with, which is what the reply is waiting
+/// The held block that text after `shown` starts with, which is what the reply is waiting
 /// on when nothing more can be released.
 pub(super) fn held_block(received: &str, shown: usize) -> Option<HeldBlock> {
     let rest = received.get(shown..)?;
     let (line, _) = rest.split_once('\n')?;
 
-    fence_info(line.trim_start())
-        .is_some_and(is_mermaid)
-        .then_some(HeldBlock::Diagram)
+    fence_info(line.trim_start()).and_then(HeldBlock::in_fence)
 }
 
 /// Where shown text should end after `elapsed`, together with `stable_end(target, streaming)`,
@@ -169,7 +180,7 @@ fn stable_end_with_scan<'a>(target: &'a str, streaming: bool, fences: &mut Fence
     let line = &target[line_start..end];
 
     if let Some((fence_start, info)) = fences.open_at(target, line_start) {
-        if is_mermaid(info) {
+        if HeldBlock::in_fence(info).is_some() {
             return fence_start;
         }
 
@@ -433,6 +444,28 @@ mod tests {
 
         let closed = format!("{intro}```mermaid\nflowchart TD\n  A --> B\n```\n");
         assert_eq!(settled(&closed), closed);
+    }
+
+    #[test]
+    fn a_ui_fence_is_held_whole_until_it_closes() {
+        let intro = "Here it is:\n\n";
+
+        for partial in [
+            "```ui",
+            "```ui\n",
+            "```ui\n{\"type\": \"bar\",\n",
+            "~~~ UI\n{}\n",
+        ] {
+            assert_eq!(settled(&format!("{intro}{partial}")), intro, "{partial:?}");
+        }
+
+        let closed = format!("{intro}```ui\n{{}}\n```\n");
+        assert_eq!(settled(&closed), closed);
+        assert_eq!(
+            held_block(&closed, intro.len()),
+            Some(HeldBlock::ReplyUi),
+            "named apart from a diagram"
+        );
     }
 
     #[test]
@@ -920,6 +953,55 @@ mod view_tests {
             "the diagram's source is released in one go"
         );
         assert!(window_cx.debug_bounds("message-1-held").is_none());
+    }
+
+    #[gpui::test]
+    fn an_unfinished_ui_fence_shows_a_status_until_it_closes_or_the_reply_stops(
+        cx: &mut TestAppContext,
+    ) {
+        let intro = "Here are the numbers:\n\n";
+        let fence = "```ui\n{\"type\":\"callout\",\"text\":\"Ready\"}\n";
+        let held = |cx: &mut TestAppContext| {
+            let (mut window_cx, view) = open(cx, 1200.);
+            draw(&mut window_cx);
+            receive(
+                &mut window_cx,
+                &view,
+                &format!("{intro}{fence}"),
+                MessageStatus::Streaming,
+            );
+            for _ in 0..20 {
+                tick(&mut window_cx);
+            }
+
+            assert_eq!(shown(&mut window_cx, &view), intro);
+            assert!(window_cx.debug_bounds("message-1-held").is_some());
+            assert!(window_cx.debug_bounds("reply-ui").is_none());
+
+            (window_cx, view)
+        };
+
+        let (mut window_cx, view) = held(cx);
+        let reply = format!("{intro}{fence}```\n\nThat is all. ");
+        receive(&mut window_cx, &view, &reply, MessageStatus::Streaming);
+        for _ in 0..5 {
+            tick(&mut window_cx);
+        }
+        assert!(window_cx.debug_bounds("message-1-held").is_none());
+        assert!(window_cx.debug_bounds("reply-ui").is_some());
+
+        let (mut window_cx, view) = held(cx);
+        let partial = format!("{intro}```ui\n{{\"type\":");
+        receive(&mut window_cx, &view, &partial, MessageStatus::Interrupted);
+        for _ in 0..5 {
+            tick(&mut window_cx);
+        }
+        assert_eq!(shown(&mut window_cx, &view), partial, "Stop releases it");
+        assert!(window_cx.debug_bounds("message-1-held").is_none());
+        assert!(
+            window_cx.debug_bounds("reply-ui").is_none(),
+            "half a spec is code"
+        );
     }
 
     #[gpui::test]

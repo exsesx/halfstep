@@ -20,9 +20,12 @@ use gpui_kit::{
 use crate::{appearance::UiMetrics, tooltips::tooltip, ui_kit};
 
 mod diagram;
+mod reply_ui;
 
 use diagram::DiagramView;
 pub(crate) use diagram::is_mermaid;
+use reply_ui::ReplyUi;
+pub(crate) use reply_ui::is_reply_ui;
 
 const NODE_NAME: &str = "halfstep-code";
 
@@ -135,6 +138,8 @@ struct CodeBlockView {
     on_resize: ResizeCallback,
     /// The drawing of a Mermaid fence, shown in place of its source.
     diagram: Option<Entity<DiagramView>>,
+    /// The view a valid `ui` fence describes, shown in place of its source.
+    reply_ui: Option<ReplyUi>,
     show_source: bool,
     source_hovered: bool,
     expand_hovered: bool,
@@ -178,6 +183,7 @@ impl CodeBlockView {
             measured_rows: 0,
             on_resize,
             diagram: None,
+            reply_ui: reply_ui::parse(&content.language, &content.code),
             show_source: false,
             source_hovered: false,
             expand_hovered: false,
@@ -186,7 +192,10 @@ impl CodeBlockView {
 
     fn sync(&mut self, content: &CodeContent, window: &mut Window, cx: &mut Context<Self>) {
         // Synced on every frame: the drawing also follows theme, width and density.
-        if self.diagram.is_none() && is_mermaid(&content.language) {
+        let mut preview_changed = false;
+        if !is_mermaid(&content.language) {
+            preview_changed = self.diagram.take().is_some();
+        } else if self.diagram.is_none() {
             let on_resize = self.on_resize.clone();
             self.diagram =
                 Some(cx.new(|cx| DiagramView::new(&content.code, on_resize, window, cx)));
@@ -196,6 +205,14 @@ impl CodeBlockView {
         }
         if self.content == *content {
             return;
+        }
+
+        let reply_ui = reply_ui::parse(&content.language, &content.code);
+        preview_changed |= self.reply_ui != reply_ui;
+        self.reply_ui = reply_ui;
+        if preview_changed {
+            let on_resize = self.on_resize.clone();
+            cx.defer(move |cx| on_resize(cx));
         }
 
         self.editor.update(cx, |editor, cx| {
@@ -253,7 +270,9 @@ impl Render for CodeBlockView {
         });
         let diagram_shown = drawn && !self.show_source;
         let drawing = diagram.is_some() && !drawn && diagram_failure.is_none();
-        let source_scale = if drawn {
+        let has_preview = drawn || self.reply_ui.is_some();
+        let preview_shown = has_preview && !self.show_source;
+        let source_scale = if has_preview {
             let source_target = if self.source_hovered { 1.08 } else { 1. };
             spring("source-icon-scale", source_target, motion, window, cx)
         } else {
@@ -265,13 +284,17 @@ impl Render for CodeBlockView {
         } else {
             1.
         };
-        let source_label = if diagram_shown {
-            "Show source"
+        let (source_label, source_icon) = if preview_shown {
+            ("Show source", assets::IconName::FileText)
+        } else if self.reply_ui.is_some() {
+            ("Show preview", assets::IconName::LayoutDashboard)
         } else {
-            "Show diagram"
+            ("Show diagram", assets::IconName::Network)
         };
         let language = if self.diagram.is_some() {
             "Mermaid"
+        } else if let Some(reply_ui) = &self.reply_ui {
+            reply_ui.name()
         } else if self.content.language.is_empty() {
             "Code"
         } else {
@@ -326,10 +349,11 @@ impl Render for CodeBlockView {
                             .line_height(gpui_kit::relative(1.))
                             .text_color(cx.theme().muted_foreground)
                             .child(
-                                Icon::new(language_icon(
-                                    &self.content.language,
-                                    self.diagram.is_some(),
-                                ))
+                                Icon::new(if self.reply_ui.is_some() {
+                                    assets::IconName::LayoutDashboard
+                                } else {
+                                    language_icon(&self.content.language, self.diagram.is_some())
+                                })
                                 .size(glyph_size)
                                 .flex_shrink_0(),
                             )
@@ -376,45 +400,44 @@ impl Render for CodeBlockView {
                                     ),
                                 )
                             })
-                            .when(drawn, |actions| {
+                            .when(has_preview, |actions| {
                                 actions.child(
-                                    tooltip(
-                                        "diagram-source-hover",
-                                        source_label,
-                                        Button::new("diagram-source")
-                                            .ghost()
-                                            .small()
-                                            .w(action_size)
-                                            .h(action_size)
-                                            .icon(
-                                                Icon::new(if diagram_shown {
-                                                    assets::IconName::FileText
-                                                } else {
-                                                    assets::IconName::Network
-                                                })
-                                                .size(glyph_size)
-                                                .transform(Transformation::scale(size(
-                                                    source_scale,
-                                                    source_scale,
-                                                ))),
+                                    div()
+                                        .debug_selector(|| "code-block-source".to_owned())
+                                        .child(
+                                            tooltip(
+                                                "diagram-source-hover",
+                                                source_label,
+                                                Button::new("diagram-source")
+                                                    .ghost()
+                                                    .small()
+                                                    .w(action_size)
+                                                    .h(action_size)
+                                                    .icon(
+                                                        Icon::new(source_icon)
+                                                            .size(glyph_size)
+                                                            .transform(Transformation::scale(
+                                                                size(source_scale, source_scale),
+                                                            )),
+                                                    )
+                                                    .accessibility_id("code-block.toggle-source")
+                                                    .accessibility_label(source_label)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.show_source = !this.show_source;
+                                                        (this.on_resize)(cx);
+                                                        cx.notify();
+                                                    })),
                                             )
-                                            .accessibility_id("code-block.toggle-source")
-                                            .accessibility_label(source_label)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.show_source = !this.show_source;
-                                                (this.on_resize)(cx);
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .on_hover(cx.listener(
-                                        |this, hovered, _, cx| {
-                                            this.source_hovered = *hovered;
-                                            cx.notify();
-                                        },
-                                    )),
+                                            .on_hover(
+                                                cx.listener(|this, hovered, _, cx| {
+                                                    this.source_hovered = *hovered;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        ),
                                 )
                             })
-                            .when(!diagram_shown, |actions| {
+                            .when(!preview_shown, |actions| {
                                 actions.child(
                                     tooltip(
                                         "wrap-code-hover",
@@ -481,8 +504,9 @@ impl Render for CodeBlockView {
                         .child(failure),
                 )
             })
-            .map(|block| match self.diagram.clone() {
-                Some(diagram) if diagram_shown => block.child(diagram),
+            .map(|block| match (&self.diagram, &self.reply_ui) {
+                (Some(diagram), _) if diagram_shown => block.child(diagram.clone()),
+                (_, Some(reply_ui)) if preview_shown => block.child(reply_ui.render(cx)),
                 _ => block.child(
                     div()
                         .relative()
@@ -542,6 +566,7 @@ fn language_icon(language: &str, diagram: bool) -> assets::IconName {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Appearance;
     use gpui_kit::component::WindowExt;
     use gpui_kit::{
         AnyWindowHandle, AppContext, InputEvent, Modifiers, Pixels, ScrollDelta, ScrollEvent,
@@ -959,6 +984,283 @@ mod tests {
 
         let (_, rust) = rendered_fence(cx, "rust", "let answer = 42;");
         cx.update(|cx| assert!(rust.read(cx).block.read(cx).diagram.is_none()));
+    }
+
+    /// The accessibility nodes of the window's last frame, as `(role, name)`.
+    fn accessible_nodes(window_cx: &mut VisualTestContext) -> Vec<(String, String)> {
+        window_cx.simulate_accessibility_activation();
+        window_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let json = window_cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("accessibility tree");
+        let tree: serde_json::Value = serde_json::from_str(&json).expect("tree JSON");
+
+        tree["nodes"]
+            .as_object()
+            .expect("tree nodes")
+            .values()
+            .map(|node| {
+                let aria = &node["aria"];
+                let name = aria["label"].as_str().or(aria["value"].as_str());
+
+                (
+                    aria["role"].as_str().unwrap_or_default().to_owned(),
+                    name.unwrap_or_default().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn every_ui_fence_draws_its_values_natively_without_controls_of_its_own(
+        cx: &mut TestAppContext,
+    ) {
+        for (name, source, expected) in reply_ui::FIXTURES {
+            let (window, harness) = rendered_fence(cx, "ui", source);
+
+            for (appearance, width) in [
+                (Appearance::Light, 440.),
+                (Appearance::Dark, 440.),
+                (Appearance::Dark, 260.),
+            ] {
+                cx.update_window(window, |_, window, cx| {
+                    crate::appearance::apply(appearance, window, cx);
+                    harness.update(cx, |harness, cx| {
+                        harness.width = px(width);
+                        cx.notify();
+                    });
+                })
+                .expect("restyle the window");
+                settle_layout(cx, window);
+                let mut window_cx = VisualTestContext::from_window(window, cx);
+                let body = window_cx.debug_bounds("reply-ui").expect(name);
+                let nodes = accessible_nodes(&mut window_cx);
+
+                assert!(
+                    body.size.height > px(30.) && body.size.width <= px(width),
+                    "{name} at {width}: {body:?}"
+                );
+                for text in expected {
+                    assert!(
+                        nodes.iter().any(|(_, name)| name == text),
+                        "{name} shows {text:?}: {nodes:?}"
+                    );
+                }
+                let mut buttons = nodes
+                    .iter()
+                    .filter(|(role, _)| role == "Button")
+                    .map(|(_, name)| name.as_str())
+                    .collect::<Vec<_>>();
+                buttons.sort_unstable();
+                assert_eq!(buttons, ["Copy code", "Show source"], "{name}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn charts_are_named_and_have_room_to_draw(cx: &mut TestAppContext) {
+        for (index, selector, role) in [
+            (0, "reply-ui-bars", "Figure"),
+            (1, "reply-ui-stacks", "Figure"),
+            (2, "reply-ui-line", "Image"),
+            (3, "reply-ui-pie", "Image"),
+        ] {
+            let (name, source, expected) = reply_ui::FIXTURES[index];
+            let (window, _) = rendered_fence(cx, "ui", source);
+            let mut window_cx = VisualTestContext::from_window(window, cx);
+            let chart = window_cx.debug_bounds(selector).expect(name);
+            let nodes = accessible_nodes(&mut window_cx);
+
+            assert!(
+                chart.size.width > px(100.) && chart.size.height > px(60.),
+                "{name}: {chart:?}"
+            );
+            assert!(
+                nodes.contains(&(role.to_owned(), format!("{name}: {}", expected[0]))),
+                "{name}: {nodes:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn charts_keep_room_beside_long_labels_and_draw_flat_data(cx: &mut TestAppContext) {
+        let long = "An unusually long label ".repeat(4);
+        let long = long.trim_end();
+        let points = format!(
+            r#"[{{"label":"{long}","value":-9007199254740991}},{{"label":"{long}","value":0.000000000001}}]"#
+        );
+        let zeros = r#"[{"label":"a","value":0},{"label":"b","value":0}]"#;
+
+        for (kind, selector) in [("bar", "reply-ui-bars"), ("line", "reply-ui-line")] {
+            for data in [points.as_str(), zeros] {
+                let source = format!(r#"{{"type":"{kind}","data":{data}}}"#);
+                let (window, harness) = rendered_fence(cx, "ui", &source);
+                cx.update(|cx| {
+                    harness.update(cx, |harness, cx| {
+                        harness.width = px(400.);
+                        cx.notify();
+                    })
+                });
+                settle_layout(cx, window);
+                let mut window_cx = VisualTestContext::from_window(window, cx);
+                let body = window_cx.debug_bounds("reply-ui").expect("view");
+                let chart = window_cx.debug_bounds(selector).expect("chart");
+
+                assert!(chart.size.width > px(60.), "{source}: {chart:?}");
+                assert!(chart.right() <= body.right(), "{source}: {chart:?}");
+            }
+        }
+
+        let stacked =
+            r#"{"type":"stacked_bar","series":["a"],"data":[{"label":"x","values":[0]}]}"#;
+        let (window, _) = rendered_fence(cx, "ui", stacked);
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+        assert!(window_cx.debug_bounds("reply-ui").is_some());
+        assert!(window_cx.debug_bounds("reply-ui-segment").is_none());
+    }
+
+    #[gpui::test]
+    fn bars_share_a_zero_line_below_labels_that_wrap_in_full(cx: &mut TestAppContext) {
+        let long = "An unusually long label ".repeat(5);
+        let long = long.trim_end();
+        let source = format!(
+            r#"{{"type":"bar","data":[{{"label":"Up","value":30}},{{"label":"{long}","value":-10}},{{"label":"Flat","value":0}},{{"label":"{long}","value":0.0000000000012345678901234567}}]}}"#
+        );
+        let (window, harness) = rendered_fence(cx, "ui", &source);
+
+        for width in [260., 440.] {
+            cx.update(|cx| {
+                harness.update(cx, |harness, cx| {
+                    harness.width = px(width);
+                    cx.notify();
+                })
+            });
+            settle_layout(cx, window);
+            let mut window_cx = VisualTestContext::from_window(window, cx);
+            let mut bounds = |selector| window_cx.debug_bounds(selector);
+            let chart = bounds("reply-ui-bars").expect("chart");
+            let up = bounds("reply-ui-bar-0").expect("positive bar");
+            let down = bounds("reply-ui-bar-1").expect("negative bar");
+            let line = bounds("reply-ui-bar-text-0").expect("short label");
+            let wrapped = bounds("reply-ui-bar-text-1").expect("long label");
+            let wide_value = bounds("reply-ui-bar-text-3").expect("long label and value");
+            let near = |a: Pixels, b: Pixels| (a - b).abs() <= px(1.);
+
+            assert!(bounds("reply-ui-bar-2").is_none(), "zero has no bar");
+            assert!(near(down.right(), up.left()), "{down:?} meets {up:?}");
+            assert!(near(down.left(), chart.left()), "{down:?} in {chart:?}");
+            assert!(near(up.right(), chart.right()), "{up:?} in {chart:?}");
+            assert!(
+                near(up.size.width, chart.size.width * 0.75),
+                "{up:?} in {chart:?}"
+            );
+
+            assert!(
+                wrapped.size.height >= line.size.height * 3.,
+                "every line of the label has room at {width}: {wrapped:?}"
+            );
+            assert!(wrapped.bottom() <= down.top(), "{wrapped:?} over {down:?}");
+            assert!(
+                wide_value.size.height <= wrapped.size.height + line.size.height * 2.,
+                "a wide value leaves the label its width at {width}: {wide_value:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn invalid_ui_fences_stay_code_blocks(cx: &mut TestAppContext) {
+        let source = r#"{"type":"table","columns":["a","b"],"rows":[["1"]]}"#;
+        let (window, _) = rendered_fence(cx, "ui", source);
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+
+        assert!(window_cx.debug_bounds("reply-ui").is_none());
+        let nodes = accessible_nodes(&mut window_cx);
+        let named = |name: &str| nodes.iter().any(|(_, node)| node == name);
+
+        assert!(named("Code block") && named("Copy code") && named("Disable code wrapping"));
+        assert!(!named("Show source") && !named("Show preview"));
+    }
+
+    #[gpui::test]
+    fn a_ui_fence_switches_between_its_view_and_its_source(cx: &mut TestAppContext) {
+        let (_, source, _) = reply_ui::FIXTURES[0];
+        let (window, _) = rendered_fence(cx, "ui", source);
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+
+        for (label, view_shown) in [("Show source", true), ("Show preview", false)] {
+            assert_eq!(
+                window_cx.debug_bounds("reply-ui").is_some(),
+                view_shown,
+                "{label}"
+            );
+            let names = accessible_nodes(&mut window_cx)
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect::<Vec<_>>();
+            let named = |name: &str| names.iter().any(|node| node == name);
+            assert!(named(label) && named("Copy code"), "{names:?}");
+            assert_eq!(named("Disable code wrapping"), !view_shown);
+            assert!(!named("Expand diagram"));
+
+            let toggle = window_cx
+                .debug_bounds("code-block-source")
+                .expect("source toggle bounds");
+            window_cx.simulate_click(toggle.center(), Modifiers::default());
+            window_cx.run_until_parked();
+            settle_layout(&mut window_cx, window);
+        }
+
+        assert!(
+            window_cx.debug_bounds("reply-ui").is_some(),
+            "the view is back"
+        );
+    }
+
+    #[gpui::test]
+    fn replacing_a_block_in_place_never_leaves_an_earlier_preview(cx: &mut TestAppContext) {
+        let resizes = Arc::new(AtomicUsize::new(0));
+        let resize_count = resizes.clone();
+        let (_, bars, _) = reply_ui::FIXTURES[0];
+        let (_, details, _) = reply_ui::FIXTURES[6];
+        let (window, harness) = rendered_fence(cx, "ui", bars);
+        let block = cx.update(|cx| harness.read(cx).block.clone());
+        cx.update(|cx| {
+            block.update(cx, |block, _| {
+                block.on_resize = Arc::new(move |_| {
+                    resize_count.fetch_add(1, Ordering::Relaxed);
+                });
+            })
+        });
+
+        for (language, code, view, diagram) in [
+            ("ui", details, Some("Details"), false),
+            ("ui", "{\"type\":\"bar\"}", None, false),
+            ("mermaid", "flowchart TD\n  A --> B", None, true),
+            ("ui", bars, Some("Bar chart"), false),
+            ("rust", "let a = 1;", None, false),
+        ] {
+            let before = resizes.load(Ordering::Relaxed);
+            let content = CodeContent {
+                source_start: 0,
+                language: language.to_owned(),
+                code: code.to_owned(),
+            };
+            cx.update_window(window, |_, window, cx| {
+                block.update(cx, |block, cx| block.sync(&content, window, cx));
+            })
+            .expect("sync the block");
+            settle_layout(cx, window);
+
+            cx.update(|cx| {
+                let block = block.read(cx);
+                assert_eq!(block.reply_ui.as_ref().map(ReplyUi::name), view, "{code}");
+                assert_eq!(block.diagram.is_some(), diagram, "{code}");
+            });
+            assert!(
+                resizes.load(Ordering::Relaxed) > before,
+                "the transcript measures the row again: {code}"
+            );
+        }
     }
 
     fn parsed_code(source: &str) -> Vec<MarkdownNode> {
