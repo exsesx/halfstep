@@ -86,6 +86,12 @@ async fn next_attempt(requests: &Receiver<Attempt>) -> Attempt {
         .expect("test backend remains open")
 }
 
+async fn assert_stream_dropped(attempt: &Attempt) {
+    tokio::time::timeout(Duration::from_secs(5), attempt.output.closed())
+        .await
+        .expect("canceling a reply must drop its provider stream");
+}
+
 async fn wait_for(
     events: &Receiver<EngineEvent>,
     condition: impl Fn(&SessionSnapshot) -> bool,
@@ -314,6 +320,8 @@ async fn stop_pauses_the_queue_and_steering_goes_ahead_of_it() {
     })
     .await;
     let stopped = engine.stop(session.id).await.expect("stop");
+
+    assert_stream_dropped(&old).await;
     assert!(stopped.paused);
     assert_eq!(stopped.pending.len(), 2);
     assert_eq!(
@@ -360,12 +368,7 @@ async fn stop_pauses_the_queue_and_steering_goes_ahead_of_it() {
         (Role::User, "Use metric units"),
         "the steer answers with the stopped input; the queued follow-up waits"
     );
-    let _ = old
-        .output
-        .try_send(Ok(StreamEvent::TextDelta("STALE".to_owned())));
-    let _ = old.output.try_send(Ok(StreamEvent::Completed {
-        finish_reason: None,
-    }));
+
     complete(&steered, "One metric answer").await;
     let follow_up = next_attempt(&requests).await;
     assert_eq!(
@@ -379,12 +382,6 @@ async fn stop_pauses_the_queue_and_steering_goes_ahead_of_it() {
     );
     complete(&follow_up, "Follow-up answer").await;
     let finished = wait_for(&events, |session| session.pending.is_empty()).await;
-    assert!(
-        finished
-            .messages
-            .iter()
-            .all(|message| !message.content.contains("STALE"))
-    );
     assert!(
         finished
             .messages
@@ -1439,6 +1436,55 @@ async fn stream_text(
 }
 
 #[tokio::test]
+async fn shutdown_saves_the_partial_reply_and_reopens_paused_without_retrying() {
+    let database = TestDb::new();
+    let (backend, requests) = backend();
+    let engine = ChatEngine::open(&database.0, backend.clone(), &Handle::current())
+        .await
+        .expect("open");
+    let events = engine.subscribe().await.expect("subscribe");
+    let session = engine
+        .create_session("Shutdown fixture".to_owned())
+        .await
+        .expect("create");
+    let input = engine
+        .submit(
+            session.id,
+            "Explain tides".to_owned(),
+            InputMode::Queue,
+            model(),
+        )
+        .await
+        .expect("submit");
+    let attempt = next_attempt(&requests).await;
+
+    stream_text(&attempt, &events, "Tides", "Tides").await;
+    stream_text(&attempt, &events, " come from", "Tides come from").await;
+    assert_eq!(snapshot_reply(&database, session.id), "");
+
+    engine.shutdown().await.expect("shutdown mid-reply");
+
+    assert_stream_dropped(&attempt).await;
+    assert_eq!(snapshot_reply(&database, session.id), "Tides come from");
+    assert!(unprojected_journal(&database, session.id).is_empty());
+
+    let reopened = ChatEngine::open(&database.0, backend, &Handle::current())
+        .await
+        .expect("reopen");
+    let saved = reopened.session(session.id).await.expect("load session");
+
+    assert!(saved.paused);
+    assert_eq!(saved.pending.len(), 1);
+    assert_eq!(saved.pending[0].message_id, input.message_id);
+    assert_eq!(saved.runs[0].status, RunStatus::Stopped);
+    assert_eq!(saved.messages[1].status, MessageStatus::Interrupted);
+    assert_eq!(saved.messages[1].content, "Tides come from");
+    assert_no_attempt(&requests, "reopening must wait for Resume").await;
+
+    reopened.shutdown().await.expect("shutdown reopened engine");
+}
+
+#[tokio::test]
 async fn streaming_checkpoints_journal_increments_and_replay_once_after_a_crash() {
     let database = TestDb::new();
     let (backend, requests) = backend();
@@ -2048,12 +2094,7 @@ async fn steering_mid_stream_keeps_the_marked_partial_and_puts_the_steer_last() 
         "a redirect is not a continuation of the partial"
     );
 
-    let _ = old
-        .output
-        .try_send(Ok(StreamEvent::TextDelta(" STALE".to_owned())));
-    let _ = old.output.try_send(Ok(StreamEvent::Completed {
-        finish_reason: None,
-    }));
+    assert_stream_dropped(&old).await;
     complete(&steered, "The moon pulls the ocean.").await;
     let finished = wait_for(&events, |session| session.pending.is_empty()).await;
     assert_eq!(finished.messages[1].content, "Tides come from");
@@ -2296,6 +2337,8 @@ async fn steer_now_batches_a_queued_message_with_the_running_inputs() {
         .await
         .expect("steer now");
     let steered = next_attempt(&requests).await;
+
+    assert_stream_dropped(&running).await;
     assert_ne!(running.request.run_id, steered.request.run_id);
     assert_eq!(
         transcript(&steered),
