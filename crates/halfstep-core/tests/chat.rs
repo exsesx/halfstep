@@ -1436,55 +1436,6 @@ async fn stream_text(
 }
 
 #[tokio::test]
-async fn shutdown_saves_the_partial_reply_and_reopens_paused_without_retrying() {
-    let database = TestDb::new();
-    let (backend, requests) = backend();
-    let engine = ChatEngine::open(&database.0, backend.clone(), &Handle::current())
-        .await
-        .expect("open");
-    let events = engine.subscribe().await.expect("subscribe");
-    let session = engine
-        .create_session("Shutdown fixture".to_owned())
-        .await
-        .expect("create");
-    let input = engine
-        .submit(
-            session.id,
-            "Explain tides".to_owned(),
-            InputMode::Queue,
-            model(),
-        )
-        .await
-        .expect("submit");
-    let attempt = next_attempt(&requests).await;
-
-    stream_text(&attempt, &events, "Tides", "Tides").await;
-    stream_text(&attempt, &events, " come from", "Tides come from").await;
-    assert_eq!(snapshot_reply(&database, session.id), "");
-
-    engine.shutdown().await.expect("shutdown mid-reply");
-
-    assert_stream_dropped(&attempt).await;
-    assert_eq!(snapshot_reply(&database, session.id), "Tides come from");
-    assert!(unprojected_journal(&database, session.id).is_empty());
-
-    let reopened = ChatEngine::open(&database.0, backend, &Handle::current())
-        .await
-        .expect("reopen");
-    let saved = reopened.session(session.id).await.expect("load session");
-
-    assert!(saved.paused);
-    assert_eq!(saved.pending.len(), 1);
-    assert_eq!(saved.pending[0].message_id, input.message_id);
-    assert_eq!(saved.runs[0].status, RunStatus::Stopped);
-    assert_eq!(saved.messages[1].status, MessageStatus::Interrupted);
-    assert_eq!(saved.messages[1].content, "Tides come from");
-    assert_no_attempt(&requests, "reopening must wait for Resume").await;
-
-    reopened.shutdown().await.expect("shutdown reopened engine");
-}
-
-#[tokio::test]
 async fn streaming_checkpoints_journal_increments_and_replay_once_after_a_crash() {
     let database = TestDb::new();
     let (backend, requests) = backend();

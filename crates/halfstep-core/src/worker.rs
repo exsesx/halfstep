@@ -2494,6 +2494,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use std::future::Future;
+    use std::path::PathBuf;
     use std::task::Context;
 
     use futures_util::task::{ArcWake, waker};
@@ -2942,5 +2943,115 @@ mod tests {
             "neither old text nor old completion may mutate the new run"
         );
         engine.shutdown().await.expect("shutdown");
+    }
+
+    struct RecordingBackend {
+        attempts: Sender<RunId>,
+    }
+
+    impl Backend for RecordingBackend {
+        fn stream(&self, request: ChatRequest) -> BackendFuture<'_> {
+            self.attempts.try_send(request.run_id).expect("record run");
+
+            PendingBackend.stream(request)
+        }
+    }
+
+    struct TemporaryDatabase(PathBuf);
+
+    impl TemporaryDatabase {
+        fn stored(&self, id: SessionId) -> SessionSnapshot {
+            Store::open(&self.0)
+                .expect("open the stored database")
+                .load(id)
+                .expect("load the stored conversation")
+        }
+    }
+
+    impl Drop for TemporaryDatabase {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_saves_an_uncheckpointed_partial_reply_and_reopening_starts_no_work() {
+        let database = TemporaryDatabase(std::env::temp_dir().join(format!(
+            "halfstep-core-worker-{}.sqlite",
+            uuid::Uuid::new_v4()
+        )));
+        let (attempts, attempted) = async_channel::unbounded();
+        let backend: Arc<dyn Backend> = Arc::new(RecordingBackend { attempts });
+        let engine = ChatEngine::open(&database.0, backend.clone(), &Handle::current())
+            .await
+            .expect("open");
+        let session = engine
+            .create_session("Shutdown".to_owned())
+            .await
+            .expect("create");
+        let input = engine
+            .submit(
+                session.id,
+                "Explain tides".to_owned(),
+                InputMode::Queue,
+                ModelSelection {
+                    provider: Provider::OpenAi,
+                    model: "fixture".to_owned(),
+                    account_id: None,
+                    display_name: None,
+                },
+            )
+            .await
+            .expect("submit");
+        let run_id = tokio::time::timeout(Duration::from_secs(5), attempted.recv())
+            .await
+            .expect("the reply is requested")
+            .expect("the backend remains open");
+
+        engine
+            .inner
+            .commands
+            .send(Command::Provider(
+                run_id,
+                ProviderUpdate::Delta("Tides come from".to_owned()),
+            ))
+            .await
+            .expect("inject streamed text without a checkpoint");
+        let streaming = engine
+            .session(session.id)
+            .await
+            .expect("barrier after the delta");
+
+        assert_eq!(streaming.messages[1].content, "Tides come from");
+        assert_eq!(
+            database.stored(session.id).messages[1].content,
+            "",
+            "neither the snapshot nor the journal holds the text before shutdown"
+        );
+
+        engine.shutdown().await.expect("shutdown mid-reply");
+
+        let saved = database.stored(session.id);
+        assert_eq!(saved.messages[1].content, "Tides come from");
+        assert_eq!(saved.messages[1].status, MessageStatus::Interrupted);
+        assert_eq!(saved.runs.len(), 1);
+        assert_eq!(saved.runs[0].status, RunStatus::Stopped);
+        assert!(saved.paused);
+        assert_eq!(saved.pending.len(), 1);
+        assert_eq!(saved.pending[0].message_id, input.message_id);
+
+        let reopened = ChatEngine::open(&database.0, backend, &Handle::current())
+            .await
+            .expect("reopen");
+        let loaded = reopened.session(session.id).await.expect("load reopened");
+
+        assert_eq!(
+            loaded, saved,
+            "reopening neither recovers nor restarts a gracefully stopped reply"
+        );
+        assert!(attempted.is_empty(), "reopening must wait for Resume");
+        reopened.shutdown().await.expect("shutdown reopened engine");
     }
 }
