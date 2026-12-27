@@ -113,7 +113,7 @@ pub(crate) fn show_rendered(
 /// Previews a PDF in the app, a page at a time. Pages are drawn on the Mac as they are
 /// shown, so the PDF never leaves memory and the dialog follows the window's
 /// screen-sharing setting. Its first page is drawn before the dialog opens; when that
-/// fails, a notice says so instead.
+/// fails and no dialog is open, a notice says so instead.
 pub(crate) fn show_pdf(
     title: SharedString,
     data: Arc<Vec<u8>>,
@@ -131,12 +131,14 @@ pub(crate) fn show_pdf(
             let first = drawing.await.and_then(page_source);
             let _ = cx.update(|window, cx| {
                 let Some((image, image_size)) = first else {
-                    window.push_notification(
-                        Notification::error("Try opening the attachment again.")
-                            .title("Couldn't open PDF")
-                            .id::<PdfPageFailed>(),
-                        cx,
-                    );
+                    if !window.has_active_dialog(cx) {
+                        window.push_notification(
+                            Notification::error("Try opening the attachment again.")
+                                .title("Couldn't open PDF")
+                                .id::<PdfPageFailed>(),
+                            cx,
+                        );
+                    }
 
                     return;
                 };
@@ -197,6 +199,8 @@ fn open(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<ImagePreview> {
+    window.remove_notification::<PdfPageFailed>(cx);
+
     // Key, not active: activating Halfstep would take the menu bar from the app
     // in front. Trackpad pinch only reaches the active app, so the preview zooms
     // with Command-scroll, + and - and its buttons instead.
@@ -1261,6 +1265,51 @@ mod tests {
 
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
         assert_eq!(notice_count(&mut cx), 0, "opening it clears the notice");
+    }
+
+    #[gpui::test]
+    fn a_failed_pdf_does_not_cover_a_new_preview(cx: &mut TestAppContext) {
+        let (mut cx, _) = preview_window(cx);
+        let invalid = Arc::new(b"not a pdf".to_vec());
+        let image = bgra_image(vec![u8::MAX; 4], 1, 1).expect("one pixel");
+
+        cx.update(|window, cx| {
+            show_pdf("old.pdf".into(), invalid, 1, window, cx);
+            show_rendered("Diagram".into(), image, window, cx);
+        });
+        cx.run_until_parked();
+        draw(&mut cx);
+        finish_notice_exit(&mut cx);
+
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(
+            notice_count(&mut cx),
+            0,
+            "an earlier PDF failure stays quiet once another preview is open"
+        );
+    }
+
+    #[gpui::test]
+    fn opening_another_preview_clears_an_earlier_pdf_failure(cx: &mut TestAppContext) {
+        let (mut cx, _) = preview_window(cx);
+        open_pdf(Arc::new(b"not a pdf".to_vec()), 1, &mut cx);
+        assert_eq!(notice_count(&mut cx), 1);
+
+        cx.update(|window, cx| {
+            show(
+                "Screenshot".into(),
+                test_image(),
+                size(px(100.), px(100.)),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        draw(&mut cx);
+        finish_notice_exit(&mut cx);
+
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(notice_count(&mut cx), 0);
     }
 
     #[gpui::test]
