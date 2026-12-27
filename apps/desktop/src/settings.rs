@@ -351,6 +351,12 @@ impl SettingsStore {
 /// Rebuilds settings from the fields of `bytes` that parse and validate on their own.
 /// An unreadable zero data retention choice counts as on.
 fn salvage(bytes: &[u8]) -> Settings {
+    #[derive(Deserialize)]
+    struct RetentionChoice {
+        #[serde(default)]
+        openrouter_zero_data_retention: bool,
+    }
+
     let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice(bytes) else {
         return Settings::for_unreadable_file();
     };
@@ -359,17 +365,17 @@ fn salvage(bytes: &[u8]) -> Settings {
 
     for (key, value) in fields {
         let mut candidate = kept.clone();
-        candidate.insert(key.clone(), value);
+        candidate.insert(key, value);
         if let Ok(parsed) = serde_json::from_value::<Settings>(candidate.clone().into())
             && parsed.validate().is_ok()
         {
             kept = candidate;
             settings = parsed;
-        } else if key == "openrouter_zero_data_retention" {
-            kept.insert(key, true.into());
-            settings.openrouter_zero_data_retention = true;
         }
     }
+
+    settings.openrouter_zero_data_retention = serde_json::from_slice::<RetentionChoice>(bytes)
+        .map_or(true, |choice| choice.openrouter_zero_data_retention);
 
     settings
 }
@@ -631,23 +637,37 @@ mod tests {
 
         for (saved, on) in [
             (
+                r#"{"openrouter_zero_data_retention":true,"openrouter_zero_data_retention":false,"opacity":80}"#,
+                true,
+            ),
+            (
                 r#"{"openrouter_zero_data_retention":"yes","opacity":80}"#,
                 true,
             ),
             (
-                r#"{"openrouter_zero_data_retention":true,"opacity":40}"#,
+                r#"{"openrouter_zero_data_retention":null,"opacity":80}"#,
                 true,
             ),
             (
-                r#"{"openrouter_zero_data_retention":false,"opacity":40}"#,
+                r#"{"openrouter_zero_data_retention":true,"appearance":"sepia","opacity":80}"#,
+                true,
+            ),
+            (
+                r#"{"openrouter_zero_data_retention":false,"appearance":"sepia","opacity":80}"#,
                 false,
             ),
+            (r#"{"appearance":"sepia","opacity":80}"#, false),
         ] {
             fs::write(store.file.path(), saved).expect("write partly invalid settings");
 
             let loaded = store.load().expect("salvage settings");
             let problem = loaded.problem.expect("the problem is reported");
 
+            assert_eq!(loaded.settings.opacity, 80, "{saved}");
+            assert_eq!(
+                fs::read_to_string(store.unreadable_path()).expect("read kept original"),
+                saved
+            );
             assert_eq!(
                 loaded.settings.openrouter_zero_data_retention, on,
                 "{saved}"
