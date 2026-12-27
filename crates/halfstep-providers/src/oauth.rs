@@ -14,7 +14,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
+    task::JoinSet,
 };
 use url::Url;
 
@@ -34,6 +35,10 @@ const SCOPES: &str =
 const DYNAMIC_CLIENT: &str = "dynamic_agent_client";
 /// Seconds an access token is trusted when the token response omits `expires_in`.
 const DEFAULT_TOKEN_LIFETIME: u64 = 300;
+/// Callback sockets read at once; further connections wait in the listener's backlog.
+const CALLBACK_READ_LIMIT: usize = 16;
+/// How long a silent callback socket, such as a browser preconnect, may hold a read slot.
+const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) enum LoginChoice {
     Selected,
@@ -153,41 +158,41 @@ impl PendingLogin {
     }
 
     async fn callback(&self) -> Result<Callback, BackendError> {
-        loop {
-            let (mut socket, peer) = self.listener.accept().await.map_err(|_| {
-                failure(
-                    FailureKind::Interrupted,
-                    "The sign-in callback listener stopped. Try again.",
-                )
-            })?;
-            let parsed = tokio::time::timeout(Duration::from_secs(2), async {
-                if !peer.ip().is_loopback() {
-                    return None;
-                }
-                let mut request = Vec::new();
-                let mut buffer = [0u8; 1024];
-                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") && request.len() < 8192
-                {
-                    let read = socket.read(&mut buffer).await.ok()?;
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buffer[..read]);
-                }
-                let request = String::from_utf8(request).ok()?;
+        let mut reads = JoinSet::new();
 
+        loop {
+            let read = tokio::select! {
+                accepted = self.listener.accept(), if reads.len() < CALLBACK_READ_LIMIT => {
+                    let (socket, peer) = accepted.map_err(|_| {
+                        failure(
+                            FailureKind::Interrupted,
+                            "The sign-in callback listener stopped. Try again.",
+                        )
+                    })?;
+
+                    if peer.ip().is_loopback() {
+                        reads.spawn(read_callback_request(socket));
+                    }
+
+                    continue;
+                }
+                Some(read) = reads.join_next() => read,
+            };
+
+            let Ok(Some((mut socket, request))) = read else {
+                continue;
+            };
+
+            let parsed = std::str::from_utf8(&request).ok().and_then(|request| {
                 parse_callback(
-                    &request,
+                    request,
                     &self.redirect_uri,
                     self.state.secret(),
                     self.previous
                         .as_ref()
                         .map(|account| account.client_id.as_str()),
                 )
-            })
-            .await
-            .ok()
-            .flatten();
+            });
             let (status, body) = match &parsed {
                 Some(Ok(_)) => (
                     "200 OK",
@@ -313,6 +318,24 @@ pub(crate) async fn begin(
         verifier,
         previous,
     })
+}
+
+/// Only complete headers reach the sign-in attempt. Idle and incomplete sockets close silently.
+async fn read_callback_request(mut socket: TcpStream) -> Option<(TcpStream, Vec<u8>)> {
+    tokio::time::timeout(CALLBACK_READ_TIMEOUT, async move {
+        let mut input = (&mut socket).take(8192);
+        let mut request = Vec::with_capacity(1024);
+
+        while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            if input.read_buf(&mut request).await.ok()? == 0 {
+                return None;
+            }
+        }
+
+        Some((socket, request))
+    })
+    .await
+    .ok()?
 }
 
 struct Callback {
@@ -1322,7 +1345,7 @@ pub(crate) mod tests {
     }
 
     /// Reads one request's headers and its `content-length` body.
-    async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+    async fn read_request(stream: &mut TcpStream) -> String {
         let mut request = Vec::new();
         let mut buffer = [0; 4096];
 
@@ -1471,20 +1494,18 @@ pub(crate) mod tests {
         let connections = Connections::with_vault(Arc::new(MemoryVault::default())).unwrap();
         let login = begin(&connections, LoginChoice::New).await.unwrap();
         let address = login.listener.local_addr().unwrap();
-        let valid = format!(
-            "GET /auth/callback?state={}&code=valid&client_id=issued HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            login.state.secret()
-        );
+        let valid = valid_callback(&login);
         let task = tokio::spawn(async move { login.callback().await });
-        for (request, status) in [
-            ("GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n".to_owned(), "400"),
-            ("GET /auth/callback?state=wrong&code=bad&client_id=issued HTTP/1.1\r\nHost: localhost\r\n\r\n".to_owned(), "400"),
-            (valid, "200"),
+
+        for (target, status) in [
+            ("/favicon.ico", "400"),
+            (
+                "/auth/callback?state=wrong&code=bad&client_id=issued",
+                "400",
+            ),
+            (valid.as_str(), "200"),
         ] {
-            let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
-            socket.write_all(request.as_bytes()).await.unwrap();
-            let mut response = String::new();
-            socket.read_to_string(&mut response).await.unwrap();
+            let response = send_callback(address, target).await;
             assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
         }
 
@@ -1492,7 +1513,7 @@ pub(crate) mod tests {
     }
 
     async fn send_callback(address: std::net::SocketAddr, target: &str) -> String {
-        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut socket = TcpStream::connect(address).await.unwrap();
         socket
             .write_all(format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
             .await
@@ -1501,6 +1522,116 @@ pub(crate) mod tests {
         socket.read_to_string(&mut response).await.unwrap();
 
         response
+    }
+
+    fn valid_callback(login: &PendingLogin) -> String {
+        format!(
+            "/auth/callback?state={}&code=valid&client_id=issued",
+            login.state.secret()
+        )
+    }
+
+    async fn preconnect(address: std::net::SocketAddr, count: usize) -> Vec<TcpStream> {
+        let mut sockets = Vec::new();
+        for _ in 0..count {
+            sockets.push(TcpStream::connect(address).await.unwrap());
+        }
+
+        sockets
+    }
+
+    async fn assert_closed_without_reply(sockets: Vec<TcpStream>) {
+        for mut socket in sockets {
+            assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_preconnects_do_not_delay_the_callback_and_close_with_it() {
+        let connections = Connections::with_vault(Arc::new(MemoryVault::default())).unwrap();
+        let login = begin(&connections, LoginChoice::New).await.unwrap();
+        let address = login.listener.local_addr().unwrap();
+        let target = valid_callback(&login);
+        let idle = preconnect(address, CALLBACK_READ_LIMIT - 1).await;
+
+        tokio::time::timeout(CALLBACK_READ_TIMEOUT / 2, async {
+            let task = tokio::spawn(async move { login.callback().await });
+            let response = send_callback(address, &target).await;
+
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert_eq!(task.await.unwrap().unwrap().code, "valid");
+            assert_closed_without_reply(idle).await;
+        })
+        .await
+        .expect("the callback finishes before any idle read expires");
+    }
+
+    #[tokio::test]
+    async fn a_matching_request_without_complete_headers_cannot_finish_sign_in() {
+        let connections = Connections::with_vault(Arc::new(MemoryVault::default())).unwrap();
+        let login = begin(&connections, LoginChoice::New).await.unwrap();
+        let address = login.listener.local_addr().unwrap();
+        let target = valid_callback(&login);
+        let task = tokio::spawn(async move { login.callback().await });
+
+        tokio::time::timeout(CALLBACK_READ_TIMEOUT, async {
+            let mut socket = TcpStream::connect(address).await.unwrap();
+            let mut request = format!("GET {target} HTTP/1.1\r\nX-Padding: ");
+            request.extend(std::iter::repeat_n('x', 8192 - request.len()));
+            socket.write_all(request.as_bytes()).await.unwrap();
+            assert_closed_without_reply(vec![socket]).await;
+
+            let response = send_callback(address, &target).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert_eq!(task.await.unwrap().unwrap().code, "valid");
+        })
+        .await
+        .expect("an oversized header releases its slot without waiting for more data");
+    }
+
+    #[tokio::test]
+    async fn canceling_sign_in_closes_outstanding_reads() {
+        let connections = Connections::with_vault(Arc::new(MemoryVault::default())).unwrap();
+        let login = begin(&connections, LoginChoice::New).await.unwrap();
+        let address = login.listener.local_addr().unwrap();
+        let idle = preconnect(address, CALLBACK_READ_LIMIT - 1).await;
+
+        tokio::time::timeout(CALLBACK_READ_TIMEOUT / 2, async {
+            let task = tokio::spawn(login.finish());
+            let response = send_callback(address, "/favicon.ico").await;
+
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert_closed_without_reply(idle).await;
+        })
+        .await
+        .expect("cancellation does not wait for idle reads to expire");
+    }
+
+    #[tokio::test]
+    async fn a_callback_behind_saturated_reads_waits_for_one_read_timeout() {
+        let connections = Connections::with_vault(Arc::new(MemoryVault::default())).unwrap();
+        let login = begin(&connections, LoginChoice::New).await.unwrap();
+        let address = login.listener.local_addr().unwrap();
+        let target = valid_callback(&login);
+        let idle = preconnect(address, CALLBACK_READ_LIMIT).await;
+        let started = std::time::Instant::now();
+        let task = tokio::spawn(async move { login.callback().await });
+
+        tokio::time::timeout(CALLBACK_READ_TIMEOUT * 3, async {
+            let response = send_callback(address, &target).await;
+
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(
+                started.elapsed() >= CALLBACK_READ_TIMEOUT,
+                "read more than {CALLBACK_READ_LIMIT} sockets at once"
+            );
+            assert_eq!(task.await.unwrap().unwrap().code, "valid");
+            assert_closed_without_reply(idle).await;
+        })
+        .await
+        .expect("expired reads release their slots together");
     }
 
     #[tokio::test]
