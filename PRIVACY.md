@@ -121,7 +121,8 @@ routing for replies, titles, summaries and suggestions. Halfstep asks OpenRouter
 for providers listed as zero data retention that do not collect prompts
 (`provider.zdr: true` and `provider.data_collection: "deny"`). If none can serve
 the model, the request fails. Automatic titles and suggestions can fail quietly.
-Retries keep the original request's settings, even if you change the switch.
+Automatic retries on another model keep the original request's retention setting.
+Choosing **Resume** sends a new request using your current settings.
 When the switch is off, Halfstep omits both fields and your account settings apply.
 
 OpenRouter may still use providers that keep data for safety checks. To exclude
