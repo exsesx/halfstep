@@ -115,14 +115,12 @@ impl ConversationInfo {
     }
 }
 
-/// A visible assistant row counts while streaming or after a partial answer,
-/// but a failure notice alone is not a reply.
+/// Count the streaming placeholder, but not a status notice without an answer.
 fn is_reply(message: &Message) -> bool {
-    let error_only = message.status == MessageStatus::Failed
-        && message.content.is_empty()
-        && message.images.is_empty();
-
-    message.role == Role::Assistant && !error_only
+    message.role == Role::Assistant
+        && (message.status == MessageStatus::Streaming
+            || !message.content.trim().is_empty()
+            || !message.images.is_empty())
 }
 
 fn model_label(selection: &ModelSelection) -> String {
@@ -319,13 +317,15 @@ mod tests {
         let session = attempts(&[
             ("alpha", "Stopped", "Interrupted", ""),
             ("beta", "Failed", "Failed", ""),
+            ("gamma", "Failed", "Failed", " \n\t"),
+            ("delta", "Stopped", "Interrupted", " \n\t"),
         ]);
 
         let info = ConversationInfo::new(&session);
 
         assert_eq!(
-            info.messages, 2,
-            "the failure is visible but the empty stop is hidden"
+            info.messages, 4,
+            "only the empty stop is hidden; status notices stay visible"
         );
         assert!(info.models.is_empty());
     }
