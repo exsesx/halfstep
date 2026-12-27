@@ -58,8 +58,11 @@
 //! Queued inputs can be steered now, withdrawn, edited in place, or held while the user
 //! edits them. Withdrawing deletes the input's images and pins and blanks its text in
 //! every journal record, so exports keep only that it was accepted and withdrawn.
-//! Editing an input or changing the chat context likewise blanks the text it replaces. A held input stops dispatch at that point until it is saved, removed,
-//! or released; holds live only in the worker, so a restart releases them.
+//! Editing an input, updating or removing a pin, and changing the title or chat context
+//! likewise clear the text they replace from earlier journal records; exports also hide
+//! superseded pins and titles that older builds left there. A held input stops dispatch
+//! at that point until it is saved, removed, or released. Holds live only in the worker,
+//! so a restart releases them.
 //!
 //! Stop and provider failure leave the unfinished inputs queued and the conversation
 //! paused. Resume retries the same batch; when the earlier attempt left text, the

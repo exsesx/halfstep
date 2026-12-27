@@ -485,6 +485,36 @@ async fn open(database: &TestDb, backend: &Arc<CountingBackend>) -> ChatEngine {
         .expect("open migrated storage")
 }
 
+fn pinned(source: &Value, content: &str) -> Value {
+    json!({
+        "kind": "pinned",
+        "record": {"kind": "Pin", "source_message_id": source, "content": content}
+    })
+}
+
+/// Replaces a version 1 session's snapshot and journal.
+fn rewrite_v1(connection: &Connection, session: &Value, journal: &[Value]) {
+    let id = session["id"].as_str().expect("fixture id");
+    connection
+        .execute(
+            "UPDATE sessions SET snapshot = ?2 WHERE id = ?1",
+            params![id, session.to_string()],
+        )
+        .expect("rewrite legacy snapshot");
+    connection
+        .execute("DELETE FROM events WHERE session_id = ?1", [id])
+        .expect("clear legacy journal");
+
+    for event in journal {
+        connection
+            .execute(
+                "INSERT INTO events (session_id, payload) VALUES (?1, ?2)",
+                params![id, event.to_string()],
+            )
+            .expect("insert legacy journal row");
+    }
+}
+
 async fn legacy_pin_and_title_history(database: &TestDb, backend: &Arc<CountingBackend>) {
     populate_v1(database);
     let engine = open(database, backend).await;
@@ -494,20 +524,14 @@ async fn legacy_pin_and_title_history(database: &TestDb, backend: &Arc<CountingB
     let session = stored_snapshot(&connection, DONE);
     let source = &session["messages"][0]["id"];
     let other = &session["messages"][1]["id"];
-    let pin = |id: &Value, content: &str| {
-        json!({
-            "kind": "pinned",
-            "record": {"kind": "Pin", "source_message_id": id, "content": content}
-        })
-    };
     let history = [
         json!({"kind": "accepted", "message": session["messages"][0], "title": "Question"}),
         json!({"kind": "dequeued", "message_id": other, "title": "Legacy fallback"}),
         json!({"kind": "edited", "message_id": source, "content": "Question", "title": "Edited title"}),
         json!({"kind": "title_set", "title": "Old name", "edited": true}),
         json!({"kind": "title_set", "title": session["title"], "edited": false}),
-        pin(source, "Replaced pin"),
-        pin(other, "Removed pin"),
+        pinned(source, "Replaced pin"),
+        pinned(other, "Removed pin"),
         json!({"kind": "unpinned", "source_message_id": other}),
         json!({"kind": "pinned", "record": session["working_state"][0]}),
         json!({
@@ -577,6 +601,105 @@ async fn legacy_pin_and_title_exports_hide_replaced_text_without_rewriting_histo
     expect_blanked(&mut expected, "/record/content", "Removed pin");
 
     assert_eq!(export["journal"], json!(expected));
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn exports_keep_every_active_legacy_duplicate_pin_and_hide_replaced_ones() {
+    let database = TestDb::new();
+    populate_v1(&database);
+    let connection = database.connect();
+    let mut session = legacy_sessions().swap_remove(0);
+    let source = session["messages"][0]["id"].clone();
+    let other = session["messages"][1]["id"].clone();
+    let unpinned = |source: &Value| json!({"kind": "unpinned", "source_message_id": source});
+    let journal = [
+        pinned(&source, "Active twice"),
+        pinned(&source, "Replaced"),
+        pinned(&source, "Active once"),
+        pinned(&source, "Active twice"),
+        pinned(&source, "Active twice"),
+        pinned(&other, "Pinned again"),
+        unpinned(&other),
+        pinned(&other, "Active once"),
+        pinned(&other, "Pinned again"),
+    ];
+    let mut active: Vec<_> = [3, 2, 4, 8, 8]
+        .map(|index: usize| journal[index]["record"].clone())
+        .into();
+    active.push(json!({
+        "kind": "Correction", "source_message_id": source, "content": "Replaced"
+    }));
+    session["working_state"] = json!(active);
+    rewrite_v1(&connection, &session, &journal);
+
+    let backend = Arc::new(CountingBackend::default());
+    let engine = open(&database, &backend).await;
+    let id = summary(&engine.list_sessions().await.unwrap(), DONE).id;
+    let export: Value = serde_json::from_str(&engine.export_session(id).await.unwrap()).unwrap();
+
+    let mut expected = journal.to_vec();
+    for replaced in [0, 1, 5, 7] {
+        expected[replaced]["record"]["content"] = json!("");
+        expected[replaced]["superseded"] = json!(true);
+    }
+    assert_eq!(export["session"]["working_state"], json!(active));
+    assert_eq!(export["journal"], json!(expected));
+    assert_eq!(stored_journal(&connection, DONE), journal);
+
+    let source_id = engine.session(id).await.unwrap().messages[0].id;
+    engine.unpin(id, source_id).await.unwrap();
+    engine
+        .pin(id, source_id, "Active twice".into())
+        .await
+        .unwrap();
+    let export: Value = serde_json::from_str(&engine.export_session(id).await.unwrap()).unwrap();
+
+    for replaced in [2, 3, 4] {
+        expected[replaced]["record"]["content"] = json!("");
+        expected[replaced]["superseded"] = json!(true);
+    }
+    expected.extend([unpinned(&source), pinned(&source, "Active twice")]);
+    assert_eq!(export["journal"], json!(expected));
+    assert_eq!(backend.0.load(Ordering::Relaxed), 0);
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn withdrawing_the_titling_input_clears_its_title_from_another_inputs_stored_record() {
+    let database = TestDb::new();
+    populate_v1(&database);
+    let connection = database.connect();
+    let mut session = legacy_sessions().swap_remove(1);
+    session["title"] = json!("First");
+    session["runs"] = json!([]);
+    session["messages"].as_array_mut().unwrap().remove(1);
+    session["working_state"] = json!([]);
+    let earlier = "11000000-0000-4000-8000-000000000009";
+    let journal = [
+        json!({"kind": "created"}),
+        json!({"kind": "dequeued", "message_id": earlier, "title": "First"}),
+    ];
+    rewrite_v1(&connection, &session, &journal);
+
+    let backend = Arc::new(CountingBackend::default());
+    let engine = open(&database, &backend).await;
+    let id = summary(&engine.list_sessions().await.unwrap(), WAITING).id;
+    let first = engine.session(id).await.unwrap().messages[0].id;
+    assert_eq!(stored_journal(&connection, WAITING), journal);
+
+    let withdrawn = engine.remove_queued(id, first).await.unwrap();
+
+    assert_eq!(withdrawn.title, "Second");
+    assert_eq!(
+        stored_journal(&connection, WAITING),
+        [
+            json!({"kind": "created"}),
+            json!({"kind": "dequeued", "message_id": earlier}),
+            json!({"kind": "dequeued", "message_id": first}),
+        ]
+    );
+    assert_eq!(backend.0.load(Ordering::Relaxed), 0);
     engine.shutdown().await.unwrap();
 }
 
