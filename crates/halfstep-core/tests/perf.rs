@@ -5,8 +5,8 @@
 //! ```
 //!
 //! `HALFSTEP_PERF_TURNS` sets the number of turns (500 by default). Each turn sends
-//! about 2 KB and streams about 2 KB back. The fixture model accepts a million input
-//! tokens, so no summary is written and the whole history is sent every turn.
+//! about 2 KB and streams about 2 KB back. The fixture model has no practical
+//! context limit, so each request includes the full history without a summary.
 //!
 //! Bytes written per turn are the write-ahead log's growth during the turn. A read
 //! transaction held for the turn keeps automatic checkpoints from reusing the log,
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use async_channel::{Receiver, Sender};
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatRequest, ChatStream, EngineEvent,
-    FailureKind, InputMode, ModelSelection, Provider, SessionId, StreamEvent,
+    FailureKind, InputMode, ModelSelection, Provider, RequestPurpose, SessionId, StreamEvent,
 };
 use rusqlite::Connection;
 use tokio::runtime::Handle;
@@ -48,6 +48,8 @@ impl Drop for TestDb {
 }
 
 struct Attempt {
+    purpose: RequestPurpose,
+    message_count: usize,
     output: Sender<Result<StreamEvent, BackendError>>,
 }
 
@@ -56,11 +58,15 @@ struct TestBackend {
 }
 
 impl Backend for TestBackend {
-    fn stream(&self, _request: ChatRequest) -> BackendFuture<'_> {
+    fn stream(&self, request: ChatRequest) -> BackendFuture<'_> {
         Box::pin(async move {
             let (output, receiver) = async_channel::bounded(REPLY_CHUNKS + 1);
             self.requests
-                .send(Attempt { output })
+                .send(Attempt {
+                    purpose: request.purpose,
+                    message_count: request.messages.len(),
+                    output,
+                })
                 .await
                 .map_err(|_| BackendError::new(FailureKind::Interrupted, "test closed"))?;
             let stream = futures_util::stream::unfold(receiver, |receiver| async move {
@@ -72,7 +78,7 @@ impl Backend for TestBackend {
     }
 
     fn context_window(&self, _selection: &ModelSelection) -> Option<usize> {
-        Some(1_000_000)
+        Some(usize::MAX)
     }
 }
 
@@ -193,8 +199,14 @@ async fn long_conversation() {
             .submit(id, text(turn, "question"), InputMode::Queue, model())
             .await
             .expect("submit");
-        let attempt = attempts.recv().await.expect("the backend is asked");
+        let attempt = tokio::time::timeout(Duration::from_secs(60), attempts.recv())
+            .await
+            .expect("the request starts")
+            .expect("the backend is asked");
         latencies.push(submitted.elapsed().as_secs_f64() * 1_000.);
+
+        assert_eq!(attempt.purpose, RequestPurpose::Reply, "turn {turn}");
+        assert_eq!(attempt.message_count, 2 * turn + 1, "expected full history");
 
         let reply = text(turn, "answer");
         let chunk = reply.len() / REPLY_CHUNKS;
