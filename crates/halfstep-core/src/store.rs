@@ -495,7 +495,7 @@ fn export(connection: &Connection, id: SessionId) -> Result<String, ChatError> {
         journal.push(serde_json::from_str(&row?)?);
     }
 
-    journal::redact_legacy_history(&mut journal, &session.title);
+    journal::redact_legacy_history(&mut journal, &session);
     let mut images = Vec::new();
 
     for message in &session.messages {
@@ -520,6 +520,9 @@ fn export(connection: &Connection, id: SessionId) -> Result<String, ChatError> {
 ///
 /// The deltas it absorbs are deleted. Every committed record moves the watermark to
 /// itself, so the rows after the old watermark are exactly those deltas.
+///
+/// When `event` replaces the title, copies in earlier records are cleared first. Callers
+/// redact other replaced or withdrawn text in the same transaction.
 fn write_snapshot(
     transaction: &Transaction<'_>,
     session: &SessionSnapshot,

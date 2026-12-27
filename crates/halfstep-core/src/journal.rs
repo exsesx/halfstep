@@ -4,14 +4,14 @@
 //! onto their snapshot and are deleted once a snapshot absorbs them. They exist for exports, so a record that copies a user's text
 //! names where it keeps it, and withdrawing or replacing that text blanks every copy.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
     Compaction, Failure, InputMode, Message, MessageId, ModelSelection, Run, RunId, RunStatus,
-    WorkingState, WorkingStateKind,
+    SessionSnapshot, WorkingState, WorkingStateKind,
 };
 
 /// A committed change, journaled with the snapshot it produced.
@@ -42,6 +42,8 @@ pub(crate) enum JournalEvent {
     },
     Dequeued {
         message_id: MessageId,
+        /// Tells the store that the withdrawal replaced the title, so it clears earlier
+        /// copies. Never journaled or exported.
         #[serde(skip)]
         retitled: bool,
     },
@@ -128,23 +130,48 @@ impl JournalEvent {
 
 /// Older builds kept replaced pins and titles. Walk one conversation newest first,
 /// since an unpin ends a pin and a withdrawal can change the title without recording it.
-pub(crate) fn redact_legacy_history(journal: &mut [Value], title: &str) {
-    let mut seen_pin_sources = HashSet::new();
-    let mut current_title = Some(title);
+///
+/// Old snapshots can hold several active pins for one source. Each keeps only its newest
+/// matching record, so replaced text stays hidden even when a later pin repeats it.
+pub(crate) fn redact_legacy_history(journal: &mut [Value], session: &SessionSnapshot) {
+    let mut active_pins: HashMap<String, HashMap<&str, usize>> = HashMap::new();
+    let mut current_title = Some(session.title.as_str());
+
+    for pin in &session.working_state {
+        if pin.kind == WorkingStateKind::Pin {
+            *active_pins
+                .entry(pin.source_message_id.to_string())
+                .or_default()
+                .entry(&pin.content)
+                .or_default() += 1;
+        }
+    }
 
     for event in journal.iter_mut().rev() {
         match event["kind"].as_str() {
             Some("unpinned") => {
                 if let Some(source) = event["source_message_id"].as_str() {
-                    seen_pin_sources.insert(source.to_owned());
+                    active_pins.remove(source);
                 }
             }
             Some("pinned") if matches!(event["record"]["kind"].as_str(), Some("Pin") | None) => {
-                if let Some(source) = event["record"]["source_message_id"].as_str()
-                    && !seen_pin_sources.insert(source.to_owned())
+                let record = &event["record"];
+                let (Some(source), Some(content)) = (
+                    record["source_message_id"].as_str(),
+                    record["content"].as_str().filter(|text| !text.is_empty()),
+                ) else {
+                    continue;
+                };
+
+                match active_pins
+                    .get_mut(source)
+                    .and_then(|pins| pins.get_mut(content))
                 {
-                    event["record"]["content"] = Value::from("");
-                    event["superseded"] = Value::Bool(true);
+                    Some(unmatched) if *unmatched > 0 => *unmatched -= 1,
+                    _ => {
+                        event["record"]["content"] = Value::from("");
+                        event["superseded"] = Value::Bool(true);
+                    }
                 }
             }
             Some(kind @ ("title_set" | "accepted" | "edited" | "dequeued"))
@@ -244,10 +271,7 @@ mod tests {
 
     use super::*;
     use crate::store::Store;
-    use crate::{
-        FailureKind, ImageAttachment, ImageId, ImageInput, MessageStatus, Provider, Role,
-        SessionSnapshot,
-    };
+    use crate::{FailureKind, ImageAttachment, ImageId, ImageInput, MessageStatus, Provider, Role};
 
     const SECRET: &str = "withdrawn-secret-text";
 
