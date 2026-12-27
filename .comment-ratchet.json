@@ -1,11 +1,11 @@
 {
-  "max_total": 345,
+  "max_total": 344,
   "files": {
     "apps/desktop/src/appearance.rs": 6,
     "apps/desktop/src/chat_view.rs": 85,
     "apps/desktop/src/chat_view/attachments.rs": 23,
     "apps/desktop/src/chat_view/chat_context.rs": 6,
-    "apps/desktop/src/chat_view/context_info.rs": 5,
+    "apps/desktop/src/chat_view/context_info.rs": 4,
     "apps/desktop/src/chat_view/dictation.rs": 8,
     "apps/desktop/src/chat_view/export.rs": 3,
     "apps/desktop/src/chat_view/history.rs": 9,
