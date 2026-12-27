@@ -502,11 +502,11 @@ pub enum EngineEvent {
         text: String,
     },
     SessionDeleted(SessionId),
-    StorageFailed(String),
+    StorageFailed(ChatError),
 }
 
 /// Errors the caller can present without examining provider-specific types.
-#[derive(Debug, Clone, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ChatError {
     #[error("chat worker is closed")]
     Closed,
