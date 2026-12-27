@@ -650,7 +650,7 @@ fn cut(text: &str, limit: usize) -> String {
 mod tests {
     use super::*;
     use crate::chat_view::{ChatView, alignment_tests::fixture_with};
-    use gpui_kit::{Bounds, TestAppContext, VisualTestContext, size};
+    use gpui_kit::{TestAppContext, VisualTestContext, size};
     use halfstep_core::SessionSnapshot;
 
     const CITED_URL: &str =
@@ -934,12 +934,6 @@ mod tests {
         }
     }
 
-    fn bounds(cx: &mut VisualTestContext, selector: &str) -> Option<Bounds<gpui_kit::Pixels>> {
-        let selector: &'static str = Box::leak(selector.to_owned().into_boxed_str());
-
-        cx.debug_bounds(selector)
-    }
-
     #[gpui::test]
     fn a_citation_is_a_pill_whose_card_stays_inside_the_window(cx: &mut TestAppContext) {
         // Leading the reply puts the pill at the column's left edge, where a card
@@ -949,7 +943,9 @@ mod tests {
              agent's website sources."
         );
         let (mut cx, _) = open(reply(&content), cx);
-        let pill = bounds(&mut cx, "source-pill github.com").expect("inline pill drawn");
+        let pill = cx
+            .debug_bounds("source-pill github.com")
+            .expect("inline pill drawn");
 
         cx.simulate_mouse_move(pill.center(), None, Default::default());
         draw(&mut cx);
@@ -958,7 +954,9 @@ mod tests {
         cx.run_until_parked();
         draw(&mut cx);
 
-        let card = bounds(&mut cx, "source-card github.com").expect("card shown on hover");
+        let card = cx
+            .debug_bounds("source-card github.com")
+            .expect("card shown on hover");
         assert!(
             card.size.width / 2. > pill.center().x,
             "a centered card would overflow, so this checks clamping: {card:?}, {pill:?}"
@@ -973,8 +971,13 @@ mod tests {
             "card inside the right edge: {card:?}"
         );
 
-        let row = bounds(&mut cx, "message-1-sources").expect("uncited source listed");
-        assert!(bounds(&mut cx, "source-pill hermes-agent.nousresearch.com").is_some());
+        let row = cx
+            .debug_bounds("message-1-sources")
+            .expect("uncited source listed");
+        assert!(
+            cx.debug_bounds("source-pill hermes-agent.nousresearch.com")
+                .is_some()
+        );
         assert!(row.top() > pill.bottom(), "the row sits under the reply");
     }
 
@@ -982,7 +985,9 @@ mod tests {
     fn clicking_a_pill_opens_its_page(cx: &mut TestAppContext) {
         let content = format!("The docs ([github.com](<{CITED_URL}>)).");
         let (mut cx, _) = open(reply(&content), cx);
-        let pill = bounds(&mut cx, "source-pill github.com").expect("inline pill drawn");
+        let pill = cx
+            .debug_bounds("source-pill github.com")
+            .expect("inline pill drawn");
 
         cx.simulate_click(pill.center(), Default::default());
 
@@ -997,8 +1002,8 @@ mod tests {
         );
         let (mut cx, view) = open(reply(&content), cx);
 
-        assert!(bounds(&mut cx, "source-pill github.com").is_some());
-        assert!(bounds(&mut cx, "message-1-sources").is_none());
+        assert!(cx.debug_bounds("source-pill github.com").is_some());
+        assert!(cx.debug_bounds("message-1-sources").is_none());
         let displayed = view.read_with(&cx, |chat, _| chat.message_views[1].displayed.clone());
         assert!(
             !displayed.contains("([") && !displayed.contains(">))"),
