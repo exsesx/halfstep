@@ -1271,6 +1271,14 @@ async fn first_accepted_input_titles_default_sessions_with_a_unicode_character_b
             expected,
             "later inputs must not rename history"
         );
+        let export = engine.export_session(session.id).await.expect("export");
+        let export: serde_json::Value = serde_json::from_str(&export).expect("export JSON");
+        let first = &export["journal"][1];
+        if original_title == "My explicit title" {
+            assert!(first.get("title").is_none());
+        } else {
+            assert_eq!(first["title"], expected);
+        }
     }
 
     while let Ok(attempt) = requests.try_recv() {
@@ -1801,6 +1809,16 @@ async fn pin_updates_and_unpin_removes_legacy_duplicates_while_retired_correctio
         3,
         "identical repeated pins do not journal another mutation"
     );
+    let source_id = source.message_id.to_string();
+    for event in journal.iter().filter(|event| event["kind"] == "pinned") {
+        if event["record"]["source_message_id"] == source_id {
+            assert_eq!(event["record"]["content"], "");
+            assert_eq!(event["superseded"], true);
+        } else {
+            assert_eq!(event["record"], serde_json::json!(other_pin));
+            assert!(event.get("superseded").is_none());
+        }
+    }
     assert_eq!(journal.last().expect("unpin event")["kind"], "unpinned");
     assert_eq!(
         journal.last().expect("unpin event")["source_message_id"],
@@ -3198,7 +3216,14 @@ async fn editing_the_first_queued_input_retitles_from_the_new_text() {
         .expect("edit the queued input");
     let after_edit = engine.export_session(session.id).await.expect("export");
     assert!(!after_edit.contains("Original"), "{after_edit}");
-    assert!(after_edit.contains("Edited headline"));
+    let after_edit: serde_json::Value = serde_json::from_str(&after_edit).expect("export JSON");
+    let edit = after_edit["journal"]
+        .as_array()
+        .expect("journal")
+        .last()
+        .expect("edit");
+    assert_eq!(edit["kind"], "edited");
+    assert_eq!(edit["title"], edited.title);
     let withdrawn = engine
         .remove_queued(session.id, first.message_id)
         .await

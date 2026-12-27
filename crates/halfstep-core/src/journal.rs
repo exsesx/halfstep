@@ -4,11 +4,14 @@
 //! onto their snapshot and are deleted once a snapshot absorbs them. They exist for exports, so a record that copies a user's text
 //! names where it keeps it, and withdrawing or replacing that text blanks every copy.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{
     Compaction, Failure, InputMode, Message, MessageId, ModelSelection, Run, RunId, RunStatus,
-    WorkingState,
+    WorkingState, WorkingStateKind,
 };
 
 /// A committed change, journaled with the snapshot it produced.
@@ -39,6 +42,8 @@ pub(crate) enum JournalEvent {
     },
     Dequeued {
         message_id: MessageId,
+        #[serde(skip)]
+        retitled: bool,
     },
     /// A queued input's replacement text, and the first-line title taken from it.
     Edited {
@@ -101,8 +106,62 @@ impl JournalEvent {
     pub(crate) fn supersedes(&self) -> Option<(&'static [Redaction], Option<MessageId>)> {
         match self {
             Self::Edited { message_id, .. } => Some((EDITED, Some(*message_id))),
+            Self::Pinned { record } if record.kind == WorkingStateKind::Pin => {
+                Some((&[PIN], Some(record.source_message_id)))
+            }
+            Self::Unpinned { source_message_id } => Some((&[PIN], Some(*source_message_id))),
             Self::ChatContextSet { .. } => Some((CHAT_CONTEXT_REPLACED, None)),
             _ => None,
+        }
+    }
+
+    pub(crate) fn replaces_title(&self) -> bool {
+        matches!(
+            self,
+            Self::TitleSet { .. }
+                | Self::Accepted { title: Some(_), .. }
+                | Self::Edited { title: Some(_), .. }
+                | Self::Dequeued { retitled: true, .. }
+        )
+    }
+}
+
+/// Older builds kept replaced pins and titles. Walk one conversation newest first,
+/// since an unpin ends a pin and a withdrawal can change the title without recording it.
+pub(crate) fn redact_legacy_history(journal: &mut [Value], title: &str) {
+    let mut seen_pin_sources = HashSet::new();
+    let mut current_title = Some(title);
+
+    for event in journal.iter_mut().rev() {
+        match event["kind"].as_str() {
+            Some("unpinned") => {
+                if let Some(source) = event["source_message_id"].as_str() {
+                    seen_pin_sources.insert(source.to_owned());
+                }
+            }
+            Some("pinned") if matches!(event["record"]["kind"].as_str(), Some("Pin") | None) => {
+                if let Some(source) = event["record"]["source_message_id"].as_str()
+                    && !seen_pin_sources.insert(source.to_owned())
+                {
+                    event["record"]["content"] = Value::from("");
+                    event["superseded"] = Value::Bool(true);
+                }
+            }
+            Some(kind @ ("title_set" | "accepted" | "edited" | "dequeued"))
+                if event["title"].is_string() =>
+            {
+                if current_title.take() == event["title"].as_str() {
+                    continue;
+                }
+
+                if kind == "title_set" {
+                    event["title"] = Value::from("");
+                    event["superseded"] = Value::Bool(true);
+                } else if let Some(fields) = event.as_object_mut() {
+                    fields.remove("title");
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -120,6 +179,13 @@ pub(crate) struct Redaction {
     pub remove: &'static [&'static str],
 }
 
+const PIN: Redaction = Redaction {
+    kind: "pinned",
+    message_id: Some("$.record.source_message_id"),
+    blank: &["$.record.content"],
+    remove: &[],
+};
+
 /// Every record that keeps a copy of a queued input's text, images, or a title taken
 /// from it, so withdrawing the input leaves only that it was accepted and withdrawn.
 pub(crate) const WITHDRAWN: &[Redaction] = &[
@@ -135,12 +201,7 @@ pub(crate) const WITHDRAWN: &[Redaction] = &[
         blank: &["$.content"],
         remove: &["$.title"],
     },
-    Redaction {
-        kind: "pinned",
-        message_id: Some("$.record.source_message_id"),
-        blank: &["$.record.content"],
-        remove: &[],
-    },
+    PIN,
 ];
 
 /// The copies of a queued input's text, and of a title taken from it, that editing
@@ -181,13 +242,11 @@ pub(crate) struct OutputDelta<'text> {
 mod tests {
     use std::path::Path;
 
-    use serde_json::Value;
-
     use super::*;
     use crate::store::Store;
     use crate::{
         FailureKind, ImageAttachment, ImageId, ImageInput, MessageStatus, Provider, Role,
-        SessionSnapshot, WorkingStateKind,
+        SessionSnapshot,
     };
 
     const SECRET: &str = "withdrawn-secret-text";
@@ -246,6 +305,7 @@ mod tests {
             },
             JournalEvent::Dequeued {
                 message_id: message.id,
+                retitled: false,
             },
             JournalEvent::Edited {
                 message_id: message.id,
@@ -255,6 +315,13 @@ mod tests {
             JournalEvent::Pinned {
                 record: WorkingState {
                     kind: WorkingStateKind::Pin,
+                    source_message_id: message.id,
+                    content: SECRET.to_owned(),
+                },
+            },
+            JournalEvent::Pinned {
+                record: WorkingState {
+                    kind: WorkingStateKind::Correction,
                     source_message_id: message.id,
                     content: SECRET.to_owned(),
                 },
@@ -406,6 +473,7 @@ mod tests {
                 &session,
                 &JournalEvent::Dequeued {
                     message_id: message.id,
+                    retitled: true,
                 },
                 &message,
             )
@@ -413,6 +481,15 @@ mod tests {
 
         let export = store.export(session.id).expect("export");
         assert!(!export.contains(SECRET), "{export}");
+        let export: Value = serde_json::from_str(&export).expect("export JSON");
+        let pin = export["journal"]
+            .as_array()
+            .expect("journal")
+            .iter()
+            .find(|event| event["kind"] == "pinned")
+            .expect("retained pin record");
+        assert_eq!(pin["withdrawn"], true);
+        assert_eq!(pin["superseded"], true);
     }
 
     #[test]
