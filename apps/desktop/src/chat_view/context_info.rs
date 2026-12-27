@@ -1,6 +1,8 @@
 //! What the context screen tells about a conversation: the models that answered
 //! and what it holds, counted by kind.
 
+use std::collections::HashSet;
+
 use gpui_kit::component::{
     ActiveTheme, Sizable, h_flex,
     hover_card::HoverCard,
@@ -11,7 +13,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     AnyElement, App, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, relative,
 };
-use halfstep_core::{ModelSelection, Role, RunStatus, SessionSnapshot, split_message};
+use halfstep_core::{Message, MessageStatus, ModelSelection, Role, SessionSnapshot, split_message};
 
 use super::{attachments, counted, in_transcript};
 use crate::{appearance::UiMetrics, model_names};
@@ -40,19 +42,7 @@ pub(super) struct ConversationInfo {
 impl ConversationInfo {
     pub(super) fn new(session: &SessionSnapshot) -> Self {
         let mut info = Self::default();
-
-        // Failed attempts wrote no reply, so their model did not answer.
-        for run in session
-            .runs
-            .iter()
-            .filter(|run| run.status != RunStatus::Failed)
-        {
-            let name = model_label(&run.selection);
-            match info.models.iter_mut().find(|model| model.name == name) {
-                Some(model) => model.replies += 1,
-                None => info.models.push(ModelUse { name, replies: 1 }),
-            }
-        }
+        let mut replies = HashSet::with_capacity(session.runs.len());
 
         for message in session
             .messages
@@ -60,6 +50,11 @@ impl ConversationInfo {
             .filter(|message| in_transcript(session, message))
         {
             info.messages += 1;
+
+            if is_reply(message) {
+                replies.insert(message.id);
+            }
+
             for image in &message.images {
                 // Only captures are named so; earlier images carry no name.
                 if image.is_pdf() {
@@ -80,6 +75,18 @@ impl ConversationInfo {
                     attachments::TextKind::Code => info.code_files += 1,
                     attachments::TextKind::Prose => info.text_files += 1,
                 }
+            }
+        }
+
+        for run in &session.runs {
+            if !replies.contains(&run.assistant_id) {
+                continue;
+            }
+
+            let name = model_label(&run.selection);
+            match info.models.iter_mut().find(|model| model.name == name) {
+                Some(model) => model.replies += 1,
+                None => info.models.push(ModelUse { name, replies: 1 }),
             }
         }
 
@@ -106,6 +113,16 @@ impl ConversationInfo {
             )
             .collect()
     }
+}
+
+/// A visible assistant row counts while streaming or after a partial answer,
+/// but a failure notice alone is not a reply.
+fn is_reply(message: &Message) -> bool {
+    let error_only = message.status == MessageStatus::Failed
+        && message.content.is_empty()
+        && message.images.is_empty();
+
+    message.role == Role::Assistant && !error_only
 }
 
 fn model_label(selection: &ModelSelection) -> String {
@@ -241,8 +258,93 @@ mod tests {
         }))
     }
 
+    fn attempts(replies: &[(&str, &str, &str, &str)]) -> SessionSnapshot {
+        use serde_json::json;
+
+        let input = "00000000-0000-0000-0000-000000000001";
+        let mut messages = vec![json!({
+            "id": input, "role": "User", "content": "Explain this.",
+            "status": "Complete", "created_at_ms": 0, "run_id": null
+        })];
+        let mut runs = Vec::new();
+
+        for (index, (model, status, message_status, content)) in replies.iter().enumerate() {
+            let run = format!("00000000-0000-0000-0001-{index:012}");
+            let assistant = format!("00000000-0000-0000-0002-{index:012}");
+            messages.push(json!({
+                "id": assistant, "run_id": run, "role": "Assistant",
+                "status": message_status, "content": content, "created_at_ms": index + 1
+            }));
+            runs.push(json!({
+                "id": run, "input_id": input, "assistant_id": assistant,
+                "selection": {"provider": "OpenAi", "model": model}, "status": status,
+                "context": {
+                    "working_state_sources": [], "utf8_bytes": 20,
+                    "budget_bytes": 1000, "resumed_partial": index > 0
+                }
+            }));
+        }
+
+        session(messages.into(), runs.into())
+    }
+
     #[test]
-    fn counts_models_by_first_use_and_contents_by_kind() {
+    fn partial_replies_count_in_first_answer_order_across_retries() {
+        let session = attempts(&[
+            ("alpha", "Failed", "Failed", "The first step"),
+            ("beta", "Stopped", "Interrupted", "Another approach"),
+            ("alpha", "Complete", "Complete", "Here is the answer."),
+        ]);
+
+        let info = ConversationInfo::new(&session);
+
+        assert_eq!(info.messages, 4);
+        assert_eq!(
+            info.models,
+            [
+                ModelUse {
+                    name: "OpenAI API · alpha".to_owned(),
+                    replies: 2
+                },
+                ModelUse {
+                    name: "OpenAI API · beta".to_owned(),
+                    replies: 1
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stop_before_the_first_word_and_an_error_alone_are_not_replies() {
+        let session = attempts(&[
+            ("alpha", "Stopped", "Interrupted", ""),
+            ("beta", "Failed", "Failed", ""),
+        ]);
+
+        let info = ConversationInfo::new(&session);
+
+        assert_eq!(
+            info.messages, 2,
+            "the failure is visible but the empty stop is hidden"
+        );
+        assert!(info.models.is_empty());
+    }
+
+    #[test]
+    fn the_visible_streaming_placeholder_counts_as_the_current_reply() {
+        let session = attempts(&[("alpha", "Running", "Streaming", "")]);
+
+        let info = ConversationInfo::new(&session);
+
+        assert_eq!(info.messages, 2);
+        assert!(matches!(
+            info.models.as_slice(),
+            [ModelUse { replies: 1, .. }]
+        ));
+    }
+
+    #[test]
+    fn counts_contents_by_kind() {
         let image = |id: u8, name: Option<&str>| {
             serde_json::json!({
                 "id": format!("00000000-0000-0000-0000-0000000000a{id}"),
