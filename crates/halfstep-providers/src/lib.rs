@@ -77,6 +77,12 @@
 //!   picks its own engine: the model reads it natively where it can, and otherwise
 //!   OpenRouter runs Mistral OCR, billed per page to the user's account, which keeps
 //!   scans and tables for every model.
+//! - Zero data retention is a request setting only on OpenRouter.
+//!   [`Connections::set_openrouter_zero_data_retention`] adds `provider.zdr: true` and
+//!   `provider.data_collection: "deny"` to every request, whatever its purpose, and
+//!   limits PDFs to the `native` engine. Off sends neither field, so the account's own
+//!   privacy settings apply. OpenAI and Anthropic offer it only by agreement;
+//!   `store:false` does not replace one.
 //! - Next-message suggestions and conversation titles use the connection's fast
 //!   sibling model from the loaded account catalog ([`Connections::suggestion_model`]), with reasoning off or at its lowest level
 //!   and a small output limit where the API accepts one. Titles reach the core's

@@ -19,7 +19,8 @@ Local storage does not make cloud inference local or end-to-end encrypted.
   If settings cannot be parsed or validated, the original bytes are copied to
   `settings.json.unreadable`. Halfstep keeps that copy, because after settings are
   saved again it is the only record of your original values; delete it yourself
-  once you no longer need it.
+  once you no longer need it. If your choice for **Zero data retention on
+  OpenRouter** cannot be read, Halfstep turns it on and says so.
 - Loaded model lists, each with the account it came from but no credentials, are
   kept in `model-catalogs.json` there, so the model menu fills before a refresh.
 - An empty `instance.lock` file in the same directory keeps two Halfstep processes
@@ -109,11 +110,29 @@ implicitly without extra request fields. Cache retention follows the provider's
 policy. Summaries, suggestions and titles do not request caching, but an upstream
 may still cache automatically.
 
-ChatGPT, OpenAI API, and Gemini Interactions API requests use `store: false`. This
-is a request setting, not a promise about all provider-side logging or retention.
-Provider terms and account controls still apply. OpenAI API, Anthropic, Gemini, and
-OpenRouter credentials use their own billing and data policies, separately from a
-ChatGPT plan.
+ChatGPT, OpenAI API, and Gemini Interactions API requests use `store: false`, for
+replies, titles, summaries and suggestions alike. This is a request setting, not a
+promise about all provider-side logging or retention. Provider terms and account
+controls still apply. OpenAI API, Anthropic, Gemini, and OpenRouter credentials use
+their own billing and data policies, separately from a ChatGPT plan.
+
+**Zero data retention on OpenRouter** (Settings > Advanced, off by default) limits
+routing for replies, titles, summaries and suggestions. Halfstep asks OpenRouter
+for providers listed as zero data retention that do not collect prompts
+(`provider.zdr: true` and `provider.data_collection: "deny"`). If none can serve
+the model, the request fails. Automatic titles and suggestions can fail quietly.
+Retries keep the original request's settings, even if you change the switch.
+When the switch is off, Halfstep omits both fields and your account settings apply.
+
+OpenRouter may still use providers that keep data for safety checks. To exclude
+them, choose **ZDR only** in your OpenRouter privacy settings. Providers may cache
+prompts in memory. The switch does not change what OpenRouter itself records.
+
+OpenAI and Anthropic offer zero data retention for API keys only through an
+agreement with your organization. Halfstep cannot turn it on or check it. Without
+one, `store: false` does not stop OpenAI from keeping API data for abuse
+monitoring for up to 30 days by default. Check your agreement for coverage of
+web search, web fetch and prompt caching. ChatGPT sign-in follows your plan's terms instead.
 
 Screen capture is an explicit one-shot action. It excludes Halfstep from its own
 capture and encodes a JPEG in memory, with a maximum 2576-pixel long edge and 5 MiB
@@ -130,7 +149,8 @@ you chose, just like an image. Its file name stays on your Mac, and the provider
 receives it as `document.pdf`. On OpenRouter, if the model you chose can't read PDFs
 itself, OpenRouter converts the PDF with Mistral OCR before passing it on. Mistral
 then processes the document's contents, and OpenRouter bills a small per-page fee to
-your account.
+your account. If you enable **Zero data retention on OpenRouter**, Halfstep requests
+native PDF processing instead. A model that cannot read the PDF itself fails.
 
 A long paste or an attached text file becomes a card in the draft. Its text is sent
 as part of the message, wrapped with the name it was attached under (the file name,

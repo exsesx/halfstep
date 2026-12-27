@@ -283,12 +283,13 @@ impl Halfstep {
         let (settings, settings_error) = match settings_store.load() {
             Ok(loaded) => (loaded.settings, loaded.problem),
             Err(error) => (
-                Settings::default(),
+                Settings::for_unreadable_file(),
                 Some(format!(
-                    "Could not read settings: {error}. Defaults are active until you quit."
+                    "Could not read settings: {error}. Defaults are active until you quit, with zero data retention on OpenRouter turned on."
                 )),
             ),
         };
+        connections.set_openrouter_zero_data_retention(settings.openrouter_zero_data_retention);
         cx.set_global(UiMetrics {
             density: settings.density,
             key_labels: settings.key_labels,
@@ -956,6 +957,8 @@ impl Halfstep {
             self.chat
                 .update(cx, |chat, cx| chat.set_instructions(text, cx));
         }
+        self.connections
+            .set_openrouter_zero_data_retention(settings.openrouter_zero_data_retention);
         self.settings = settings;
         self.persist_settings(cx);
     }

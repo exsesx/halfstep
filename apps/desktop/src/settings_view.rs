@@ -840,6 +840,13 @@ impl SettingsView {
             |settings, enabled| settings.standard_pointer = enabled,
             cx,
         );
+        let zero_data_retention = self.switch(
+            "openrouter-zero-data-retention",
+            "Zero data retention on OpenRouter",
+            self.settings.openrouter_zero_data_retention,
+            |settings, enabled| settings.openrouter_zero_data_retention = enabled,
+            cx,
+        );
 
         vec![
             settings_section(
@@ -848,6 +855,33 @@ impl SettingsView {
                     compact_at_control.into_any_element(),
                     cx,
                 )],
+                cx,
+            ),
+            settings_section(
+                "Data retention",
+                [
+                    setting_row(
+                        "Zero data retention on OpenRouter",
+                        "Use only providers OpenRouter lists as zero data retention for replies, titles, summaries and suggestions. Requests fail if none qualify. PDFs require a model that can read them directly.",
+                        Some(
+                            div()
+                                .debug_selector(|| "zero-data-retention-switch".to_owned())
+                                .child(zero_data_retention)
+                                .into_any_element(),
+                        ),
+                        cx,
+                    )
+                    .child(caption(
+                        "Some providers may still keep data for safety checks. To exclude them, choose ZDR only in your OpenRouter privacy settings.",
+                        cx,
+                    )),
+                    setting_row(
+                        "OpenAI and Anthropic API keys",
+                        "Zero data retention requires an agreement with the provider. Halfstep can’t enable or verify it.",
+                        None,
+                        cx,
+                    ),
+                ],
                 cx,
             ),
             settings_section(
@@ -1274,6 +1308,85 @@ mod screen_sharing_layout_tests {
             row.size.height > switch.size.height,
             "the help text wraps instead of running off the panel: {row:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod data_retention_tests {
+    use std::{cell::Cell, rc::Rc, time::Duration};
+
+    use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext, px, size};
+    use halfstep_providers::Connections;
+
+    use super::{SettingsEvent, SettingsTab, SettingsView, UiMetrics};
+    use crate::{
+        connections_view::ConnectionsView, model_picker::ModelChoices, settings::Settings,
+    };
+
+    #[gpui::test]
+    fn advanced_offers_openrouter_zero_data_retention(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.set_global(UiMetrics::default());
+        let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+        let (window, view) =
+            crate::test_support::open_window(cx, Some(size(px(440.), px(800.))), |window, cx| {
+                let connections_view = cx.new(|cx| {
+                    ConnectionsView::new(
+                        Connections::new().expect("connections need no credentials"),
+                        runtime.handle().clone(),
+                        None,
+                        ModelChoices::default(),
+                        None,
+                        window,
+                        cx,
+                    )
+                });
+
+                SettingsView::new(&Settings::default(), connections_view, None, window, cx)
+            });
+        let change = Rc::new(Cell::new(None));
+        let mut cx = VisualTestContext::from_window(window, cx);
+        cx.update(|window, cx| {
+            let change = Rc::clone(&change);
+            cx.subscribe(&view, move |_, event, _| {
+                if let SettingsEvent::Change(settings) = event {
+                    change.set(Some(settings.openrouter_zero_data_retention));
+                }
+            })
+            .detach();
+            view.update(cx, |view, cx| {
+                view.open(Some(SettingsTab::Advanced), true, window, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+
+        for enabled in [true, false] {
+            let switch = cx
+                .debug_bounds("zero-data-retention-switch")
+                .expect("switch laid out");
+            let gutter = UiMetrics::default().spacing(20.);
+            assert!(switch.right() <= px(440.) - gutter + px(0.5), "{switch:?}");
+
+            cx.simulate_click(switch.center(), Default::default());
+            assert_eq!(change.take(), Some(enabled));
+
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    let settings = Settings {
+                        openrouter_zero_data_retention: enabled,
+                        ..Settings::default()
+                    };
+                    view.show_settings(&settings, true, cx);
+                });
+                window.draw(cx).clear(cx);
+            });
+        }
     }
 }
 

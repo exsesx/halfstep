@@ -4,7 +4,7 @@ use std::{
     future::Future,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -16,7 +16,9 @@ use tokio::sync::{Mutex, Notify};
 
 use crate::{
     credentials::{self, Keychain, Vault},
-    failure, oauth, responses, rig_backend, suggestions,
+    failure, oauth, responses,
+    rig_backend::{self, OpenRouterRouting},
+    suggestions,
 };
 
 /// A model returned by the explicitly selected provider's live catalog.
@@ -117,6 +119,9 @@ pub(crate) struct Inner {
     /// Origin of the ChatGPT identity server; tests point it at a loopback server.
     pub auth_origin: String,
     pub resource_origin: String,
+    /// OpenRouter's API; tests point it at a loopback server.
+    openrouter_url: String,
+    openrouter_zero_data_retention: AtomicBool,
     pub catalogs: RwLock<ModelCatalogs>,
     /// Lazily populated in-memory mirror of the vault so turns, titles, suggestions,
     /// and status checks do not pay macOS Keychain IPC on every call.
@@ -180,6 +185,10 @@ impl Connections {
                 vault,
                 auth_origin: crate::oauth::ISSUER.to_owned(),
                 resource_origin: "https://api.openai.com/v1".to_owned(),
+                openrouter_url: rig_core::providers::openai::wire::OPENROUTER
+                    .base_url
+                    .to_owned(),
+                openrouter_zero_data_retention: AtomicBool::new(false),
                 catalogs: RwLock::default(),
                 cached_credentials: RwLock::default(),
                 cached_identity_keys: RwLock::default(),
@@ -243,6 +252,28 @@ impl Connections {
                 resource_origin: origin,
                 ..inner
             }),
+        }
+    }
+
+    /// Limits later OpenRouter requests to zero data retention providers, or lifts the limit.
+    ///
+    /// Each reply, title, summary, or suggestion reads this once, so a retry on another
+    /// model keeps the limit its first attempt had.
+    pub fn set_openrouter_zero_data_retention(&self, enabled: bool) {
+        self.inner
+            .openrouter_zero_data_retention
+            .store(enabled, Ordering::Release);
+    }
+
+    fn openrouter_routing(&self) -> OpenRouterRouting {
+        if self
+            .inner
+            .openrouter_zero_data_retention
+            .load(Ordering::Acquire)
+        {
+            OpenRouterRouting::ZeroRetention
+        } else {
+            OpenRouterRouting::AccountDefault
         }
     }
 
@@ -530,7 +561,7 @@ impl Backend for Connections {
                 return self.stream_fast_suggestion(request).await;
             }
 
-            self.send_request(&request, false)
+            self.send_request(&request, false, self.openrouter_routing())
                 .await
                 .map_err(|error| error.during(Operation::Inference))
         })
@@ -556,6 +587,7 @@ impl Connections {
         &self,
         request: &ChatRequest,
         auxiliary: bool,
+        openrouter_routing: OpenRouterRouting,
     ) -> Result<halfstep_core::ChatStream, BackendError> {
         if request.selection.model.trim().is_empty() {
             return Err(failure(
@@ -589,7 +621,24 @@ impl Connections {
         let key = self.api_key(request.selection.provider).await?;
         let completion = prepare_completion(request, auxiliary, &metadata)?;
 
-        rig_backend::send(&request.selection, key, completion, &self.inner.inference)
+        rig_backend::send(
+            &request.selection,
+            key,
+            completion,
+            &self.inner.inference,
+            &self.inner.openrouter_url,
+            openrouter_routing,
+        )
+    }
+
+    async fn send_auxiliary(
+        &self,
+        request: &ChatRequest,
+        openrouter_routing: OpenRouterRouting,
+    ) -> Result<halfstep_core::ChatStream, BackendError> {
+        self.send_request(request, true, openrouter_routing)
+            .await
+            .map_err(|error| error.during(Operation::Inference))
     }
 
     /// Streams a title or suggestion on exactly the requested model with reduced reasoning.
@@ -600,9 +649,8 @@ impl Connections {
         &self,
         request: ChatRequest,
     ) -> Result<halfstep_core::ChatStream, BackendError> {
-        self.send_request(&request, true)
+        self.send_auxiliary(&request, self.openrouter_routing())
             .await
-            .map_err(|error| error.during(Operation::Inference))
     }
 
     /// Uses an available fast sibling; an unavailable sibling retries once on the chat model.
@@ -623,14 +671,15 @@ impl Connections {
         let mut fast = request.clone();
         fast.selection = suggested;
         let owner = self.clone();
+        let routing = self.openrouter_routing();
 
         Ok(Box::pin(async_stream::try_stream! {
             let mut retried = false;
-            let mut stream = match owner.stream_suggestion(fast).await {
+            let mut stream = match owner.send_auxiliary(&fast, routing).await {
                 Ok(stream) => stream,
                 Err(error) if error.kind() == FailureKind::ModelUnavailable => {
                     retried = true;
-                    owner.stream_suggestion(request.clone()).await?
+                    owner.send_auxiliary(&request, routing).await?
                 }
                 Err(error) => Err(error)?,
             };
@@ -639,7 +688,7 @@ impl Connections {
                 match event {
                     Err(error) if !received && !retried && error.kind() == FailureKind::ModelUnavailable => {
                         retried = true;
-                        stream = owner.stream_suggestion(request.clone()).await?;
+                        stream = owner.send_auxiliary(&request, routing).await?;
                     }
                     event => {
                         let event = event?;
@@ -791,6 +840,193 @@ mod tests {
             connections.suggestion_model(&request.selection),
             request.selection
         );
+    }
+
+    const ROUTER_REPLY: &str = "data: {\"id\":\"gen-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    const ROUTER_PARTIAL: &str = "data: {\"id\":\"gen-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi\"},\"finish_reason\":null}]}\n\n";
+
+    fn router_error(code: u16) -> String {
+        serde_json::json!({"error": {"code": code, "message": "private-body-marker"}}).to_string()
+    }
+
+    /// Connections with only an OpenRouter key, sending to a loopback `url`.
+    fn router_connections(url: String) -> Connections {
+        let vault = MemoryVault::default();
+        vault
+            .0
+            .lock()
+            .unwrap()
+            .api_keys
+            .insert("openrouter".into(), "test-key".into());
+
+        let mut connections = Connections::with_vault(Arc::new(vault)).unwrap();
+        let inner = Arc::get_mut(&mut connections.inner).expect("new connections");
+        inner.openrouter_url = url;
+        inner.inference = crate::network::builder().no_proxy().build().unwrap().into();
+
+        connections
+    }
+
+    fn assert_router_reply(events: &[Result<halfstep_core::StreamEvent, BackendError>]) {
+        use halfstep_core::StreamEvent::{Completed, TextDelta};
+
+        assert!(
+            matches!(events, [Ok(TextDelta(text)), Ok(Completed { .. })] if text == "Hi"),
+            "{events:?}"
+        );
+    }
+
+    fn router_request(purpose: RequestPurpose) -> ChatRequest {
+        let mut request = crate::responses::tests::request();
+        request.selection = halfstep_core::ModelSelection {
+            provider: Provider::OpenRouter,
+            model: "anthropic/claude-opus-5.5".into(),
+            account_id: None,
+            display_name: None,
+        };
+        request.purpose = purpose;
+
+        request
+    }
+
+    #[tokio::test]
+    async fn zero_data_retention_limits_every_openrouter_request_and_its_pdf_reading() {
+        use futures_util::StreamExt;
+
+        for enabled in [false, true] {
+            for purpose in [
+                RequestPurpose::Reply,
+                RequestPurpose::Summary,
+                RequestPurpose::Title,
+                RequestPurpose::Suggestion,
+            ] {
+                for pdf in [false, true] {
+                    let (url, server) =
+                        oauth::tests::resource_server(vec![(200, ROUTER_REPLY.into())]).await;
+                    let connections = router_connections(url);
+                    let backend = connections.clone();
+                    connections.set_openrouter_zero_data_retention(enabled);
+
+                    let mut request = router_request(purpose);
+                    if purpose == RequestPurpose::Reply {
+                        request.web = halfstep_core::WebAccess::Search;
+                    }
+
+                    if pdf {
+                        request.messages[1]
+                            .images
+                            .push(crate::images::tests::pdf_fixture());
+                    }
+
+                    let events: Vec<_> = backend.stream(request).await.unwrap().collect().await;
+                    let body = server.await.unwrap().remove(0);
+
+                    assert_router_reply(&events);
+                    assert!(body.get("tools").is_none());
+                    assert_eq!(
+                        body.get("cache_control").is_some(),
+                        purpose == RequestPurpose::Reply
+                    );
+                    assert_eq!(
+                        body.get("provider").cloned(),
+                        enabled
+                            .then(|| serde_json::json!({"data_collection": "deny", "zdr": true})),
+                        "{purpose:?}"
+                    );
+                    assert_eq!(
+                        body.get("plugins").cloned(),
+                        (enabled && pdf).then(|| {
+                            serde_json::json!([{"id": "file-parser", "pdf": {"engine": "native"}}])
+                        }),
+                        "{purpose:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fast_sibling_retry_keeps_the_zero_data_retention_it_started_with() {
+        use futures_util::StreamExt;
+
+        for purpose in [RequestPurpose::Title, RequestPurpose::Suggestion] {
+            for failure in [
+                (404, router_error(404)),
+                (200, format!("data: {}\n\n", router_error(404))),
+            ] {
+                let (url, server) =
+                    oauth::tests::resource_server(vec![failure, (200, ROUTER_REPLY.into())]).await;
+                let connections = router_connections(url);
+                connections.restore_catalog(
+                    Provider::OpenRouter,
+                    None,
+                    vec![AvailableModel {
+                        id: "anthropic/claude-haiku-5.5".into(),
+                        name: "Haiku".into(),
+                        metadata: Default::default(),
+                    }],
+                );
+                connections.set_openrouter_zero_data_retention(true);
+                let stream = connections.stream(router_request(purpose)).await.unwrap();
+                connections.set_openrouter_zero_data_retention(false);
+
+                let events: Vec<_> = stream.collect().await;
+                let bodies = server.await.unwrap();
+
+                assert_router_reply(&events);
+                assert_eq!(bodies[0]["model"], "anthropic/claude-haiku-5.5");
+                assert_eq!(bodies[1]["model"], "anthropic/claude-opus-5.5");
+                for body in bodies {
+                    assert_eq!(
+                        body["provider"],
+                        serde_json::json!({"data_collection": "deny", "zdr": true})
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unroutable_openrouter_requests_mention_zero_data_retention_only_while_it_is_on() {
+        use futures_util::StreamExt;
+
+        for (code, kind, retryable, routing) in [
+            (404, FailureKind::ModelUnavailable, false, true),
+            (503, FailureKind::ProviderUnavailable, true, true),
+            (401, FailureKind::Authentication, false, false),
+        ] {
+            let streamed = format!("data: {}\n\n", router_error(code));
+            for reply in [
+                (code, router_error(code)),
+                (200, streamed.clone()),
+                (200, format!("{ROUTER_PARTIAL}{streamed}")),
+            ] {
+                for enabled in [false, true] {
+                    let (url, server) = oauth::tests::resource_server(vec![reply.clone()]).await;
+                    let connections = router_connections(url);
+                    connections.set_openrouter_zero_data_retention(enabled);
+
+                    let events: Vec<_> = connections
+                        .stream(router_request(RequestPurpose::Reply))
+                        .await
+                        .unwrap()
+                        .collect()
+                        .await;
+                    server.await.unwrap();
+                    let error = events.last().unwrap().as_ref().unwrap_err();
+
+                    assert_eq!(error.kind(), kind);
+                    assert_eq!(error.is_retryable(), retryable);
+                    assert_eq!(error.diagnostic().http_status, Some(code));
+                    assert_eq!(
+                        error.message().contains("zero data retention"),
+                        enabled && routing,
+                        "{error}"
+                    );
+                    assert!(!format!("{events:?}").contains("private-body-marker"));
+                }
+            }
+        }
     }
 
     #[tokio::test]

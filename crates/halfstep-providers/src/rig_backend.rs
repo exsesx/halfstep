@@ -10,7 +10,10 @@ use rig_core::{
     completion::{CacheRetention, CompletionRequest, Media, Place, ReplayTarget},
     error::ErrorKind,
     message::{AssistantContent, Message, UserContent},
-    providers::{anthropic, gemini, openai},
+    providers::{
+        anthropic, gemini, openai,
+        openrouter::extension::{DataCollection, OpenRouterOptions, ProviderPreferences},
+    },
     streaming::{Item, StreamEvent as RigEvent},
 };
 use rig_reqwest::ReqwestClient;
@@ -19,6 +22,15 @@ use crate::{
     ModelMetadata, TokenUsage, context_windows, emit_usage, failure, fast_mode, images, reasoning,
     responses, unreachable_provider, web,
 };
+
+/// Which of OpenRouter's providers may serve a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenRouterRouting {
+    /// Any provider the user's OpenRouter account allows.
+    AccountDefault,
+    /// Only providers with zero data retention that do not collect prompts.
+    ZeroRetention,
+}
 
 pub(crate) fn request(request: &ChatRequest) -> Result<CompletionRequest, BackendError> {
     images::validate_roles(request)?;
@@ -153,12 +165,50 @@ fn cache_reply(completion: CompletionRequest, request: &ChatRequest) -> Completi
     }
 }
 
+/// Limits an OpenRouter request to zero data retention providers.
+///
+/// The limit covers model providers, not OpenRouter's own PDF parsing, which falls
+/// back to Mistral OCR. A request with a PDF therefore also asks for the model's own
+/// reading, and fails on a model without it.
+fn zero_retention(completion: CompletionRequest) -> CompletionRequest {
+    let mut options = OpenRouterOptions::new().provider(
+        ProviderPreferences::new()
+            .zdr(true)
+            .data_collection(DataCollection::Deny),
+    );
+    if user_content(&completion).any(|content| matches!(content, UserContent::Document(_))) {
+        options = options.plugin(serde_json::json!({
+            "id": "file-parser",
+            "pdf": { "engine": "native" },
+        }));
+    }
+
+    completion.provider_option(options)
+}
+
+/// Adds zero data retention as a possible cause when OpenRouter could not route a request.
+///
+/// The status alone cannot prove the cause, so the wording stays conditional.
+fn zero_retention_failure(error: BackendError) -> BackendError {
+    let unroutable = error.kind() == FailureKind::ModelUnavailable
+        || error.diagnostic().http_status == Some(503);
+    if !unroutable {
+        return error;
+    }
+
+    error.with_message("OpenRouter may have no provider that supports zero data retention for this request. Try another model or try again later. You can review this setting in Settings > Advanced.")
+}
+
 /// Streams a prepared completion; see [`request`].
+///
+/// `openrouter_url` and `openrouter_routing` apply to OpenRouter requests only.
 pub(crate) fn send(
     selection: &ModelSelection,
     key: String,
     completion: CompletionRequest,
     http: &ReqwestClient,
+    openrouter_url: &str,
+    openrouter_routing: OpenRouterRouting,
 ) -> Result<ChatStream, BackendError> {
     let model = &selection.model;
     let stream = match selection.provider {
@@ -184,8 +234,21 @@ pub(crate) fn send(
             target.stream(completion)
         }
         Provider::OpenRouter => {
-            let target = openrouter(key).connect(http.clone()).chat(model);
+            let target = openrouter(key)
+                .with_base_url(openrouter_url)
+                .connect(http.clone())
+                .chat(model);
             ensure_image_support(&target.wire, model, &completion)?;
+
+            if openrouter_routing == OpenRouterRouting::ZeroRetention {
+                let stream = target.stream(zero_retention(completion)).map_err(error)?;
+                let events = adapt_stream(stream, selection.provider);
+
+                return Ok(Box::pin(
+                    events.map(|event| event.map_err(zero_retention_failure)),
+                ));
+            }
+
             target.stream(completion)
         }
         Provider::ChatGpt => {
@@ -202,6 +265,17 @@ pub(crate) fn send(
 
 fn openrouter(key: String) -> openai::OpenAIConfig {
     openai::OpenAIConfig::with_key(&openai::wire::OPENROUTER, key)
+}
+
+/// Every part of the user messages in `request`.
+fn user_content(request: &CompletionRequest) -> impl Iterator<Item = &UserContent> {
+    request
+        .chat_history
+        .iter()
+        .flat_map(|message| match &**message {
+            Message::User { content } => content.as_slice(),
+            Message::Assistant(_) | Message::System { .. } => &[],
+        })
 }
 
 fn ensure_image_support(
@@ -223,14 +297,7 @@ fn ensure_image_support(
         }
     }
 
-    let mut documents = request
-        .chat_history
-        .iter()
-        .flat_map(|message| match &**message {
-            Message::User { content } => content.as_slice(),
-            Message::Assistant(_) | Message::System { .. } => &[],
-        });
-    if documents.any(|content| {
+    if user_content(request).any(|content| {
         matches!(content, UserContent::Document(document) if !target.encodes(model, Media::Document(document)))
     }) {
         return Err(failure(
@@ -601,6 +668,8 @@ mod tests {
             "test-key".into(),
             request(&input).unwrap(),
             &http,
+            openai::wire::OPENROUTER.base_url,
+            OpenRouterRouting::AccountDefault,
         ) {
             Err(error) => error,
             Ok(_) => panic!("text-only model must reject image without issuing a request"),
@@ -803,6 +872,52 @@ mod tests {
 
             input.selection.provider = Provider::OpenAi;
             assert!(openai_body(&input).get("prompt_cache_key").is_none());
+        }
+    }
+
+    #[test]
+    fn storage_is_off_for_every_purpose_on_the_apis_that_offer_it() {
+        let mut input = crate::responses::tests::request();
+
+        for purpose in [
+            RequestPurpose::Reply,
+            RequestPurpose::Summary,
+            RequestPurpose::Title,
+            RequestPurpose::Suggestion,
+        ] {
+            input.purpose = purpose;
+            let auxiliary = matches!(purpose, RequestPurpose::Title | RequestPurpose::Suggestion);
+
+            for (provider, model, store) in [
+                (Provider::OpenAi, "gpt-6-luna", Some(false)),
+                (Provider::Gemini, "gemini-3.8-flash", Some(false)),
+                (Provider::Anthropic, "claude-opus-5-5", None),
+                (Provider::OpenRouter, "openai/gpt-6-luna", None),
+            ] {
+                input.selection.provider = provider;
+                input.selection.model = model.into();
+                let metadata = ModelMetadata::default();
+                let completion = if auxiliary {
+                    crate::suggestions::completion(&input, &metadata)
+                } else {
+                    reply_completion(&input, &metadata)
+                };
+                let body = encoded_for(&input.selection, completion.unwrap());
+
+                assert_eq!(
+                    body.get("store").and_then(Value::as_bool),
+                    store,
+                    "{provider:?} {purpose:?}"
+                );
+            }
+
+            input.selection.provider = Provider::ChatGpt;
+            let chatgpt = if auxiliary {
+                crate::suggestions::responses_body(&input)
+            } else {
+                responses::reply_body(&input, &ModelMetadata::default())
+            };
+            assert_eq!(chatgpt.unwrap()["store"], false, "{purpose:?}");
         }
     }
 
