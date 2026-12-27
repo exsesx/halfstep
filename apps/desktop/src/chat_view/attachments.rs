@@ -75,7 +75,7 @@ fn readable_size(bytes: usize) -> String {
 
     match bytes {
         bytes if bytes < KB => format!("{bytes} bytes"),
-        bytes if bytes < KB * KB => format!("{} KB", bytes.div_ceil(KB)),
+        bytes if bytes <= (KB - 1) * KB => format!("{} KB", bytes.div_ceil(KB)),
         bytes => format!("{:.1} MB", bytes as f64 / (KB * KB) as f64),
     }
 }
@@ -990,8 +990,15 @@ mod tests {
     #[test]
     fn sizes_read_in_bytes_kilobytes_and_megabytes() {
         assert_eq!(readable_size(900), "900 bytes");
+        assert_eq!(readable_size(1_023), "1023 bytes");
+        assert_eq!(readable_size(1_024), "1 KB");
         assert_eq!(readable_size(4_097), "5 KB");
+        assert_eq!(readable_size(1_047_552), "1023 KB");
+        assert_eq!(readable_size(1_047_553), "1.0 MB");
+        assert_eq!(readable_size(1_048_576), "1.0 MB");
         assert_eq!(readable_size(1_572_864), "1.5 MB");
+
+        assert_eq!(pdf_description(Some(2), 1_048_575), "2 pages · 1.0 MB");
         assert_eq!(text_description("one"), "1 line · 3 bytes");
         assert_eq!(text_description("a\nb\n"), "2 lines · 4 bytes");
     }
