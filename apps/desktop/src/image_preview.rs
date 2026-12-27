@@ -9,10 +9,12 @@ use gpui_kit::component::{
     ActiveTheme, Disableable, Sizable, WindowExt,
     button::{Button, ButtonGroup, ButtonVariants},
     dialog::DialogEntrance,
-    h_flex, v_flex,
+    h_flex,
+    notification::Notification,
+    v_flex,
 };
 use gpui_kit::{
-    App, AppContext, Bounds, Context, Entity, FocusHandle, FontWeight, Image, ImageSource,
+    Anchor, App, AppContext, Bounds, Context, Entity, FocusHandle, FontWeight, Image, ImageSource,
     KeyDownEvent, MouseButton, ObjectFit, Path, PathBuilder, Pixels, Point, Render, RenderImage,
     ScrollEvent, SharedString, Size, Window, assets, canvas, div, img, point, prelude::*, px, size,
 };
@@ -41,6 +43,10 @@ const PDF_PAGE_EDGE: usize = 2000;
 /// Drawn pages kept on each side of the one shown. A page is about 16 MB of pixels,
 /// so the rest are dropped and drawn again if the reader comes back.
 const KEPT_PAGES: usize = 2;
+
+/// Keys the notice that a PDF page could not be shown, so a retry replaces it
+/// instead of stacking.
+struct PdfPageFailed;
 
 /// Previews an attached image under `title`, its name. The decoded image leaves
 /// GPUI's asset cache and sprite atlas when the preview closes.
@@ -106,7 +112,8 @@ pub(crate) fn show_rendered(
 
 /// Previews a PDF in the app, a page at a time. Pages are drawn on the Mac as they are
 /// shown, so the PDF never leaves memory and the dialog follows the window's
-/// screen-sharing setting. Its first page is drawn before the dialog opens.
+/// screen-sharing setting. Its first page is drawn before the dialog opens; when that
+/// fails, a notice says so instead.
 pub(crate) fn show_pdf(
     title: SharedString,
     data: Arc<Vec<u8>>,
@@ -114,17 +121,23 @@ pub(crate) fn show_pdf(
     window: &mut Window,
     cx: &mut App,
 ) {
+    window.remove_notification::<PdfPageFailed>(cx);
     let drawing = cx.background_spawn({
         let data = data.clone();
         async move { halfstep_macos::pdf_page_image(&data, 1, PDF_PAGE_EDGE, true) }
     });
     window
         .spawn(cx, async move |cx| {
-            let Some(first) = drawing.await else {
-                return;
-            };
+            let first = drawing.await.and_then(page_source);
             let _ = cx.update(|window, cx| {
-                let Some((image, image_size)) = page_source(first) else {
+                let Some((image, image_size)) = first else {
+                    window.push_notification(
+                        Notification::error("Try opening the attachment again.")
+                            .title("Couldn't open PDF")
+                            .id::<PdfPageFailed>(),
+                        cx,
+                    );
+
                     return;
                 };
                 let viewer = open(title, image.clone().into(), image_size, window, cx);
@@ -200,6 +213,12 @@ fn open(
             .close_button(false)
             .p(layout.padding)
             .width(layout.dialog_width)
+            .on_close({
+                let viewer = dialog_viewer.clone();
+                move |_, window, cx| {
+                    viewer.update(cx, |viewer, cx| viewer.abandon_page(window, cx));
+                }
+            })
             .child(dialog_viewer.clone())
     });
     focus.focus(window, cx);
@@ -390,7 +409,7 @@ impl ImagePreview {
     }
 
     /// Shows page `number` of the PDF, drawing it first if it has not been drawn.
-    fn go_to_page(&mut self, number: usize, cx: &mut Context<Self>) {
+    fn go_to_page(&mut self, number: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pdf) = self.pdf.as_mut() else {
             return;
         };
@@ -398,6 +417,7 @@ impl ImagePreview {
             return;
         }
 
+        window.remove_notification::<PdfPageFailed>(cx);
         pdf.requested = number;
         if let Some((image, image_size)) = pdf.drawn.get(&number).cloned() {
             pdf.shown = number;
@@ -418,22 +438,25 @@ impl ImagePreview {
             halfstep_macos::pdf_page_image(&data, number, PDF_PAGE_EDGE, true)
         });
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let page = drawing.await.and_then(page_source);
-            let _ = this.update(cx, |this, cx| this.page_drawn(number, page, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.page_drawn(number, page, window, cx)
+            });
         })
         .detach();
     }
 
     /// Shows page `number` with its number once drawn, unless a later request moved
-    /// on. A page that could not be drawn leaves the shown page in place, and asking
-    /// for it again retries. A page drawn twice, when the reader came back to it
-    /// before its first drawing finished, keeps the first image, which may be on
-    /// screen already.
+    /// on. A page that could not be drawn leaves the shown page in place with a notice
+    /// at the bottom, clear of the page and close buttons, and asking for it again
+    /// retries. A page drawn twice, when the reader came back to it before its first
+    /// drawing finished, keeps the first image, which may be on screen already.
     fn page_drawn(
         &mut self,
         number: usize,
         page: Option<(Arc<RenderImage>, Size<Pixels>)>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(pdf) = self.pdf.as_mut() else {
@@ -470,9 +493,30 @@ impl ImagePreview {
                 pdf.shown = number;
                 self.show_page(image.into(), image_size);
             }
-            None => pdf.requested = pdf.shown,
+            None => {
+                pdf.requested = pdf.shown;
+                window.push_notification(
+                    Notification::error("Try again or choose another page.")
+                        .title(format!("Page {number} not shown"))
+                        .placement(Anchor::BottomCenter)
+                        .id::<PdfPageFailed>(),
+                    cx,
+                );
+            }
         }
         cx.notify();
+    }
+
+    /// Stops waiting for a requested page as the preview closes, and takes its failure
+    /// notice along. The preview outlives its closing while it fades out, so a page
+    /// failing then would otherwise raise a notice for a preview already gone.
+    fn abandon_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pdf) = self.pdf.as_mut() else {
+            return;
+        };
+
+        pdf.requested = pdf.shown;
+        window.remove_notification::<PdfPageFailed>(cx);
     }
 
     fn show_page(&mut self, image: ImageSource, image_size: Size<Pixels>) {
@@ -482,12 +526,12 @@ impl ImagePreview {
         self.viewport.set_bounds(bounds);
     }
 
-    fn step_page(&mut self, step: isize, cx: &mut Context<Self>) {
+    fn step_page(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(requested) = self.pdf.as_ref().map(|pdf| pdf.requested) else {
             return;
         };
 
-        self.go_to_page(requested.saturating_add_signed(step), cx);
+        self.go_to_page(requested.saturating_add_signed(step), window, cx);
     }
 
     fn layout(&self, window: &Window, cx: &App) -> PreviewLayout {
@@ -560,7 +604,7 @@ impl ImagePreview {
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.control || event.keystroke.modifiers.alt {
             return;
         }
@@ -572,8 +616,8 @@ impl ImagePreview {
                 self.viewport.fit();
                 cx.notify();
             }
-            "left" | "pageup" if self.pdf.is_some() => self.step_page(-1, cx),
-            "right" | "pagedown" if self.pdf.is_some() => self.step_page(1, cx),
+            "left" | "pageup" if self.pdf.is_some() => self.step_page(-1, window, cx),
+            "right" | "pagedown" if self.pdf.is_some() => self.step_page(1, window, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -640,11 +684,9 @@ impl Render for ImagePreview {
                                             .accessibility_id("preview.prev-page")
                                             .accessibility_label("Previous page")
                                             .disabled(requested <= 1)
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.step_page(-1, cx)
-                                                }),
-                                            ),
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.step_page(-1, window, cx)
+                                            })),
                                     ))
                                     .child(
                                         div()
@@ -663,9 +705,9 @@ impl Render for ImagePreview {
                                             .accessibility_id("preview.next-page")
                                             .accessibility_label("Next page")
                                             .disabled(requested >= count)
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.step_page(1, cx)),
-                                            ),
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.step_page(1, window, cx)
+                                            })),
                                     )),
                                 // A PDF's name is already on its card, so only an
                                 // image shows one.
@@ -754,7 +796,10 @@ impl Render for ImagePreview {
                                     .icon(assets::IconName::Close)
                                     .accessibility_id("preview.close")
                                     .accessibility_label("Close preview")
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.abandon_page(window, cx);
+                                        window.close_dialog(cx);
+                                    })),
                             )),
                     )
                     .child(
@@ -934,8 +979,10 @@ mod tests {
         assert_eq!(page.image_bounds().origin.y, px(0.));
     }
     use gpui_kit::{
-        ImageFormat, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext, VisualTestContext,
+        ImageFormat, InputEvent, Keystroke, Modifiers, MouseDownEvent, MouseMoveEvent,
+        MouseUpEvent, ScrollDelta, TestAppContext, VisualTestContext, WeakEntity,
     };
+    use std::time::Duration;
 
     fn test_image() -> Arc<Image> {
         Arc::new(Image::from_bytes(
@@ -1027,20 +1074,19 @@ mod tests {
         });
         let mut cx = VisualTestContext::from_window(window, cx);
         let drawn = || Some((page(), page_size));
-        let update =
-            |cx: &mut VisualTestContext,
-             change: &dyn Fn(&mut ImagePreview, &mut Context<ImagePreview>)| {
-                cx.update(|_, cx| viewer.update(cx, |viewer, cx| change(viewer, cx)));
-                viewer.read_with(cx, |viewer, _| {
-                    let pdf = viewer.pdf.as_ref().expect("a PDF");
+        type Change<'a> = dyn Fn(&mut ImagePreview, &mut Window, &mut Context<ImagePreview>) + 'a;
+        let update = |cx: &mut VisualTestContext, change: &Change<'_>| {
+            cx.update(|window, cx| viewer.update(cx, |viewer, cx| change(viewer, window, cx)));
+            viewer.read_with(cx, |viewer, _| {
+                let pdf = viewer.pdf.as_ref().expect("a PDF");
 
-                    (pdf.shown, pdf.requested)
-                })
-            };
+                (pdf.shown, pdf.requested)
+            })
+        };
 
-        let failed = update(&mut cx, &|viewer, cx| {
+        let failed = update(&mut cx, &|viewer, window, cx| {
             viewer.pdf.as_mut().expect("a PDF").requested = 2;
-            viewer.page_drawn(2, None, cx);
+            viewer.page_drawn(2, None, window, cx);
         });
         assert_eq!(
             failed,
@@ -1048,9 +1094,9 @@ mod tests {
             "a failed page keeps the shown page, so it can be retried"
         );
 
-        let overtaken = update(&mut cx, &|viewer, cx| {
+        let overtaken = update(&mut cx, &|viewer, window, cx| {
             viewer.pdf.as_mut().expect("a PDF").requested = 3;
-            viewer.page_drawn(2, drawn(), cx);
+            viewer.page_drawn(2, drawn(), window, cx);
         });
         assert_eq!(
             overtaken,
@@ -1058,21 +1104,25 @@ mod tests {
             "a page finishing after a later request is not shown"
         );
 
-        let arrived = update(&mut cx, &|viewer, cx| viewer.page_drawn(3, drawn(), cx));
+        let arrived = update(&mut cx, &|viewer, window, cx| {
+            viewer.page_drawn(3, drawn(), window, cx)
+        });
         assert_eq!(arrived, (3, 3));
 
-        let cached = update(&mut cx, &|viewer, cx| viewer.go_to_page(2, cx));
+        let cached = update(&mut cx, &|viewer, window, cx| {
+            viewer.go_to_page(2, window, cx)
+        });
         assert_eq!(
             cached,
             (2, 2),
             "the overtaken page was kept and shows at once"
         );
 
-        let far = update(&mut cx, &|viewer, cx| {
+        let far = update(&mut cx, &|viewer, window, cx| {
             let pdf = viewer.pdf.as_mut().expect("a PDF");
             pdf.count = 10;
             pdf.requested = 9;
-            viewer.page_drawn(9, drawn(), cx);
+            viewer.page_drawn(9, drawn(), window, cx);
         });
         assert_eq!(far, (9, 9));
         viewer.read_with(&cx, |viewer, _| {
@@ -1093,10 +1143,10 @@ mod tests {
         });
 
         let first = page();
-        let twice = update(&mut cx, &|viewer, cx| {
+        let twice = update(&mut cx, &|viewer, window, cx| {
             viewer.pdf.as_mut().expect("a PDF").requested = 8;
-            viewer.page_drawn(8, Some((first.clone(), page_size)), cx);
-            viewer.page_drawn(8, drawn(), cx);
+            viewer.page_drawn(8, Some((first.clone(), page_size)), window, cx);
+            viewer.page_drawn(8, drawn(), window, cx);
         });
         assert_eq!(twice, (8, 8));
         viewer.read_with(&cx, |viewer, _| {
@@ -1111,6 +1161,213 @@ mod tests {
                 "the kept image is the one shown"
             );
         });
+    }
+
+    /// A PDF of `pages` blank pages, with offsets Core Graphics repairs.
+    fn blank_pdf(pages: usize) -> Arc<Vec<u8>> {
+        let kids = (0..pages)
+            .map(|page| format!("{} 0 R ", page + 3))
+            .collect::<String>();
+        let mut pdf = format!(
+            "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+             2 0 obj << /Type /Pages /Kids [{kids}] /Count {pages} >> endobj\n"
+        );
+        for page in 0..pages {
+            pdf.push_str(&format!(
+                "{} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >> endobj\n",
+                page + 3
+            ));
+        }
+        pdf.push_str("trailer << /Root 1 0 R >>\n%%EOF\n");
+
+        Arc::new(pdf.into_bytes())
+    }
+
+    /// Opens an empty window, and returns the preview last created in it.
+    fn preview_window(
+        cx: &mut TestAppContext,
+    ) -> (VisualTestContext, Rc<RefCell<WeakEntity<ImagePreview>>>) {
+        let newest = Rc::new(RefCell::new(WeakEntity::new_invalid()));
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(UiMetrics::default());
+            let newest = Rc::clone(&newest);
+            cx.observe_new(move |_: &mut ImagePreview, _, cx| {
+                *newest.borrow_mut() = cx.weak_entity();
+            })
+            .detach();
+        });
+        let (window, _) = crate::test_support::open_window(cx, None, |_, _| gpui_kit::Empty);
+        let mut cx = VisualTestContext::from_window(window, cx);
+        draw(&mut cx);
+
+        (cx, newest)
+    }
+
+    /// Opens a PDF as a card click does, and lets its dialog finish fading in.
+    fn open_pdf(data: Arc<Vec<u8>>, pages: usize, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| show_pdf("report.pdf".into(), data, pages, window, cx));
+        cx.run_until_parked();
+        draw(cx);
+        cx.executor().advance_clock(Duration::from_millis(500));
+        draw(cx);
+    }
+
+    /// Presses `keys` without letting any page finish drawing in between.
+    fn press_at_once(keys: &[&'static str], cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            for key in keys {
+                window.dispatch_keystroke(Keystroke::parse(key).expect("a key"), cx);
+            }
+        });
+    }
+
+    /// The page on screen and the page last asked for.
+    fn pages(newest: &RefCell<WeakEntity<ImagePreview>>, cx: &VisualTestContext) -> (usize, usize) {
+        let viewer = newest.borrow().upgrade().expect("an open preview");
+
+        viewer.read_with(cx, |viewer, _| {
+            let pdf = viewer.pdf.as_ref().expect("a PDF");
+
+            (pdf.shown, pdf.requested)
+        })
+    }
+
+    fn notice_count(cx: &mut VisualTestContext) -> usize {
+        cx.update(|window, cx| window.notifications(cx).len())
+    }
+
+    /// Lets a dismissed notice leave, well before one still up would hide itself.
+    fn finish_notice_exit(cx: &mut VisualTestContext) {
+        for _ in 0..2 {
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn a_pdf_whose_first_page_fails_says_so_until_it_opens(cx: &mut TestAppContext) {
+        let (mut cx, _) = preview_window(cx);
+
+        for _ in 0..2 {
+            open_pdf(Arc::new(b"not a pdf".to_vec()), 1, &mut cx);
+
+            assert_eq!(notice_count(&mut cx), 1, "one notice, however many tries");
+            assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        }
+
+        open_pdf(blank_pdf(1), 1, &mut cx);
+        finish_notice_exit(&mut cx);
+
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(notice_count(&mut cx), 0, "opening it clears the notice");
+    }
+
+    #[gpui::test]
+    fn a_requested_page_that_fails_says_so_until_it_is_shown(cx: &mut TestAppContext) {
+        let (mut cx, newest) = preview_window(cx);
+        open_pdf(blank_pdf(1), 2, &mut cx);
+        assert_eq!(notice_count(&mut cx), 0);
+
+        for _ in 0..2 {
+            cx.simulate_keystrokes("right");
+
+            assert_eq!(notice_count(&mut cx), 1, "one notice, however many tries");
+            assert_eq!(
+                pages(&newest, &cx),
+                (1, 1),
+                "the shown page keeps its number"
+            );
+        }
+
+        let viewer = newest.borrow().upgrade().expect("an open preview");
+        viewer.update(&mut cx, |viewer, _| {
+            viewer.pdf.as_mut().expect("a PDF").data = blank_pdf(2);
+        });
+        cx.simulate_keystrokes("right");
+        finish_notice_exit(&mut cx);
+
+        assert_eq!(pages(&newest, &cx), (2, 2));
+        assert_eq!(notice_count(&mut cx), 0, "showing it clears the notice");
+    }
+
+    #[gpui::test]
+    fn a_failed_page_the_reader_left_stays_quiet(cx: &mut TestAppContext) {
+        let (mut cx, newest) = preview_window(cx);
+        open_pdf(blank_pdf(1), 2, &mut cx);
+
+        press_at_once(&["right", "left"], &mut cx);
+        cx.run_until_parked();
+
+        assert_eq!(notice_count(&mut cx), 0);
+        assert_eq!(pages(&newest, &cx), (1, 1));
+
+        press_at_once(&["right", "left", "right"], &mut cx);
+        cx.run_until_parked();
+
+        assert_eq!(
+            notice_count(&mut cx),
+            1,
+            "a page asked for again is current"
+        );
+    }
+
+    #[gpui::test]
+    fn closing_a_pdf_silences_its_failed_page(cx: &mut TestAppContext) {
+        let (mut cx, newest) = preview_window(cx);
+        let click_close = |cx: &mut VisualTestContext| {
+            let position = cx.debug_bounds("preview-done").expect("Close").center();
+            cx.update(|window, cx| {
+                window.dispatch_event(
+                    MouseDownEvent {
+                        position,
+                        button: MouseButton::Left,
+                        click_count: 1,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    MouseUpEvent {
+                        position,
+                        button: MouseButton::Left,
+                        click_count: 1,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            });
+        };
+        let press_escape = |cx: &mut VisualTestContext| press_at_once(&["escape"], cx);
+        let ways: [&dyn Fn(&mut VisualTestContext); 2] = [&press_escape, &click_close];
+
+        for close in ways {
+            open_pdf(blank_pdf(1), 2, &mut cx);
+            press_at_once(&["right"], &mut cx);
+            close(&mut cx);
+            assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+            cx.run_until_parked();
+
+            assert!(
+                newest.borrow().upgrade().is_some(),
+                "the page fails while the preview is still fading out"
+            );
+            assert_eq!(notice_count(&mut cx), 0, "a closed preview says nothing");
+            finish_notice_exit(&mut cx);
+            draw(&mut cx);
+
+            open_pdf(blank_pdf(1), 2, &mut cx);
+            cx.simulate_keystrokes("right");
+            draw(&mut cx);
+            assert_eq!(notice_count(&mut cx), 1);
+            close(&mut cx);
+            finish_notice_exit(&mut cx);
+            draw(&mut cx);
+
+            assert_eq!(notice_count(&mut cx), 0, "closing takes the notice along");
+        }
     }
 
     #[gpui::test]
