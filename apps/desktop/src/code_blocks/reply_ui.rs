@@ -9,6 +9,8 @@
 //! A drawn view has no controls and no hover state of its own, and repeats every
 //! charted value as text, so nothing depends on reading a color or a length.
 
+use std::{fmt, marker::PhantomData};
+
 use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, StyledExt,
     alert::Alert,
@@ -23,7 +25,10 @@ use gpui_kit::{
     AnyElement, App, ElementId, Hsla, IntoElement, Role, SharedString, assets, div, prelude::*,
     relative,
 };
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+};
 
 use crate::appearance::UiMetrics;
 
@@ -37,8 +42,11 @@ const MAX_ITEMS: usize = 50;
 /// Most pie slices or stacked series: one per color in [`series_colors`].
 const MAX_SERIES: usize = 8;
 
-/// Most table columns that stay readable at the panel's narrowest.
+/// Most columns in one table.
 const MAX_COLUMNS: usize = 6;
+
+/// Longest word, in characters, that widens its table column.
+const MAX_COLUMN_WORD: usize = 16;
 
 const MAX_SHORT_TEXT: usize = 120;
 const MAX_LONG_TEXT: usize = 2000;
@@ -59,9 +67,68 @@ pub(super) fn parse(language: &str, source: &str) -> Option<ReplyUi> {
         return None;
     }
 
-    serde_json::from_str::<ReplyUi>(source)
-        .ok()
-        .filter(ReplyUi::is_drawable)
+    let Object(view) = serde_json::from_str::<Object<ReplyUi>>(source).ok()?;
+
+    (view.is_drawable() && !has_tiny_number(source)).then_some(view)
+}
+
+/// Check numeric tokens outside strings, since JSON decoding can round a tiny
+/// nonzero number to zero before [`Number`] sees it.
+fn has_tiny_number(json: &str) -> bool {
+    let mut quoted = false;
+    let mut escaped = false;
+
+    json.split(|c: char| {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            quoted = !quoted;
+        }
+
+        quoted || !matches!(c, '0'..='9' | '+' | '-' | '.' | 'e' | 'E')
+    })
+    .any(|token| {
+        let digits = token.split(['e', 'E']).next().unwrap_or_default();
+
+        digits.contains(|c| matches!(c, '1'..='9'))
+            && token
+                .parse::<f64>()
+                .is_ok_and(|value| value.abs() < MIN_NUMBER)
+    })
+}
+
+/// A `T` written as a JSON object. Serde's derived types also accept an array of
+/// their field values, which is not part of the format.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, fields: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(fields)).map(Object)
+            }
+        }
+
+        deserializer.deserialize_map(Fields(PhantomData))
+    }
+}
+
+fn objects<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    let objects = Vec::<Object<T>>::deserialize(deserializer)?;
+
+    Ok(objects.into_iter().map(|Object(value)| value).collect())
 }
 
 /// One nonblank line: a title, label or column name.
@@ -175,7 +242,7 @@ pub(super) struct Pair {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(try_from = "String")]
 pub(super) enum Tone {
     #[default]
     Info,
@@ -184,28 +251,47 @@ pub(super) enum Tone {
     Error,
 }
 
+impl TryFrom<String> for Tone {
+    type Error = &'static str;
+
+    fn try_from(tone: String) -> Result<Self, &'static str> {
+        match tone.as_str() {
+            "info" => Ok(Self::Info),
+            "success" => Ok(Self::Success),
+            "warning" => Ok(Self::Warning),
+            "error" => Ok(Self::Error),
+            _ => Err("expected info, success, warning or error"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum ReplyUi {
     Bar {
         title: Option<ShortText>,
+        #[serde(deserialize_with = "objects")]
         data: Vec<Datum>,
     },
     StackedBar {
         title: Option<ShortText>,
         series: Vec<ShortText>,
+        #[serde(deserialize_with = "objects")]
         data: Vec<Stack>,
     },
     Line {
         title: Option<ShortText>,
+        #[serde(deserialize_with = "objects")]
         data: Vec<Datum>,
     },
     Pie {
         title: Option<ShortText>,
+        #[serde(deserialize_with = "objects")]
         data: Vec<Datum>,
     },
     Stats {
         title: Option<ShortText>,
+        #[serde(deserialize_with = "objects")]
         items: Vec<Stat>,
     },
     Table {
@@ -215,6 +301,7 @@ pub(super) enum ReplyUi {
     },
     KeyValue {
         title: Option<ShortText>,
+        #[serde(deserialize_with = "objects")]
         items: Vec<Pair>,
     },
     Callout {
@@ -486,6 +573,7 @@ fn stacked_bars(name: SharedString, series: &[ShortText], data: &[Stack], cx: &A
 
 fn line_chart(name: SharedString, data: &[Datum], cx: &App) -> AnyElement {
     let metrics = UiMetrics::read(cx);
+    let all_zero = data.iter().all(|point| point.value.0 == 0.);
     let short_labels = data.iter().all(|point| point.label.0.chars().count() <= 5);
     let line = LineChart::new(data.to_vec())
         .id("line")
@@ -499,7 +587,8 @@ fn line_chart(name: SharedString, data: &[Datum], cx: &App) -> AnyElement {
         .dot()
         .x_tick_count(3)
         .y_axis(true)
-        .y_tick_format(tick_label);
+        .y_tick_format(tick_label)
+        .when(all_zero, |line| line.y_domain(0., 1.).y_padding(0., 0.));
 
     v_flex()
         .w_full()
@@ -522,19 +611,24 @@ fn line_chart(name: SharedString, data: &[Datum], cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// Keep the vertical axis narrow enough for a plot beside it.
+/// Three significant digits, which keep the vertical axis narrow enough for a
+/// plot beside it.
 fn tick_label(value: f64) -> String {
     if value == 0. {
         return "0".to_owned();
     }
 
-    if !(0.01..10_000.).contains(&value.abs()) {
-        return format!("{value:.2e}");
-    }
+    let rounded = format!("{value:.2e}").parse().unwrap_or(value);
+    let (unit, suffix) = match rounded.abs() {
+        size if size < 0.01 => return format!("{rounded:e}"),
+        size if size < 1e3 => (1., ""),
+        size if size < 1e6 => (1e3, "K"),
+        size if size < 1e9 => (1e6, "M"),
+        size if size < 1e12 => (1e9, "B"),
+        _ => (1e12, "T"),
+    };
 
-    let decimals = (2. - value.abs().log10().floor()).max(0.) as usize;
-
-    format!("{value:.decimals$}")
+    format!("{}{suffix}", rounded / unit)
 }
 
 fn pie_chart(name: SharedString, data: &[Datum], cx: &App) -> AnyElement {
@@ -616,6 +710,38 @@ fn stat_tiles(items: &[Stat], cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// Each column's share of the table's width, by its longest word or number, so
+/// that a wide number is not broken while short columns have room to spare.
+fn column_shares(columns: &[ShortText], rows: &[Vec<Value>]) -> Vec<f32> {
+    /// The cell's side padding, in characters.
+    const PADDING: usize = 2;
+
+    let longest_word = |text: &str| {
+        text.split_whitespace()
+            .map(|word| word.chars().count())
+            .max()
+            .unwrap_or_default()
+    };
+    let widths: Vec<_> = columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let longest = rows
+                .iter()
+                .map(|row| longest_word(&row[index].text()))
+                .fold(longest_word(&column.0), usize::max);
+
+            longest.min(MAX_COLUMN_WORD) + PADDING
+        })
+        .collect();
+    let total: usize = widths.iter().sum();
+
+    widths
+        .into_iter()
+        .map(|width| width as f32 / total as f32)
+        .collect()
+}
+
 /// Kit's plain table, with columns that shrink to the reply instead of being cut
 /// off at their usual minimum width, and all-number columns aligned right.
 fn table(name: SharedString, columns: &[ShortText], rows: &[Vec<Value>]) -> AnyElement {
@@ -625,10 +751,14 @@ fn table(name: SharedString, columns: &[ShortText], rows: &[Vec<Value>]) -> AnyE
                 .all(|row| matches!(row[column], Value::Number(_)))
         })
         .collect();
-    let content = |column: usize, content: SharedString| {
-        text("text", content)
+    let shares = column_shares(columns, rows);
+    let content = |row: usize, column: usize, content: SharedString| {
+        div()
+            .debug_selector(|| format!("reply-ui-cell-{row}-{column}"))
             .w_full()
-            .when(numeric[column], |text| text.text_right())
+            .min_w_0()
+            .when(numeric[column], |cell| cell.text_right())
+            .child(text("text", content))
     };
 
     Table::new()
@@ -639,18 +769,22 @@ fn table(name: SharedString, columns: &[ShortText], rows: &[Vec<Value>]) -> AnyE
             TableHeader::new().child(TableRow::new().children(columns.iter().enumerate().map(
                 |(index, column)| {
                     TableHead::new()
+                        .flex_basis(relative(shares[index]))
                         .min_w_0()
-                        .child(content(index, column.0.clone()).font_semibold())
+                        .child(content(0, index, column.0.clone()).font_semibold())
                 },
             ))),
         )
-        .child(TableBody::new().children(rows.iter().map(|row| {
-            TableRow::new().children(row.iter().enumerate().map(|(index, value)| {
-                TableCell::new()
-                    .min_w_0()
-                    .child(content(index, value.text()))
-            }))
-        })))
+        .child(
+            TableBody::new().children(rows.iter().enumerate().map(|(row_index, row)| {
+                TableRow::new().children(row.iter().enumerate().map(|(index, value)| {
+                    TableCell::new()
+                        .flex_basis(relative(shares[index]))
+                        .min_w_0()
+                        .child(content(row_index + 1, index, value.text()))
+                }))
+            })),
+        )
         .into_any_element()
 }
 
@@ -815,9 +949,51 @@ mod tests {
             r#"{"type":"bar","data":[{"label":"a","value":1}]} trailing"#,
             r#"{"type":"callout","tone":"loud","text":"Hi"}"#,
             r#"{"type":"stats","items":[{"label":"a","value":null}]}"#,
+            r#"{"type":"callout","tone":{"warning":null},"text":"Hi"}"#,
+            r#"{"type":{"callout":null},"text":"Hi"}"#,
+            r#"{"type":"callout","type":"callout","text":"Hi"}"#,
+            r#"{"type":"callout","text":"Hi","text":"Bye"}"#,
+            r#"{"type":"bar","data":[{"label":"a","label":"b","value":1}]}"#,
         ] {
             assert!(!draws(source), "{source}");
         }
+    }
+
+    #[test]
+    fn arrays_of_field_values_do_not_stand_in_for_objects() {
+        for source in [
+            r#"["callout",null,"info","Hi"]"#,
+            r#"["bar",null,[{"label":"a","value":1}]]"#,
+            r#"{"type":"bar","data":[["a",1]]}"#,
+            r#"{"type":"line","data":[["a",1],["b",2]]}"#,
+            r#"{"type":"pie","data":[["a",1]]}"#,
+            r#"{"type":"stacked_bar","series":["s"],"data":[["a",[1]]]}"#,
+            r#"{"type":"stats","items":[["a",1,null]]}"#,
+            r#"{"type":"key_value","items":[["a",1]]}"#,
+        ] {
+            assert!(!draws(source), "{source}");
+        }
+    }
+
+    #[test]
+    fn numbers_too_small_to_read_are_not_shown_as_zero() {
+        let long = format!("0.{}1", "0".repeat(400));
+        for number in ["1e-999", "-1E-999", "0.5e-400", "5e-324", long.as_str()] {
+            for source in [
+                format!(r#"{{"type":"bar","data":[{{"label":"a","value":{number}}}]}}"#),
+                format!(r#"{{"type":"table","columns":["a"],"rows":[[{number}]]}}"#),
+                format!(
+                    r#"{{"type":"stacked_bar","series":["a","b"],"data":[{{"label":"x","values":[1, {number} ]}}]}}"#
+                ),
+            ] {
+                assert!(!draws(&source), "{source}");
+            }
+        }
+
+        let valid = r#"{"type":"table","columns":["a","b"],"rows":[
+            [0e-999,0.000], ["1e-999","\"1e-999,"], ["\\","1e-999"], ["\u005c","é 1e-999"]
+        ]}"#;
+        assert!(draws(valid));
     }
 
     #[test]
@@ -894,10 +1070,16 @@ mod tests {
     #[test]
     fn axis_text_stays_short() {
         assert_eq!(tick_label(0.), "0");
-        assert_eq!(tick_label(1500.), "1500");
+        assert_eq!(tick_label(960.), "960");
+        assert_eq!(tick_label(1500.), "1.5K");
+        assert_eq!(tick_label(9682.), "9.68K");
+        assert_eq!(tick_label(19_364.), "19.4K");
+        assert_eq!(tick_label(-250_000.), "-250K");
+        assert_eq!(tick_label(999_960.), "1M");
+        assert_eq!(tick_label(2.5e9), "2.5B");
         assert_eq!(tick_label(25.25), "25.2");
         assert_eq!(tick_label(0.0512), "0.0512");
         assert_eq!(tick_label(3.21e-12), "3.21e-12");
-        assert_eq!(tick_label(-1.23e15), "-1.23e15");
+        assert_eq!(tick_label(-1.23e15), "-1230T");
     }
 }

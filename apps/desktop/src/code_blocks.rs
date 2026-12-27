@@ -1083,7 +1083,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn charts_keep_room_beside_long_labels_and_draw_flat_data(cx: &mut TestAppContext) {
+    fn charts_keep_room_beside_long_labels_and_with_flat_data(cx: &mut TestAppContext) {
         let long = "An unusually long label ".repeat(4);
         let long = long.trim_end();
         let points = format!(
@@ -1117,6 +1117,81 @@ mod tests {
         let mut window_cx = VisualTestContext::from_window(window, cx);
         assert!(window_cx.debug_bounds("reply-ui").is_some());
         assert!(window_cx.debug_bounds("reply-ui-segment").is_none());
+    }
+
+    /// A view without its code card, whose rounded clip hides what is painted
+    /// inside it from `painted_quads`.
+    struct BareReplyUi(ReplyUi);
+
+    impl Render for BareReplyUi {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.render(cx)
+        }
+    }
+
+    #[gpui::test]
+    fn a_line_of_zeros_is_drawn_along_its_axis(cx: &mut TestAppContext) {
+        let source = r#"{"type":"line","data":[{"label":"a","value":0},{"label":"b","value":0},{"label":"c","value":0}]}"#;
+        let view = reply_ui::parse("ui", source).expect("a line of zeros is valid");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(UiMetrics::default());
+        });
+        let (window, _) =
+            crate::test_support::open_window(cx, Some(size(px(440.), px(400.))), |_, _| {
+                BareReplyUi(view)
+            });
+        settle_layout(cx, window);
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+        let points = window_cx.update(|window, _| {
+            let dot = size(px(8.), px(8.)).scale(window.scale_factor());
+            let mut points = window
+                .painted_quads()
+                .iter()
+                .map(|quad| quad.bounds)
+                .filter(|bounds| bounds.size == dot)
+                .collect::<Vec<_>>();
+            points.dedup();
+
+            points.len()
+        });
+
+        assert_eq!(points, 3, "one dot per point");
+    }
+
+    #[gpui::test]
+    fn wide_numbers_stay_whole_in_six_columns_at_the_narrowest_panel(cx: &mut TestAppContext) {
+        let source = r#"{"type":"table","columns":["Country","This year","Last year","New","Rate","Next"],"rows":[["Spain",12500000,12000000,3,300,4]]}"#;
+        let (window, harness) = rendered_fence(cx, "ui", source);
+        cx.update_window(window, |_, window, cx| {
+            crate::appearance::apply(Appearance::Light, window, cx);
+            harness.update(cx, |harness, cx| {
+                harness.width = px(408.);
+                cx.notify();
+            });
+        })
+        .expect("narrow the card");
+        settle_layout(cx, window);
+        let mut window_cx = VisualTestContext::from_window(window, cx);
+        let mut bounds = |selector| window_cx.debug_bounds(selector).expect(selector);
+        let table = bounds("reply-ui");
+        let one_line = bounds("reply-ui-cell-1-5").size.height;
+
+        for (header, cell) in [
+            ("reply-ui-cell-0-0", "reply-ui-cell-1-0"),
+            ("reply-ui-cell-0-1", "reply-ui-cell-1-1"),
+            ("reply-ui-cell-0-2", "reply-ui-cell-1-2"),
+            ("reply-ui-cell-0-3", "reply-ui-cell-1-3"),
+            ("reply-ui-cell-0-4", "reply-ui-cell-1-4"),
+            ("reply-ui-cell-0-5", "reply-ui-cell-1-5"),
+        ] {
+            let (header, cell) = (bounds(header), bounds(cell));
+
+            assert_eq!(cell.size.height, one_line, "{cell:?}");
+            assert_eq!(cell.left(), header.left());
+            assert_eq!(cell.right(), header.right());
+            assert!(cell.right() <= table.right(), "{cell:?} in {table:?}");
+        }
     }
 
     #[gpui::test]
