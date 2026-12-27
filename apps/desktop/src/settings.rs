@@ -133,6 +133,9 @@ pub(crate) struct Settings {
     /// Whether Halfstep's menu bar item is hidden. Off by default; the panel,
     /// global shortcuts and relaunching still open Halfstep, and Settings can quit it.
     pub hide_from_menu_bar: bool,
+    /// Whether OpenRouter requests go only to zero data retention providers. Off by
+    /// default, but on when the saved choice cannot be read.
+    pub openrouter_zero_data_retention: bool,
     /// Keys this build does not know, such as a newer build's, kept so a save
     /// writes them back.
     #[serde(flatten)]
@@ -166,12 +169,22 @@ impl Default for Settings {
             hide_from_screen_sharing: true,
             standard_pointer: false,
             hide_from_menu_bar: false,
+            openrouter_zero_data_retention: false,
             unknown: serde_json::Map::new(),
         }
     }
 }
 
 impl Settings {
+    /// Defaults for a file that exists but cannot be read. It may have limited where
+    /// OpenRouter sends prompts, so that limit stays on.
+    pub(crate) fn for_unreadable_file() -> Self {
+        Self {
+            openrouter_zero_data_retention: true,
+            ..Self::default()
+        }
+    }
+
     fn without_retired(mut self) -> Self {
         for key in RETIRED_KEYS {
             self.unknown.remove(key);
@@ -293,10 +306,17 @@ impl SettingsStore {
             return Err(error);
         }
 
+        let settings = salvage(&bytes).without_retired();
+        let retention = if settings.openrouter_zero_data_retention {
+            " Zero data retention on OpenRouter is on; check it in Settings > Advanced."
+        } else {
+            ""
+        };
+
         Ok(LoadedSettings {
-            settings: salvage(&bytes).without_retired(),
+            settings,
             problem: Some(format!(
-                "Some settings could not be read, so their defaults are active. The original file was kept as {}.",
+                "Some settings could not be read, so their defaults are active. The original file was kept as {}.{retention}",
                 self.unreadable_path().display()
             )),
         })
@@ -329,21 +349,25 @@ impl SettingsStore {
 }
 
 /// Rebuilds settings from the fields of `bytes` that parse and validate on their own.
+/// An unreadable zero data retention choice counts as on.
 fn salvage(bytes: &[u8]) -> Settings {
     let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice(bytes) else {
-        return Settings::default();
+        return Settings::for_unreadable_file();
     };
     let mut kept = serde_json::Map::new();
     let mut settings = Settings::default();
 
     for (key, value) in fields {
         let mut candidate = kept.clone();
-        candidate.insert(key, value);
+        candidate.insert(key.clone(), value);
         if let Ok(parsed) = serde_json::from_value::<Settings>(candidate.clone().into())
             && parsed.validate().is_ok()
         {
             kept = candidate;
             settings = parsed;
+        } else if key == "openrouter_zero_data_retention" {
+            kept.insert(key, true.into());
+            settings.openrouter_zero_data_retention = true;
         }
     }
 
@@ -400,6 +424,7 @@ mod tests {
         assert!(defaults.instructions.is_empty());
         assert!(defaults.hide_from_screen_sharing);
         assert!(!defaults.hide_from_menu_bar);
+        assert!(!defaults.openrouter_zero_data_retention);
 
         let settings = Settings {
             appearance: Appearance::Dark,
@@ -441,6 +466,7 @@ mod tests {
             hide_from_screen_sharing: false,
             standard_pointer: true,
             hide_from_menu_bar: true,
+            openrouter_zero_data_retention: true,
             unknown: serde_json::Map::new(),
         };
         store.save(&settings).expect("settings save");
@@ -495,7 +521,8 @@ mod tests {
   "instructions": "Use metric units.",
   "hide_from_screen_sharing": false,
   "standard_pointer": true,
-  "hide_from_menu_bar": true
+  "hide_from_menu_bar": true,
+  "openrouter_zero_data_retention": true
 }"#;
 
         let settings: Settings = serde_json::from_str(saved).expect("saved settings parse");
@@ -558,6 +585,10 @@ mod tests {
         assert_eq!(loaded.settings.instructions, "Answer briefly.");
         assert_eq!(loaded.settings.opacity, Settings::default().opacity);
         assert_eq!(loaded.settings.appearance, Settings::default().appearance);
+        assert!(
+            !loaded.settings.openrouter_zero_data_retention,
+            "a file without the choice never turned it on"
+        );
         assert!(loaded.problem.is_some());
         assert_eq!(
             fs::read_to_string(store.unreadable_path()).expect("read kept original"),
@@ -577,7 +608,7 @@ mod tests {
 
         assert_eq!(
             store.load().expect("malformed file").settings,
-            Settings::default()
+            Settings::for_unreadable_file()
         );
         assert_eq!(
             fs::read_to_string(store.unreadable_path()).expect("read kept malformed file"),
@@ -589,6 +620,44 @@ mod tests {
             ..Settings::default()
         };
         assert!(store.save(&invalid).is_err());
+        fs::remove_dir_all(store.file.path().parent().expect("test directory"))
+            .expect("test cleanup");
+    }
+
+    #[test]
+    fn an_unreadable_zero_data_retention_choice_stays_on() {
+        let mut store = test_store();
+        store.save(&Settings::default()).expect("create settings");
+
+        for (saved, on) in [
+            (
+                r#"{"openrouter_zero_data_retention":"yes","opacity":80}"#,
+                true,
+            ),
+            (
+                r#"{"openrouter_zero_data_retention":true,"opacity":40}"#,
+                true,
+            ),
+            (
+                r#"{"openrouter_zero_data_retention":false,"opacity":40}"#,
+                false,
+            ),
+        ] {
+            fs::write(store.file.path(), saved).expect("write partly invalid settings");
+
+            let loaded = store.load().expect("salvage settings");
+            let problem = loaded.problem.expect("the problem is reported");
+
+            assert_eq!(
+                loaded.settings.openrouter_zero_data_retention, on,
+                "{saved}"
+            );
+            assert_eq!(
+                problem.contains("Zero data retention on OpenRouter is on"),
+                on,
+                "{problem}"
+            );
+        }
         fs::remove_dir_all(store.file.path().parent().expect("test directory"))
             .expect("test cleanup");
     }

@@ -280,6 +280,14 @@ impl BackendError {
         }
     }
 
+    /// Replaces the wording with a more specific application-written message,
+    /// keeping the kind, retry advice, and diagnostic.
+    #[must_use]
+    pub fn with_message(mut self, message: impl Into<String>) -> Self {
+        self.message = message.into();
+        self
+    }
+
     /// Marks the same request as reasonable to try again later.
     #[must_use]
     pub fn retryable(mut self) -> Self {

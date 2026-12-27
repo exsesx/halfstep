@@ -980,7 +980,7 @@ fn now() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::credentials::{Credentials, tests::MemoryVault};
     use std::sync::Arc;
@@ -1647,7 +1647,8 @@ mod tests {
         assert_eq!(saved.host_id.as_deref(), Some("stable-host"));
     }
 
-    async fn resource_server(
+    /// Answers one request per reply, in order, and returns their JSON bodies.
+    pub(crate) async fn resource_server(
         replies: Vec<(u16, String)>,
     ) -> (String, tokio::task::JoinHandle<Vec<Value>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1655,8 +1656,14 @@ mod tests {
         let task = tokio::spawn(async move {
             let mut bodies = vec![];
             for (status, body) in replies {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let request = read_request(&mut socket).await;
+                let (mut socket, request) = tokio::time::timeout(Duration::from_secs(5), async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let request = read_request(&mut socket).await;
+
+                    (socket, request)
+                })
+                .await
+                .expect("expected another loopback request");
                 let body_start = request.find("\r\n\r\n").unwrap() + 4;
                 bodies.push(serde_json::from_str(&request[body_start..]).unwrap_or(Value::Null));
                 let response = format!(

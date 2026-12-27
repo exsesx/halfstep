@@ -43,8 +43,8 @@ General.
 
 Settings has General, Chat, Shortcuts, Providers, Advanced and About tabs. They cover
 appearance, density, 50–100% window opacity, which key sends, key labels, standing
-instructions sent with every reply, web search, the global shortcuts, and when long
-conversations are summarized. Preferences save in
+instructions sent with every reply, web search, the global shortcuts, when long
+conversations are summarized, and zero data retention on OpenRouter. Preferences save in
 `~/Library/Application Support/Halfstep/settings.json`.
 
 The panel uses native Liquid Glass on macOS 26 and later, with native vibrancy on
