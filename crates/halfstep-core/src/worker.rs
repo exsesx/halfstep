@@ -2112,7 +2112,7 @@ impl Worker {
             error,
             ChatError::Storage(_) | ChatError::Io(_) | ChatError::Serialization(_)
         ) {
-            self.publish(EngineEvent::StorageFailed(error.to_string()));
+            self.publish(EngineEvent::StorageFailed(error));
         }
     }
 

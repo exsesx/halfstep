@@ -557,7 +557,7 @@ impl ChatView {
     pub(crate) fn pause_for_connection_change(
         &mut self,
         provider: Provider,
-        reply: async_channel::Sender<Result<(), String>>,
+        reply: async_channel::Sender<Result<(), ChatError>>,
         cx: &mut Context<Self>,
     ) {
         let engine = self.engine.clone();
@@ -568,11 +568,7 @@ impl ChatView {
             .map(|session| session.id);
         cx.spawn(async move |_, _| {
             let result = match (engine, id) {
-                (Some(engine), Some(id)) => engine
-                    .stop(id)
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| error.to_string()),
+                (Some(engine), Some(id)) => engine.stop(id).await.map(|_| ()),
                 _ => Ok(()),
             };
             let _ = reply.send(result).await;
@@ -732,7 +728,7 @@ impl ChatView {
                 cx.notify();
             }
             EngineEvent::StorageFailed(error) => {
-                self.error = Some(error);
+                self.error = Some(error.to_string());
                 cx.notify();
             }
         }

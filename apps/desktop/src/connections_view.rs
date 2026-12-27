@@ -15,7 +15,7 @@ use gpui_kit::{
     AnyElement, Context, Entity, EventEmitter, FontWeight, Render, Task, Window, assets, div,
     prelude::*,
 };
-use halfstep_core::{ModelSelection, Provider, ProviderError};
+use halfstep_core::{ChatError, ModelSelection, Provider, ProviderError};
 use halfstep_providers::{
     AvailableModel, ConnectionStatus, Connections, PendingLogin, SavedAccount,
 };
@@ -51,7 +51,7 @@ pub(crate) enum ConnectionsEvent {
     /// should pause first.
     PauseRequested {
         provider: Provider,
-        reply: async_channel::Sender<Result<(), String>>,
+        reply: async_channel::Sender<Result<(), ChatError>>,
     },
 }
 
@@ -666,8 +666,8 @@ impl ConnectionsView {
                                 .into(),
                         retryable: false,
                     })?
-                    .map_err(|message| ProviderError {
-                        message,
+                    .map_err(|error| ProviderError {
+                        message: error.to_string(),
                         retryable: false,
                     })?;
 
@@ -1604,6 +1604,65 @@ impl Render for ConnectionsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn a_failed_pause_prevents_the_credential_change(cx: &mut gpui_kit::TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(UiMetrics::default());
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (window, view) = crate::test_support::open_window(cx, None, |window, cx| {
+            ConnectionsView::new(
+                Connections::new().expect("local clients"),
+                runtime.handle().clone(),
+                None,
+                ModelChoices::default(),
+                None,
+                window,
+                cx,
+            )
+        });
+        let provider = Provider::OpenAi;
+        let failure = || ChatError::Io(io::ErrorKind::StorageFull);
+        let (changed, changes) = async_channel::bounded(1);
+
+        gpui_kit::VisualTestContext::from_window(window, cx).update(|window, cx| {
+            cx.subscribe(&view, move |_, event, _| {
+                if let ConnectionsEvent::PauseRequested { reply, .. } = event {
+                    reply.try_send(Err(failure())).expect("waiting for pause");
+                }
+            })
+            .detach();
+            view.update(cx, |view, cx| {
+                view.mutate(
+                    provider,
+                    Activity::Disconnecting(provider),
+                    async move {
+                        changed.try_send(()).expect("record change");
+                        Ok(())
+                    },
+                    |_, (), _, _| panic!("a rejected change cannot complete"),
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.condition(&view, |view, _| !view.busy()).await;
+
+        assert!(changes.is_empty());
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.error,
+                Some((Scope::Provider(provider), failure().to_string()))
+            );
+        });
+    }
 
     fn chatgpt_status(id: &str) -> ConnectionStatus {
         ConnectionStatus::ChatGpt {

@@ -17,7 +17,7 @@ pub(crate) enum PanelError {
 }
 
 impl PanelError {
-    /// Which error shows first; each rank holds one error, and a newer one replaces it.
+    /// Lower ranks show first. Errors at the same rank show in arrival order.
     fn rank(&self) -> u8 {
         match self {
             Self::SettingsLoad(_) => 0,
@@ -47,13 +47,18 @@ pub(crate) struct PanelErrors(Vec<PanelError>);
 
 impl PanelErrors {
     pub(crate) fn show(&mut self, error: PanelError) {
+        if matches!(error, PanelError::SettingsSave(_)) {
+            self.clear_save();
+        } else if self.0.contains(&error) {
+            return;
+        }
+
         let rank = error.rank();
-        self.0.retain(|shown| shown.rank() != rank);
-        let at = self.0.partition_point(|shown| shown.rank() < rank);
+        let at = self.0.partition_point(|shown| shown.rank() <= rank);
         self.0.insert(at, error);
     }
 
-    /// Removes `error` if it is the one held at its rank, and says whether it was.
+    /// Returns whether `error` was removed from the queue.
     pub(crate) fn clear(&mut self, error: &PanelError) -> bool {
         let before = self.0.len();
         self.0.retain(|shown| shown != error);
@@ -114,19 +119,33 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_error_replaces_the_one_at_its_rank() {
+    fn distinct_shell_errors_show_once_in_arrival_order() {
         let mut errors = PanelErrors::default();
+        let menu = PanelError::Shell("menu bar".to_owned());
+        let shortcut = PanelError::Shell("shortcut".to_owned());
 
-        errors.show(PanelError::Shell("first".to_owned()));
-        errors.show(PanelError::Shell("second".to_owned()));
-        errors.show(PanelError::InstructionsTooLong);
-        errors.show(PanelError::Settings("shortcut".to_owned()));
+        errors.show(menu.clone());
+        errors.show(shortcut.clone());
+        errors.show(menu.clone());
+
+        assert_eq!(errors.shown(), Some(&menu));
         errors.dismiss();
+        assert_eq!(errors.shown(), Some(&shortcut));
+        errors.dismiss();
+        assert_eq!(errors.shown(), None);
+    }
 
-        assert_eq!(
-            errors.shown(),
-            Some(&PanelError::Shell("second".to_owned()))
-        );
+    #[test]
+    fn only_the_last_save_failure_is_current() {
+        let mut errors = PanelErrors::default();
+        let latest = PanelError::SettingsSave("disk full".to_owned());
+
+        errors.show(PanelError::SettingsSave("permission denied".to_owned()));
+        errors.show(latest.clone());
+
+        assert_eq!(errors.shown(), Some(&latest));
+        errors.dismiss();
+        assert_eq!(errors.shown(), None);
     }
 
     #[test]
@@ -167,9 +186,14 @@ mod tests {
         );
 
         errors.show(PanelError::InstructionsTooLong);
-        errors.clear(&PanelError::InstructionsTooLong);
+        assert!(errors.clear(&PanelError::InstructionsTooLong));
         errors.clear_save();
 
+        assert_eq!(
+            errors.shown(),
+            Some(&PanelError::Settings("shortcut".to_owned()))
+        );
+        errors.dismiss();
         assert_eq!(errors.shown(), None);
     }
 

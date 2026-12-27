@@ -166,15 +166,16 @@ async fn stream_text(attempt: &Attempt, events: &Receiver<EngineEvent>, text: &s
 }
 
 /// Waits for the worker to report a refused write; the periodic checkpoint finds it.
-async fn storage_failed(events: &Receiver<EngineEvent>) {
+async fn storage_failed(events: &Receiver<EngineEvent>) -> ChatError {
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !matches!(
-            events.recv().await.expect("worker open"),
-            EngineEvent::StorageFailed(_)
-        ) {}
+        loop {
+            if let EngineEvent::StorageFailed(error) = events.recv().await.expect("worker open") {
+                return error;
+            }
+        }
     })
     .await
-    .expect("the refused write is reported");
+    .expect("the refused write is reported")
 }
 
 /// A conversation answering "Question" with "Saved" checkpointed to the journal.
@@ -368,12 +369,14 @@ async fn a_reply_that_still_cannot_be_saved_recovers_from_its_last_checkpoint() 
 
     database.refuse_writes();
     stream_text(&attempt, &events, " and lost", "Saved and lost").await;
-    storage_failed(&events).await;
+    let reported = storage_failed(&events).await;
+    let refused = engine
+        .close()
+        .await
+        .expect_err("close reports the failed write");
 
-    assert!(
-        matches!(engine.close().await, Err(ChatError::Storage(_))),
-        "close reports the state it could not save"
-    );
+    assert!(matches!(refused, ChatError::Storage(failure) if !failure.is_full()));
+    assert_eq!(reported, refused, "the event preserves the SQLite error");
     assert!(
         matches!(engine.session(id).await, Err(ChatError::Closed)),
         "close stops the worker even when saving fails"
