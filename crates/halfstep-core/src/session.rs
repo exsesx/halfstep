@@ -22,11 +22,6 @@ macro_rules! id_type {
             pub(crate) fn new() -> Self {
                 Self(Uuid::new_v4())
             }
-
-            #[allow(dead_code, reason = "not every identity is read back from a column")]
-            pub(crate) fn parse(text: &str) -> Result<Self, uuid::Error> {
-                Uuid::parse_str(text).map(Self)
-            }
         }
 
         impl fmt::Display for $name {
@@ -53,6 +48,12 @@ id_type!(
     RunId,
     "A generation identity that rejects output from canceled runs."
 );
+
+impl SessionId {
+    pub(crate) fn parse(text: &str) -> Result<Self, uuid::Error> {
+        Uuid::parse_str(text).map(Self)
+    }
+}
 
 /// How a new input participates in the current conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
