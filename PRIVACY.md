@@ -31,9 +31,16 @@ Local storage does not make cloud inference local or end-to-end encrypted.
 
 Deleting a conversation removes its live snapshot, image payloads, and journal records. It does
 not promise forensic erasure of SQLite free pages, WAL files, backups, or copies
-you exported. Editing a queued message or replacing chat context removes the earlier
-text from retained history and JSON exports; these edits have the same forensic
-erasure limits as deletion. Signing out removes the selected local credential and,
+you exported. Editing a queued message, replacing chat context, updating or removing
+a pin, or changing a conversation title removes the earlier text from the journal
+and new JSON exports. Changing a pin or title leaves the original messages intact.
+These changes have the same forensic erasure limits as deletion.
+
+New JSON exports also omit old pin text and titles superseded in earlier builds.
+Those older journal entries can still contain the text on disk until the same pin
+or title changes again or you delete the conversation.
+
+Signing out removes the selected local credential and,
 for ChatGPT, the stored account identity along with its tokens, then attempts
 provider revocation; a failed revocation is reported.
 

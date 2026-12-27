@@ -8,7 +8,7 @@ use rusqlite::{
 };
 use serde::Serialize;
 
-use crate::journal::{JournalEvent, OutputDelta, Redaction, WITHDRAWN};
+use crate::journal::{self, JournalEvent, OutputDelta, Redaction, WITHDRAWN};
 use crate::{
     ChatError, ImageAttachment, ImageId, ImageInput, Message, MessageId, Role, RunId, SessionId,
     SessionSnapshot, SessionSummary,
@@ -495,6 +495,7 @@ fn export(connection: &Connection, id: SessionId) -> Result<String, ChatError> {
         journal.push(serde_json::from_str(&row?)?);
     }
 
+    journal::redact_legacy_history(&mut journal, &session.title);
     let mut images = Vec::new();
 
     for message in &session.messages {
@@ -527,6 +528,18 @@ fn write_snapshot(
     let snapshot = serde_json::to_string(session)?;
     let payload = serde_json::to_string(event)?;
     let id = session.id.to_string();
+
+    if event.replaces_title() {
+        transaction.execute(
+            "UPDATE events SET payload = CASE json_extract(payload, '$.kind')
+                 WHEN 'title_set' THEN json_set(payload, '$.title', '', '$.superseded', json('true'))
+                 ELSE json_remove(payload, '$.title') END
+             WHERE session_id = ?1 AND json_extract(payload, '$.title') <> ''
+             AND json_extract(payload, '$.kind') IN ('title_set', 'accepted', 'edited', 'dequeued')",
+            [&id],
+        )?;
+    }
+
     transaction
         .prepare_cached(
             "INSERT INTO sessions
@@ -610,10 +623,17 @@ fn redact(
             .chain(std::iter::once(format!("'$.{marker}', json('true')")))
             .collect::<Vec<_>>()
             .join(", ");
-        let update = format!(
+        let mut update = format!(
             "UPDATE events SET payload = json_set({payload}, {assignments})
              WHERE session_id = ?1 AND json_extract(payload, '$.kind') = ?2"
         );
+
+        if redaction.kind == "pinned" && marker == "superseded" {
+            update.push_str(
+                " AND coalesce(json_extract(payload, '$.record.kind'), 'Pin') = 'Pin'
+                  AND json_extract(payload, '$.record.content') <> ''",
+            );
+        }
 
         match (redaction.message_id, message) {
             (Some(path), Some(message)) => transaction.execute(

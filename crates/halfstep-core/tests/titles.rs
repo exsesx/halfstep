@@ -213,6 +213,18 @@ async fn the_first_reply_is_followed_by_one_title_from_the_title_model() {
     let listed = fixture.engine.list_sessions().await.expect("list");
     assert_eq!(listed[0].title, "JSON parse error");
 
+    let export = fixture
+        .engine
+        .export_session(session.id)
+        .await
+        .expect("export");
+    let export: serde_json::Value = serde_json::from_str(&export).expect("export JSON");
+    let accepted = &export["journal"][1];
+    assert_eq!(accepted["kind"], "accepted");
+    assert!(accepted.get("title").is_none());
+    assert!(accepted.get("superseded").is_none());
+    assert_eq!(accepted["message"]["content"], answered.messages[0].content);
+
     exchange(&fixture, &session, "And with a trailing comma?").await;
     wait_for(&fixture.events, |snapshot| {
         snapshot.messages.len() == 4 && snapshot.pending.is_empty()
@@ -462,6 +474,28 @@ async fn a_rename_sticks_until_the_user_regenerates() {
 
     assert_eq!(regenerated.title, "Weekend in Lisbon");
     assert!(!regenerated.title_edited);
+
+    let export = fixture
+        .engine
+        .export_session(session.id)
+        .await
+        .expect("export");
+    let export: serde_json::Value = serde_json::from_str(&export).expect("export JSON");
+    let titles: Vec<_> = export["journal"]
+        .as_array()
+        .expect("journal")
+        .iter()
+        .filter(|event| event["kind"] == "title_set")
+        .collect();
+    assert_eq!(titles.len(), 3);
+    for event in &titles[..2] {
+        assert_eq!(event["title"], "");
+        assert_eq!(event["edited"], true);
+        assert_eq!(event["superseded"], true);
+    }
+    assert_eq!(titles[2]["title"], regenerated.title);
+    assert_eq!(titles[2]["edited"], false);
+    assert!(titles[2].get("superseded").is_none());
     assert_eq!(
         fixture.engine.list_sessions().await.unwrap()[0].title,
         "Weekend in Lisbon"

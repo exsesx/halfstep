@@ -427,6 +427,18 @@ fn stored_snapshot(connection: &Connection, id: &str) -> Value {
     serde_json::from_str(&text).expect("stored snapshot is JSON")
 }
 
+fn stored_journal(connection: &Connection, id: &str) -> Vec<Value> {
+    let mut statement = connection
+        .prepare("SELECT payload FROM events WHERE session_id = ?1 ORDER BY sequence")
+        .expect("prepare journal query");
+
+    statement
+        .query_map([id], |row| row.get::<_, String>(0))
+        .expect("read journal")
+        .map(|payload| serde_json::from_str(&payload.expect("payload")).expect("journal JSON"))
+        .collect()
+}
+
 fn user_version(connection: &Connection) -> i64 {
     connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -471,6 +483,163 @@ async fn open(database: &TestDb, backend: &Arc<CountingBackend>) -> ChatEngine {
     ChatEngine::open(&database.0, backend, &Handle::current())
         .await
         .expect("open migrated storage")
+}
+
+async fn legacy_pin_and_title_history(database: &TestDb, backend: &Arc<CountingBackend>) {
+    populate_v1(database);
+    let engine = open(database, backend).await;
+    engine.shutdown().await.expect("close migrated fixture");
+
+    let connection = database.connect();
+    let session = stored_snapshot(&connection, DONE);
+    let source = &session["messages"][0]["id"];
+    let other = &session["messages"][1]["id"];
+    let pin = |id: &Value, content: &str| {
+        json!({
+            "kind": "pinned",
+            "record": {"kind": "Pin", "source_message_id": id, "content": content}
+        })
+    };
+    let history = [
+        json!({"kind": "accepted", "message": session["messages"][0], "title": "Question"}),
+        json!({"kind": "dequeued", "message_id": other, "title": "Legacy fallback"}),
+        json!({"kind": "edited", "message_id": source, "content": "Question", "title": "Edited title"}),
+        json!({"kind": "title_set", "title": "Old name", "edited": true}),
+        json!({"kind": "title_set", "title": session["title"], "edited": false}),
+        pin(source, "Replaced pin"),
+        pin(other, "Removed pin"),
+        json!({"kind": "unpinned", "source_message_id": other}),
+        json!({"kind": "pinned", "record": session["working_state"][0]}),
+        json!({
+            "kind": "pinned",
+            "record": {"kind": "Correction", "source_message_id": source, "content": "Correction"}
+        }),
+    ];
+
+    for id in [DONE, WAITING] {
+        for event in &history {
+            connection
+                .execute(
+                    "INSERT INTO events (session_id, payload) VALUES (?1, ?2)",
+                    params![id, event.to_string()],
+                )
+                .expect("seed old journal");
+        }
+
+        connection
+            .execute(
+                "UPDATE sessions SET projected_sequence = last_insert_rowid() WHERE id = ?1",
+                [id],
+            )
+            .expect("project fixture events");
+    }
+}
+
+fn fixture_event<'a>(journal: &'a mut [Value], path: &str, text: &str) -> &'a mut Value {
+    journal
+        .iter_mut()
+        .find(|event| event.pointer(path).is_some_and(|value| value == text))
+        .unwrap_or_else(|| panic!("missing fixture value {text} at {path}"))
+}
+
+fn expect_blanked(journal: &mut [Value], path: &str, text: &str) {
+    let event = fixture_event(journal, path, text);
+    *event.pointer_mut(path).unwrap() = json!("");
+    event["superseded"] = json!(true);
+}
+
+fn expect_replaced_titles(journal: &mut [Value]) {
+    for title in ["Question", "Legacy fallback", "Edited title"] {
+        let event = fixture_event(journal, "/title", title);
+        event.as_object_mut().unwrap().remove("title");
+    }
+    expect_blanked(journal, "/title", "Old name");
+}
+
+#[tokio::test]
+async fn legacy_pin_and_title_exports_hide_replaced_text_without_rewriting_history() {
+    let database = TestDb::new();
+    let backend = Arc::new(CountingBackend::default());
+    legacy_pin_and_title_history(&database, &backend).await;
+    let connection = database.connect();
+    let before = stored_journal(&connection, DONE);
+    let engine = open(&database, &backend).await;
+    let id = summary(&engine.list_sessions().await.unwrap(), DONE).id;
+
+    let export: Value = serde_json::from_str(&engine.export_session(id).await.unwrap()).unwrap();
+    assert_eq!(export["schema_version"], 5);
+    assert_eq!(user_version(&connection), CURRENT_SCHEMA);
+    assert_eq!(stored_journal(&connection, DONE), before);
+
+    let mut expected = before;
+    expect_replaced_titles(&mut expected);
+    expect_blanked(&mut expected, "/record/content", "Replaced pin");
+    expect_blanked(&mut expected, "/record/content", "Removed pin");
+
+    assert_eq!(export["journal"], json!(expected));
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pin_and_title_replacements_commit_with_the_snapshot_or_roll_back() {
+    let database = TestDb::new();
+    let backend = Arc::new(CountingBackend::default());
+    legacy_pin_and_title_history(&database, &backend).await;
+    let connection = database.connect();
+    let engine = open(&database, &backend).await;
+    let id = summary(&engine.list_sessions().await.unwrap(), DONE).id;
+    let session = engine.session(id).await.unwrap();
+    let source = session.messages[0].id;
+    let before = stored_journal(&connection, DONE);
+    let unrelated = stored_journal(&connection, WAITING);
+    let snapshot = stored_snapshot(&connection, DONE);
+
+    connection
+        .execute_batch(
+            "CREATE TRIGGER refuse_journal BEFORE INSERT ON events
+             BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        engine.unpin(id, source).await,
+        Err(ChatError::Storage(_))
+    ));
+    assert!(matches!(
+        engine.rename_session(id, "Failed".into()).await,
+        Err(ChatError::Storage(_))
+    ));
+    assert_eq!(stored_journal(&connection, DONE), before);
+    assert_eq!(stored_snapshot(&connection, DONE), snapshot);
+    assert_eq!(engine.session(id).await.unwrap(), session);
+    connection
+        .execute_batch("DROP TRIGGER refuse_journal")
+        .unwrap();
+
+    let updated = engine.pin(id, source, "Updated pin".into()).await.unwrap();
+    let mut expected = before;
+    expect_blanked(&mut expected, "/record/content", "Replaced pin");
+    expect_blanked(&mut expected, "/record/content", "Pinned legacy fact");
+    expected.push(json!({"kind": "pinned", "record": updated.working_state[0]}));
+    assert_eq!(stored_journal(&connection, DONE), expected);
+
+    engine.unpin(id, source).await.unwrap();
+    let renamed = engine.rename_session(id, "Current".into()).await.unwrap();
+    engine.shutdown().await.unwrap();
+
+    let reopened = open(&database, &backend).await;
+    expect_replaced_titles(&mut expected);
+    expect_blanked(&mut expected, "/title", &session.title);
+    expect_blanked(&mut expected, "/record/content", "Updated pin");
+    expected.push(json!({"kind": "unpinned", "source_message_id": source}));
+    expected.push(json!({"kind": "title_set", "title": "Current", "edited": true}));
+
+    assert_eq!(stored_journal(&connection, DONE), expected);
+    assert_eq!(stored_journal(&connection, WAITING), unrelated);
+    assert_eq!(reopened.session(id).await.unwrap(), renamed);
+    assert_eq!(renamed.messages, session.messages);
+    assert!(renamed.working_state.is_empty());
+    assert_eq!(backend.0.load(Ordering::Relaxed), 0);
+    reopened.shutdown().await.unwrap();
 }
 
 #[tokio::test]

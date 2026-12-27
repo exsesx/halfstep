@@ -1199,8 +1199,12 @@ impl Worker {
             session.last_error = None;
             session.last_failure = None;
         }
-        let event = JournalEvent::Dequeued { message_id: target };
-        if titled_from(&session, &message) {
+        let retitled = titled_from(&session, &message);
+        let event = JournalEvent::Dequeued {
+            message_id: target,
+            retitled,
+        };
+        if retitled {
             session.title = session
                 .messages
                 .iter()
