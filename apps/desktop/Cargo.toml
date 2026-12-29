@@ -24,8 +24,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-# Match GPUI Kit's engine for the headless window tests.
-gpui = { package = "gpui-fast", version = "0.1", features = ["test-support"] }
+gpui = { workspace = true, features = ["test-support"] }
 markdown.workspace = true
 
 [lints]
