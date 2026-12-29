@@ -30,7 +30,7 @@ use crate::{
 
 /// A screen's entrance; long enough to read as continuity, short enough that
 /// switching screens never waits on it.
-const SCREEN_ENTER: Duration = Duration::from_millis(180);
+pub(crate) const SCREEN_ENTER: Duration = Duration::from_millis(180);
 
 /// How far an entering screen rises into place. Reduce Motion keeps only the fade.
 const SCREEN_TRAVEL: Pixels = px(6.);
@@ -578,6 +578,10 @@ pub(crate) fn screen_enter(
 pub(crate) enum EnterFrom {
     /// Rises into place: a screen opening.
     Below,
+    /// Fades in where it stands: a screen whose rows open menus. Kit draws a
+    /// row's menu only while the row still covers the point it opened at, so a
+    /// row that kept rising would drop a menu opened during the entrance.
+    InPlace,
     /// Slides in from the left: moving to a tab on the left.
     Left,
     /// Slides in from the right: moving to a tab on the right.
@@ -605,7 +609,7 @@ pub(crate) fn screen_enter_from(
     cx: &App,
 ) -> AnyElement {
     let (top, left) = match (cx.reduce_motion(), from) {
-        (true, _) => (px(0.), px(0.)),
+        (true, _) | (false, EnterFrom::InPlace) => (px(0.), px(0.)),
         (false, EnterFrom::Below) => (SCREEN_TRAVEL, px(0.)),
         (false, EnterFrom::Left) => (px(0.), -TAB_TRAVEL),
         (false, EnterFrom::Right) => (px(0.), TAB_TRAVEL),
@@ -628,7 +632,7 @@ pub(crate) fn screen_enter_from(
                 element.opacity(delta).top(top * rest).left(left * rest)
             },
         );
-    if from == EnterFrom::Below {
+    if matches!(from, EnterFrom::Below | EnterFrom::InPlace) {
         return entering.into_any_element();
     }
 

@@ -1487,7 +1487,7 @@ impl ChatView {
         .detach();
     }
 
-    fn delete_conversation(&mut self, id: SessionId, cx: &mut Context<Self>) {
+    fn delete_conversation(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(engine) = self.engine.clone() else {
             return;
         };
@@ -1497,7 +1497,7 @@ impl ChatView {
         self.cancel_queued_edit(cx);
         let selected = self.snapshot.as_ref().map(|session| session.id);
         self.busy = true;
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let result = async {
                 engine.delete_session(id).await?;
                 let sessions = engine.list_sessions().await?;
@@ -1510,7 +1510,7 @@ impl ChatView {
                 Ok::<_, ChatError>((sessions, replacement))
             }
             .await;
-            let _ = view.update(cx, |this, cx| {
+            let _ = view.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
                     Ok((sessions, replacement)) => {
@@ -1520,7 +1520,9 @@ impl ChatView {
                             this.apply_snapshot(snapshot, cx);
                             this.error = unreadable;
                         }
-                        this.screen = Screen::History;
+                        if matches!(this.screen, Screen::ConfirmDelete(_)) {
+                            this.finish_delete(window, cx);
+                        }
                     }
                     Err(error) => this.error = Some(error.to_string()),
                 }
@@ -2685,9 +2687,11 @@ impl ChatView {
             .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Deletes the saved conversation, messages, and chat context. This cannot be undone."))
             .child(h_flex().gap(metrics.spacing(8.))
                 .child(Button::new("cancel-delete").outline().with_size(metrics.control_size()).label("Cancel").disabled(self.busy)
-                    .on_click(cx.listener(|this, _, _, cx| { this.screen = Screen::History; cx.notify(); })))
+                    .track_focus(&self.history.cancel_delete)
+                    .on_click(cx.listener(|this, _, window, cx| this.return_to_history(window, cx))))
                 .child(Button::new("confirm-delete").danger().with_size(metrics.control_size()).label("Delete conversation").disabled(self.busy)
-                    .on_click(cx.listener(move |this, _, _, cx| this.delete_conversation(id, cx)))))
+                    .track_focus(&self.history.confirm_delete)
+                    .on_click(cx.listener(move |this, _, window, cx| this.delete_conversation(id, window, cx)))))
             .into_any_element()
     }
 
@@ -2879,6 +2883,7 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let metrics = UiMetrics::read(cx);
         self.sync_suggestion(window, cx);
+        let menu_request = self.history.menu_request.take();
         let error = self.visible_error().map(|error| ui_kit::sentence(&error));
 
         v_flex()
@@ -2898,7 +2903,7 @@ impl Render for ChatView {
                     }
                     match this.screen {
                         Screen::Conversation => return,
-                        Screen::ConfirmDelete(_) => this.show_history(window, cx),
+                        Screen::ConfirmDelete(_) => this.return_to_history(window, cx),
                         Screen::History if this.history.query.read(cx).text().len() > 0 => {
                             this.history
                                 .query
@@ -2943,9 +2948,12 @@ impl Render for ChatView {
                         .child(self.render_composer(cx)),
                     cx,
                 ),
-                Screen::History => {
-                    ui_kit::screen_enter("screen-history", self.render_history(window, cx), cx)
-                }
+                Screen::History => ui_kit::screen_enter_from(
+                    "screen-history",
+                    ui_kit::EnterFrom::InPlace,
+                    self.render_history(menu_request, window, cx),
+                    cx,
+                ),
                 Screen::Context => {
                     ui_kit::screen_enter("screen-context", self.render_context(window, cx), cx)
                 }
@@ -3444,7 +3452,9 @@ fn compact_count(count: usize) -> String {
 mod alignment_tests {
     use super::*;
     use gpui_kit::component::{Theme, WindowExt as _};
-    use gpui_kit::{AppContext, Bounds, ClipboardItem, TestAppContext, VisualTestContext, size};
+    use gpui_kit::{
+        AppContext, Bounds, ClipboardItem, Focusable, TestAppContext, VisualTestContext, size,
+    };
 
     pub(super) fn fixture(window: &mut Window, cx: &mut Context<ChatView>) -> ChatView {
         let session: SessionSnapshot = crate::test_support::snapshot(serde_json::json!({
@@ -4483,6 +4493,10 @@ mod alignment_tests {
     struct HiBackend;
 
     impl halfstep_core::Backend for HiBackend {
+        fn title_model(&self, chat: &ModelSelection) -> Option<ModelSelection> {
+            Some(chat.clone())
+        }
+
         fn stream(&self, _: halfstep_core::ChatRequest) -> halfstep_core::BackendFuture<'_> {
             Box::pin(async {
                 let (events, stream) = async_channel::unbounded();
@@ -4496,8 +4510,26 @@ mod alignment_tests {
         }
     }
 
+    /// The window holds an engine clone. Close its blocking worker before Tokio
+    /// waits for it, including when a keyboard assertion panics.
+    struct TestEngine {
+        runtime: tokio::runtime::Runtime,
+        engine: ChatEngine,
+        database: PathBuf,
+    }
+
+    impl Drop for TestEngine {
+        fn drop(&mut self) {
+            let _ = self.runtime.block_on(self.engine.close());
+
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.database.display()));
+            }
+        }
+    }
+
     #[gpui::test]
-    fn sends_switches_and_deletes_through_a_real_engine(cx: &mut TestAppContext) {
+    fn sends_switches_retitles_and_deletes_through_a_real_engine(cx: &mut TestAppContext) {
         // The engine wakes the view from its own threads.
         cx.executor().allow_parking();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -4514,10 +4546,20 @@ mod alignment_tests {
                 runtime.handle(),
             ))
             .expect("open engine");
+        let fixture = TestEngine {
+            runtime,
+            engine,
+            database,
+        };
+        let runtime = &fixture.runtime;
+        let engine = &fixture.engine;
         let first = runtime
             .block_on(engine.create_session("First".to_owned()))
             .expect("first conversation");
         let first_id = first.id;
+        let first = runtime
+            .block_on(engine.rename_session(first_id, "Pinned title".into()))
+            .expect("manual title prevents automatic retitling");
         let events = runtime.block_on(engine.subscribe()).expect("events");
 
         cx.update(|cx| {
@@ -4573,7 +4615,26 @@ mod alignment_tests {
             !chat.busy && chat.snapshot.as_ref().is_some_and(|open| open.id == second)
         });
 
-        window_cx.update(|_, cx| view.update(cx, |chat, cx| chat.delete_conversation(second, cx)));
+        let listed = runtime
+            .block_on(engine.list_sessions())
+            .expect("conversations");
+        window_cx.update(|window, cx| {
+            view.update(cx, |chat, cx| {
+                chat.sessions = listed;
+                chat.show_history(window, cx);
+            })
+        });
+        window_cx.simulate_input("Pinned");
+        history::tests::press(&mut window_cx, "shift-f10 down down enter");
+        wait_until(&mut window_cx, "the regenerated title", &|chat| {
+            chat.sessions
+                .iter()
+                .any(|session| session.id == first_id && session.title == "Hi")
+        });
+
+        history::tests::press(&mut window_cx, "escape");
+        window_cx.simulate_input("Second");
+        history::tests::press(&mut window_cx, "shift-f10 down down down enter tab enter");
         wait_until(&mut window_cx, "the replacement", &|chat| {
             !chat.busy
                 && chat
@@ -4582,12 +4643,35 @@ mod alignment_tests {
                     .is_some_and(|open| open.id == first_id)
                 && chat.sessions.iter().all(|session| session.id != second)
         });
+        assert!(
+            window_cx.update(|window, cx| {
+                let chat = view.read(cx);
+                matches!(chat.screen, Screen::History)
+                    && chat.history.query.focus_handle(cx).is_focused(window)
+            }),
+            "the keyboard that deleted the conversation is back in the search field"
+        );
 
-        let _ = runtime.block_on(engine.close());
-        runtime.shutdown_background();
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", database.display()));
-        }
+        history::tests::press(&mut window_cx, "escape down shift-f10 down down down enter");
+        let elsewhere = window_cx.update(|window, cx| {
+            let elsewhere = cx.focus_handle();
+            view.update(cx, |chat, cx| {
+                assert!(
+                    matches!(&chat.screen, Screen::ConfirmDelete(target) if target.id == first_id)
+                );
+                chat.delete_conversation(first_id, window, cx);
+                window.focus(&elsewhere, cx);
+            });
+
+            elsewhere
+        });
+        wait_until(&mut window_cx, "the second deletion", &|chat| {
+            !chat.busy && matches!(chat.screen, Screen::History)
+        });
+        assert!(
+            window_cx.update(|window, _| elsewhere.is_focused(window)),
+            "finishing a deletion must not steal focus from another screen"
+        );
     }
 
     #[gpui::test]
