@@ -35,7 +35,7 @@
     "crates/halfstep-core/src/journal.rs": 2,
     "crates/halfstep-core/src/worker.rs": 1,
     "crates/halfstep-core/tests/chat.rs": 4,
-    "crates/halfstep-core/tests/compaction.rs": 5,
+    "crates/halfstep-core/tests/compaction.rs": 4,
     "crates/halfstep-core/tests/storage.rs": 4,
     "crates/halfstep-core/tests/titles.rs": 1,
     "crates/halfstep-core/tests/write_failures.rs": 1,

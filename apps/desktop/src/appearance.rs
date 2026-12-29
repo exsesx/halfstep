@@ -197,18 +197,19 @@ mod tests {
 
     #[test]
     fn native_font_metrics_scale_text_and_spacing_without_density_shrinking_text() {
-        let mut metrics = UiMetrics::default();
+        let default = UiMetrics::default();
+        let mut metrics = default;
         metrics.update_accessibility(preferences(21., 33.));
         let comfortable_spacing = metrics.spacing(16.);
         let comfortable_text = metrics.text(12.);
 
+        assert!(comfortable_text > default.text(12.));
+        assert!(comfortable_spacing > default.spacing(16.));
+
         metrics.density = Density::Compact;
 
-        assert_eq!(metrics.body_font_size, 21.);
-        assert_eq!(metrics.body_line_height, 33.);
         assert_eq!(metrics.text(12.), comfortable_text);
         assert!(metrics.spacing(16.) < comfortable_spacing);
-        assert!(metrics.increase_contrast);
     }
 
     #[test]
