@@ -1,18 +1,19 @@
 [package]
 name = "halfstep"
-description = "A small, summoned chat companion for macOS, built in Rust with GPUI Kit."
+description.workspace = true
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+authors.workspace = true
 publish.workspace = true
 
 [dependencies]
 async-channel.workspace = true
 bezel-mermaid.workspace = true
 gpui-kit = { workspace = true, features = ["gpui-fast", "component", "assets", "speech", "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript", "tree-sitter-python", "tree-sitter-go", "tree-sitter-bash"] }
-halfstep-core = { path = "../../crates/halfstep-core" }
+halfstep-core.workspace = true
 halfstep-macos = { path = "../../crates/halfstep-macos" }
 halfstep-providers = { path = "../../crates/halfstep-providers" }
 image.workspace = true
@@ -24,7 +25,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 # Match GPUI Kit's engine for the headless window tests.
-gpui = { package = "gpui-fast", version = "=0.1.25", features = ["test-support"] }
+gpui = { package = "gpui-fast", version = "0.1", features = ["test-support"] }
 markdown.workspace = true
 
 [lints]
