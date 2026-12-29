@@ -215,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_blocks_stay_plain_text() {
+    fn messages_without_valid_attachments_stay_plain_text() {
         let cases = [
             "plain message",
             "<attachment name=\"a\" bytes=\"99\">\nshort\n</attachment>",
@@ -225,8 +225,10 @@ mod tests {
         ];
 
         for case in cases {
-            let parts = split_message(case);
+            let content = compose_message([], case);
+            let parts = split_message(&content);
 
+            assert_eq!(content, case);
             assert!(parts.attachments.is_empty(), "{case}");
             assert_eq!(parts.typed, case);
         }
@@ -241,12 +243,6 @@ mod tests {
 
         assert_eq!(parts.attachments.len(), 1);
         assert_eq!(parts.typed, "<attachment name=\"b\" bytes=\"5\">\nno");
-    }
-
-    #[test]
-    fn a_message_without_attachments_is_unchanged() {
-        assert_eq!(compose_message([], "hello"), "hello");
-        assert_eq!(split_message("hello").typed, "hello");
     }
 
     #[test]

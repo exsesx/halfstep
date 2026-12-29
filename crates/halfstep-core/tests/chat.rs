@@ -2739,6 +2739,10 @@ async fn steering_goes_ahead_of_queued_and_held_rows() {
         .await
         .expect("queue");
     engine
+        .submit(session.id, "After".to_owned(), InputMode::Queue, model())
+        .await
+        .expect("queue");
+    engine
         .hold_pending(session.id, held.message_id)
         .await
         .expect("hold");
@@ -2753,11 +2757,14 @@ async fn steering_goes_ahead_of_queued_and_held_rows() {
         vec![user("Running"), user("Steer")],
         "the steer answers with the stopped input; queued rows wait"
     );
+    let queued = engine.session(session.id).await.expect("load");
+    assert_eq!(queued.pending.len(), 5, "the queue stays behind the steer");
+
     complete(&steered, "Combined answer").await;
     let earlier = next_attempt(&requests).await;
     assert_eq!(transcript(&earlier).last(), Some(&user("Earlier")));
     complete(&earlier, "Earlier answer").await;
-    wait_for(&events, |session| session.pending.len() == 1).await;
+    wait_for(&events, |session| session.pending.len() == 2).await;
     assert_no_attempt(&requests, "dispatch stops at the held row").await;
 
     engine
@@ -2766,6 +2773,23 @@ async fn steering_goes_ahead_of_queued_and_held_rows() {
         .expect("release");
     let held_attempt = next_attempt(&requests).await;
     assert_eq!(transcript(&held_attempt).last(), Some(&user("Held")));
+    complete(&held_attempt, "Held answer").await;
+    let after = next_attempt(&requests).await;
+    assert_eq!(transcript(&after).last(), Some(&user("After")));
+    complete(&after, "After answer").await;
+
+    let finished = wait_for(&events, |session| session.pending.is_empty()).await;
+    let users = finished
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        users,
+        ["Running", "Steer", "Earlier", "Held", "After"],
+        "the transcript reads in the order the turns ran"
+    );
     engine.shutdown().await.expect("shutdown");
 }
 
@@ -2841,61 +2865,6 @@ async fn messages_taken_from_the_tray_after_a_failure_read_above_their_reply() {
     assert_eq!(transcript(&second).last(), Some(&user("hey 2")));
     complete(&second, "Second answer").await;
     wait_for(&events, |session| session.pending.is_empty()).await;
-    engine.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test]
-async fn steering_past_three_queued_messages_keeps_them_queued_in_order() {
-    let database = TestDb::new();
-    let (backend, requests) = backend();
-    let engine = ChatEngine::open(&database.0, backend, &Handle::current())
-        .await
-        .expect("open");
-    let events = engine.subscribe().await.expect("subscribe");
-    let session = engine
-        .create_session("Steer past queue".to_owned())
-        .await
-        .expect("create");
-    engine
-        .submit(session.id, "Running".to_owned(), InputMode::Queue, model())
-        .await
-        .expect("send");
-    let _running = next_attempt(&requests).await;
-
-    for text in ["q1", "q2", "q3"] {
-        engine
-            .submit(session.id, text.to_owned(), InputMode::Queue, model())
-            .await
-            .expect("queue");
-    }
-    engine
-        .submit(session.id, "Steer".to_owned(), InputMode::Steer, model())
-        .await
-        .expect("steer");
-
-    let steered = next_attempt(&requests).await;
-    assert_eq!(transcript(&steered), vec![user("Running"), user("Steer")]);
-    let state = engine.session(session.id).await.expect("load");
-    assert_eq!(state.pending.len(), 5, "the queue stays behind the steer");
-    complete(&steered, "Steered answer").await;
-
-    for text in ["q1", "q2", "q3"] {
-        let attempt = next_attempt(&requests).await;
-        assert_eq!(transcript(&attempt).last(), Some(&user(text)));
-        complete(&attempt, "Answer").await;
-    }
-    let finished = wait_for(&events, |session| session.pending.is_empty()).await;
-    let users = finished
-        .messages
-        .iter()
-        .filter(|message| message.role == Role::User)
-        .map(|message| message.content.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        users,
-        ["Running", "Steer", "q1", "q2", "q3"],
-        "the transcript reads in the order the turns ran"
-    );
     engine.shutdown().await.expect("shutdown");
 }
 

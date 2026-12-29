@@ -51,7 +51,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn collapse_preserves_resized_bounds_and_repeated_collapse_cannot_overwrite_them() {
+    fn expanding_restores_size_and_follows_the_pill_after_a_drag() {
         let original = Bounds::new(point(px(78.), px(120.)), size(px(633.), px(711.)));
         let mut layout = PanelLayout::default();
 
@@ -63,14 +63,8 @@ mod tests {
         assert!(pill.size.height < original.size.height);
         assert_eq!(restored, original);
         assert!(!layout.is_collapsed());
-    }
 
-    #[test]
-    fn dragging_the_pill_moves_the_reopened_panel_without_losing_its_size() {
-        let original = Bounds::new(point(px(78.), px(120.)), size(px(633.), px(711.)));
-        let mut layout = PanelLayout::default();
         let mut pill = layout.collapse(original);
-
         pill.origin = point(px(240.), px(80.));
         let restored = layout.expand(pill);
 
