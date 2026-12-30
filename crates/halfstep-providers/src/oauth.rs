@@ -684,12 +684,7 @@ pub(crate) async fn access_token(
     connections: &Connections,
     account_id: &str,
 ) -> Result<String, BackendError> {
-    if let Some(cached) = connections
-        .inner
-        .cached_credentials
-        .read()
-        .unwrap()
-        .as_ref()
+    if let Some(cached) = connections.inner.cached_credentials.read().unwrap().saved()
         && let Some(account) = cached
             .accounts
             .iter()
@@ -847,7 +842,7 @@ async fn renew_access_token(
     let token = usable_token(&tokens);
     current.tokens = Some(tokens);
     if let Err(error) = connections.save_credentials_locked(saved).await {
-        *connections.inner.cached_credentials.write().unwrap() = None;
+        *connections.inner.cached_credentials.write().unwrap() = Default::default();
         tracing::warn!(diagnostic = ?error.diagnostic(), "renewed credentials could not be saved");
     }
 

@@ -1,5 +1,5 @@
 {
-  "max_total": 344,
+  "max_total": 342,
   "files": {
     "apps/desktop/src/appearance.rs": 6,
     "apps/desktop/src/chat_view.rs": 85,
@@ -14,7 +14,7 @@
     "apps/desktop/src/chat_view/pending_tray.rs": 6,
     "apps/desktop/src/chat_view/reveal.rs": 12,
     "apps/desktop/src/chat_view/screen_permission.rs": 4,
-    "apps/desktop/src/chat_view/suggestion.rs": 7,
+    "apps/desktop/src/chat_view/suggestion.rs": 6,
     "apps/desktop/src/chat_view/timestamps.rs": 1,
     "apps/desktop/src/chat_view/web.rs": 17,
     "apps/desktop/src/code_blocks.rs": 15,

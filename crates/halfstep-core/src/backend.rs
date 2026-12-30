@@ -6,6 +6,7 @@ use std::pin::Pin;
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::{BackendError, ImageInput, RunId, SessionId};
 
@@ -39,6 +40,27 @@ impl Provider {
             Self::Gemini => "Gemini",
             Self::OpenRouter => "OpenRouter",
         }
+    }
+}
+
+/// Identifies one provider credential revision without exposing its value.
+///
+/// Each value is a fresh non-secret random UUID. It is kept only in memory and
+/// never serialized into conversations, journals, or exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CredentialId(Uuid);
+
+impl CredentialId {
+    /// Creates a new, unique credential identifier.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for CredentialId {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -197,6 +219,9 @@ pub struct ChatRequest {
     pub session_id: SessionId,
     pub run_id: RunId,
     pub selection: ModelSelection,
+    /// Automatic titles and suggestions inherit the reply's credential revision.
+    /// Backends that bind a provider must reject missing or stale revisions.
+    pub credential_id: Option<CredentialId>,
     pub messages: Vec<ContextMessage>,
     pub purpose: RequestPurpose,
     /// Provider web tools for this request; only replies attach them.
@@ -251,6 +276,14 @@ pub trait Backend: Send + Sync + 'static {
     /// Requests are summarized to stay under this. Unknown models use
     /// [`DEFAULT_CONTEXT_TOKENS`](crate::DEFAULT_CONTEXT_TOKENS).
     fn context_window(&self, _selection: &ModelSelection) -> Option<usize> {
+        None
+    }
+
+    /// The credential revision currently configured for `provider`.
+    ///
+    /// Return a stable ID until the credential changes, or `None` for providers
+    /// without revision tracking. Check it on each attempt, including retries.
+    fn credential_id(&self, _provider: Provider) -> Option<CredentialId> {
         None
     }
 

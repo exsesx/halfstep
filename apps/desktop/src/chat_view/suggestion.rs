@@ -1,8 +1,7 @@
 //! A suggested next message, shown as ghost text in the empty composer.
 //!
-//! When a reply finishes while Halfstep is open, the fast model on that reply's
-//! connection and account guesses what the user will write next. Tab fills the composer with it
-//! without sending; typing hides it, and Escape, sending, or a new reply clears it.
+//! Tab fills the composer without sending. Typing hides the suggestion, and
+//! Escape, sending, or a new reply clears it.
 //! Nothing is stored, and opening a saved conversation never asks for one.
 
 use std::time::Duration;
@@ -13,8 +12,8 @@ use gpui_kit::{
     prelude::*, px,
 };
 use halfstep_core::{
-    BackendError, ChatRequest, MessageId, SessionSnapshot, next_message_request, read_suggestion,
-    suggestion_anchor,
+    BackendError, ChatRequest, MessageId, Provider, SessionSnapshot, next_message_request,
+    read_suggestion, suggestion_anchor, suggestion_origin,
 };
 use halfstep_providers::Connections;
 use tokio::runtime::Handle;
@@ -63,6 +62,7 @@ pub(super) struct Suggestions {
 
 struct Target {
     anchor: MessageId,
+    provider: Provider,
     state: TargetState,
 }
 
@@ -70,8 +70,8 @@ enum TargetState {
     /// The reply finished while Halfstep was open; ask once the composer is free.
     Wanted,
     Loading {
-        /// Dropping it cancels the request.
         _request: Task<()>,
+        _abort: AbortOnDrop,
     },
     Ready(SharedString),
     /// Dismissed, accepted, empty, or failed; nothing more for this reply.
@@ -86,6 +86,18 @@ impl Suggestions {
             source,
             target: None,
             ghosting: false,
+        }
+    }
+
+    pub(super) fn cancel_pending(&mut self, provider: Provider) {
+        if let Some(target) = &self.target
+            && target.provider == provider
+            && matches!(
+                target.state,
+                TargetState::Wanted | TargetState::Loading { .. }
+            )
+        {
+            self.target = None;
         }
     }
 
@@ -115,17 +127,22 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Notes a reply that finished while Halfstep was open, so a suggestion may
-    /// follow it. `before` is the anchor of the snapshot the event replaces.
-    pub(super) fn offer_suggestion(&mut self, before: Option<MessageId>, after: &SessionSnapshot) {
-        let Some(anchor) = suggestion_anchor(after) else {
+    pub(super) fn offer_suggestion(
+        &mut self,
+        previous_reply: Option<MessageId>,
+        after: &SessionSnapshot,
+    ) {
+        let Some((anchor, provider)) = suggestion_origin(after) else {
             return;
         };
-        let new = before != Some(anchor);
 
-        if self.suggestions.enabled && new {
+        if self.suggestions.enabled
+            && previous_reply != Some(anchor)
+            && self.model_choices.is_enabled(provider)
+        {
             self.suggestions.target = Some(Target {
                 anchor,
+                provider,
                 state: TargetState::Wanted,
             });
         }
@@ -156,7 +173,6 @@ impl ChatView {
             })
         );
         if wanted && self.composer_is_free(cx) {
-            // Asked as soon as the reply finishes; it shows once the reply is revealed.
             self.request_suggestion(cx);
         }
 
@@ -222,13 +238,15 @@ impl ChatView {
 
             read_suggestion(stream).await
         });
-        let abort = work.abort_handle();
+        let abort = AbortOnDrop(work.abort_handle());
         let task = cx.spawn(async move |view, cx| {
-            let _abort = AbortOnDrop(abort);
             let result = work.await.unwrap_or(Ok(None));
             let _ = view.update(cx, |this, cx| this.suggestion_arrived(anchor, result, cx));
         });
-        target.state = TargetState::Loading { _request: task };
+        target.state = TargetState::Loading {
+            _request: task,
+            _abort: abort,
+        };
     }
 
     /// Takes a finished request for `anchor`; a result for an older reply is dropped.
@@ -332,7 +350,6 @@ impl ChatView {
     }
 }
 
-/// Aborts a runtime task when the view's task that awaits it is dropped.
 struct AbortOnDrop(tokio::task::AbortHandle);
 
 impl Drop for AbortOnDrop {
@@ -550,13 +567,34 @@ mod tests {
 
     #[gpui::test]
     fn saved_conversations_and_unchanged_replies_ask_for_nothing(cx: &mut TestAppContext) {
+        use halfstep_core::{EngineEvent, PendingInput};
+
         let (mut window_cx, view) = open(cx);
 
         window_cx.update(|_, cx| {
-            view.update(cx, |chat, _| {
+            view.update(cx, |chat, cx| {
                 let session = chat.snapshot.clone().unwrap();
-                chat.offer_suggestion(suggestion_anchor(&session), &session);
+                chat.handle_event(EngineEvent::SessionChanged(session.clone()), cx);
                 assert!(chat.suggestions.target.is_none(), "same reply as before");
+
+                let mut blocked = session.clone();
+                let mut queued = blocked.messages[0].clone();
+                queued.id = serde_json::from_value(serde_json::json!(
+                    "00000000-0000-0000-0000-000000000005"
+                ))
+                .unwrap();
+                blocked.pending.push(PendingInput {
+                    message_id: queued.id,
+                    selection: blocked.runs[0].selection.clone(),
+                });
+                blocked.messages.push(queued);
+                blocked.paused = true;
+                chat.handle_event(EngineEvent::SessionChanged(blocked), cx);
+                chat.handle_event(EngineEvent::SessionChanged(session.clone()), cx);
+                assert!(
+                    chat.suggestions.target.is_none(),
+                    "withdrawing a queued input"
+                );
 
                 chat.suggestions.enabled = false;
                 chat.offer_suggestion(None, &session);
@@ -594,6 +632,42 @@ mod tests {
         window_cx.simulate_keystrokes("cmd-a backspace");
         draw(&mut window_cx);
         assert!(!wanted(&mut window_cx), "asks once the composer is empty");
+    }
+
+    #[gpui::test]
+    fn a_connection_change_discards_only_its_own_pending_suggestion(cx: &mut TestAppContext) {
+        let (mut window_cx, view) = open(cx);
+        let mut session = finished_conversation();
+        session.runs[0].selection.provider = Provider::Gemini;
+        let anchor = suggestion_anchor(&session).expect("finished reply");
+
+        window_cx.update(|_, cx| {
+            view.update(cx, |chat, cx| {
+                chat.snapshot = Some(session.clone());
+                chat.offer_suggestion(None, &session);
+
+                let (reply, _receiver) = async_channel::bounded(1);
+                chat.pause_for_connection_change(Provider::OpenAi, reply, cx);
+                chat.suggestion_arrived(anchor, Ok(Some("Keep this".into())), cx);
+                assert_eq!(chat.visible_suggestion(cx).as_deref(), Some("Keep this"));
+
+                chat.offer_suggestion(None, &session);
+                let (reply, _receiver) = async_channel::bounded(1);
+                chat.pause_for_connection_change(Provider::Gemini, reply, cx);
+                chat.suggestion_arrived(anchor, Ok(Some("Too late".into())), cx);
+                assert!(chat.visible_suggestion(cx).is_none());
+
+                chat.offer_suggestion(None, &session);
+                let mut choices = chat.model_choices.clone();
+                choices.set_enabled(Provider::Gemini, false);
+                chat.set_model_choices(choices, cx);
+                assert!(chat.suggestions.target.is_none(), "canceled while waiting");
+
+                chat.offer_suggestion(None, &session);
+                chat.set_model_choices(Default::default(), cx);
+                assert!(chat.suggestions.target.is_none(), "no offer while disabled");
+            })
+        });
     }
 
     #[gpui::test]

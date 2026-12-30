@@ -9,7 +9,8 @@ use futures_util::StreamExt;
 
 use crate::{
     BackendError, ChatRequest, ChatStream, ContextMessage, Message, MessageId, MessageStatus,
-    RequestPurpose, Role, Run, RunId, RunStatus, SessionSnapshot, Speed, StreamEvent, WebAccess,
+    Provider, RequestPurpose, Role, Run, RunId, RunStatus, SessionSnapshot, Speed, StreamEvent,
+    WebAccess,
 };
 
 /// Instructions for the suggestion request, sent as its only system message.
@@ -48,7 +49,13 @@ const CHAT_CONTEXT_LABEL: &str = "\n\nThe user's chat context, for this conversa
 /// or input.
 #[must_use]
 pub fn suggestion_anchor(session: &SessionSnapshot) -> Option<MessageId> {
-    finished_reply(session).map(|(reply, _)| reply.id)
+    suggestion_origin(session).map(|(id, _)| id)
+}
+
+/// Identifies the reply and the provider whose connection a suggestion would use.
+#[must_use]
+pub fn suggestion_origin(session: &SessionSnapshot) -> Option<(MessageId, Provider)> {
+    finished_reply(session).map(|(reply, run)| (reply.id, run.selection.provider))
 }
 
 /// The conversation's last message and the run that wrote it, when that is a
@@ -77,15 +84,16 @@ fn finished_reply(session: &SessionSnapshot) -> Option<(&Message, &Run)> {
 ///
 /// It is addressed to the model, connection, and account that wrote that reply,
 /// whatever is chosen for the next message, so conversation text never reaches
-/// another provider or account before the user sends to it. The application may
-/// swap in a lighter model on that same connection and account.
+/// another provider or account before the user sends to it. It carries that
+/// reply's credential revision when known, so a later credential replacement
+/// cannot redirect it. The application may swap in a lighter model on that same
+/// connection and account.
 ///
 /// It carries the latest summary, if any, and the last few messages as one plain
 /// transcript, without images. The user's standing `instructions` and the
 /// conversation's chat context follow the system brief in full as background, so the
-/// model knows who the user is and who the replies are for. The reply's own request
-/// already carried both to the same connection and account. When both are empty, the
-/// brief is sent alone.
+/// model knows who the user is and who the replies are for. When both are empty,
+/// the brief is sent alone.
 #[must_use]
 pub fn next_message_request(session: &SessionSnapshot, instructions: &str) -> Option<ChatRequest> {
     let (_, reply) = finished_reply(session)?;
@@ -119,6 +127,7 @@ pub fn next_message_request(session: &SessionSnapshot, instructions: &str) -> Op
         session_id: session.id,
         run_id: RunId::new(),
         selection: reply.selection.clone(),
+        credential_id: reply.credential_id,
         messages: vec![
             ContextMessage {
                 role: Role::System,
@@ -299,6 +308,7 @@ mod tests {
                 input_ids: Vec::new(),
                 assistant_id: reply.id,
                 selection: ModelSelection::default(),
+                credential_id: None,
                 status: RunStatus::Complete,
                 error: None,
                 failure: None,

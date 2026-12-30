@@ -153,8 +153,8 @@ mod title;
 mod worker;
 
 pub use backend::{
-    Backend, BackendFuture, ChatRequest, ChatStream, ContextMessage, ModelSelection, Provider,
-    ProviderError, ReasoningEffort, RequestPurpose, Role, Speed, StreamEvent, WebAccess,
+    Backend, BackendFuture, ChatRequest, ChatStream, ContextMessage, CredentialId, ModelSelection,
+    Provider, ProviderError, ReasoningEffort, RequestPurpose, Role, Speed, StreamEvent, WebAccess,
     WebActivity, WebSource,
 };
 pub use failure::{
@@ -175,6 +175,7 @@ pub use session::{
 };
 pub use suggestion::{
     MAX_SUGGESTION_CHARS, next_message_request, read_suggestion, suggestion_anchor,
+    suggestion_origin,
 };
 pub use text_attachments::{
     AttachedText, MAX_TEXT_ATTACHMENT_BYTES, MessageParts, compose_message, split_message,

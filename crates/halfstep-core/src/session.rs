@@ -5,8 +5,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    Failure, JsonFailure, ModelSelection, ReasoningEffort, Role, StorageFailure, WebAccess,
-    WebActivity, WebSource,
+    CredentialId, Failure, JsonFailure, ModelSelection, ReasoningEffort, Role, StorageFailure,
+    WebAccess, WebActivity, WebSource,
 };
 
 macro_rules! id_type {
@@ -170,6 +170,9 @@ pub struct Run {
     pub input_ids: Vec<MessageId>,
     pub assistant_id: MessageId,
     pub selection: ModelSelection,
+    /// The credential revision bound when the run started, absent after a reload.
+    #[serde(skip)]
+    pub credential_id: Option<CredentialId>,
     pub status: RunStatus,
     /// Presentable failure text, kept for display compatibility.
     pub error: Option<String>,

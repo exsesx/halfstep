@@ -34,7 +34,7 @@ use gpui_kit::{
     div, prelude::*, px, relative,
 };
 use halfstep_core::{
-    BYTES_PER_TOKEN, ChatEngine, ChatError, ContextUsage, EngineConfig, EngineEvent,
+    BYTES_PER_TOKEN, Backend, ChatEngine, ChatError, ContextUsage, EngineConfig, EngineEvent,
     EngineSettings, InputMode, MAX_IMAGES_PER_MESSAGE, Message, MessageId, MessageStatus,
     ModelSelection, Provider, ReasoningEffort, Role, RunId, RunStatus, SessionId, SessionSnapshot,
     SessionSummary, WebAccess, WorkingStateKind, compose_message, split_message,
@@ -552,14 +552,16 @@ impl ChatView {
         }
     }
 
-    /// Pauses the shown conversation before `provider`'s credentials change, when
-    /// its reply or queued messages use that provider.
     pub(crate) fn pause_for_connection_change(
         &mut self,
         provider: Provider,
         reply: async_channel::Sender<Result<(), ChatError>>,
         cx: &mut Context<Self>,
     ) {
+        if self.connections.credential_id(provider).is_some() {
+            self.suggestions.cancel_pending(provider);
+        }
+
         let engine = self.engine.clone();
         let id = self
             .snapshot
@@ -586,6 +588,10 @@ impl ChatView {
     }
 
     pub(crate) fn set_model_choices(&mut self, choices: ModelChoices, cx: &mut Context<Self>) {
+        for &provider in &choices.disabled {
+            self.suggestions.cancel_pending(provider);
+        }
+
         self.model_choices = choices;
         cx.notify();
     }
@@ -680,15 +686,16 @@ impl ChatView {
                 let previous_replying = self.replying.clone();
                 self.update_summary(&snapshot);
                 self.track_reply(&snapshot);
-                if self
+                if let Some(current) = self
                     .snapshot
                     .as_ref()
-                    .is_some_and(|current| current.id == snapshot.id)
+                    .filter(|current| current.id == snapshot.id)
                 {
-                    let before = self
-                        .snapshot
-                        .as_ref()
-                        .and_then(halfstep_core::suggestion_anchor);
+                    let before = current
+                        .runs
+                        .last()
+                        .filter(|run| run.status == RunStatus::Complete)
+                        .map(|run| run.assistant_id);
                     self.offer_suggestion(before, &snapshot);
                     self.apply_snapshot(snapshot, cx);
                 } else if matches!(self.screen, Screen::History)

@@ -3,15 +3,16 @@
 mod support;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatError, ChatRequest, ChatStream,
-    EngineEvent, EngineSettings, FailureKind, InputMode, ModelEffort, ModelSelection, Provider,
-    ReasoningEffort, RequestPurpose, Role, SessionSnapshot, StreamEvent,
+    CredentialId, EngineEvent, EngineSettings, FailureKind, InputMode, ModelEffort, ModelSelection,
+    Provider, ReasoningEffort, RequestPurpose, Role, SessionSnapshot, StreamEvent,
+    next_message_request,
 };
 use tokio::runtime::Handle;
 
@@ -41,6 +42,7 @@ struct TestBackend {
     requests: Sender<Attempt>,
     /// Whether the connection has a title model, as every real one does.
     titles: bool,
+    credential_id: Mutex<CredentialId>,
 }
 
 struct Attempt {
@@ -72,6 +74,10 @@ impl Backend for TestBackend {
             ..chat.clone()
         })
     }
+
+    fn credential_id(&self, _provider: Provider) -> Option<CredentialId> {
+        Some(*self.credential_id.lock().expect("credential id lock"))
+    }
 }
 
 struct Fixture {
@@ -79,13 +85,18 @@ struct Fixture {
     engine: ChatEngine,
     requests: Receiver<Attempt>,
     events: Receiver<EngineEvent>,
+    backend: Arc<TestBackend>,
 }
 
 async fn open(titles: bool) -> Fixture {
     let database = TestDb::new();
     let (requests, receiver) = async_channel::bounded(8);
-    let backend = Arc::new(TestBackend { requests, titles });
-    let engine = ChatEngine::open(&database.0, backend, &Handle::current())
+    let backend = Arc::new(TestBackend {
+        requests,
+        titles,
+        credential_id: Mutex::default(),
+    });
+    let engine = ChatEngine::open(&database.0, backend.clone(), &Handle::current())
         .await
         .expect("open test storage");
     let events = engine.subscribe().await.expect("subscribe");
@@ -95,6 +106,7 @@ async fn open(titles: bool) -> Fixture {
         engine,
         requests: receiver,
         events,
+        backend,
     }
 }
 
@@ -537,4 +549,60 @@ async fn titles_keep_the_default_effort_chosen_for_replies() {
     assert_eq!(reply.effort, Some(ReasoningEffort::Max));
     assert_eq!(titling.request.purpose, RequestPurpose::Title);
     assert_eq!(titling.request.effort, None);
+}
+
+#[tokio::test]
+async fn reply_and_automatic_title_keep_their_credential_revision() {
+    let fixture = open(true).await;
+    let engine = &fixture.engine;
+    let first = fixture.backend.credential_id(model().provider).unwrap();
+    let session = engine
+        .create_session("New conversation".to_owned())
+        .await
+        .expect("create");
+
+    engine
+        .submit(
+            session.id,
+            "Plan a weekend in Lisbon".to_owned(),
+            InputMode::Queue,
+            model(),
+        )
+        .await
+        .expect("accept input");
+    let reply = next_attempt(&fixture.requests).await;
+    assert_eq!(reply.request.credential_id, Some(first));
+
+    let second = CredentialId::new();
+    *fixture.backend.credential_id.lock().unwrap() = second;
+    complete(&reply, "A synthetic answer.").await;
+
+    let automatic = next_attempt(&fixture.requests).await;
+    assert_eq!(automatic.request.purpose, RequestPurpose::Title);
+    assert_eq!(automatic.request.credential_id, Some(first));
+    complete(&automatic, "Lisbon").await;
+
+    let titled = wait_for(&fixture.events, |snapshot| snapshot.title == "Lisbon").await;
+    let suggestion = next_message_request(&titled, "").expect("a finished reply");
+    assert_eq!(suggestion.credential_id, Some(first));
+
+    let exported = engine.export_session(session.id).await.expect("export");
+    assert!(!exported.contains("credential_id"), "{exported}");
+
+    let regenerating = tokio::spawn({
+        let engine = fixture.engine.clone();
+        async move { engine.regenerate_title(session.id).await }
+    });
+    let explicit = next_attempt(&fixture.requests).await;
+    assert_eq!(explicit.request.credential_id, Some(second));
+    complete(&explicit, "Lisbon again").await;
+
+    let regenerated = tokio::time::timeout(Duration::from_secs(5), regenerating)
+        .await
+        .expect("title regeneration timed out")
+        .expect("regeneration task")
+        .expect("regenerate title");
+    assert_eq!(regenerated.title, "Lisbon again");
+
+    fixture.engine.shutdown().await.expect("shutdown");
 }

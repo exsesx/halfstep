@@ -575,6 +575,7 @@ pub(crate) mod tests {
             web: halfstep_core::WebAccess::Off,
             speed: halfstep_core::Speed::Standard,
             effort: None,
+            credential_id: None,
         }
     }
 

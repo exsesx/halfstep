@@ -66,23 +66,32 @@ this Mac to the sign-in service and identifies no person, stays in Keychain.
 Two features start requests without a Send: next-message suggestions and
 conversation titles, both described below.
 
-**Suggest my next message** (Settings, off by default): while it is on, each reply that finishes while
-Halfstep is open is followed by one request that sends the latest summary and the
-last few messages (at most about 12 KB of text, no images) plus your
-instructions and the conversation's chat context in full to the fast model on the
-same connection and account as that reply, or to the reply's own model if chosen,
-even if you pick another model for your next message. That reply's request already
-carried both to the same provider and account. The suggestion is kept only in memory and is never stored. Opening a saved
-conversation never sends one, and nothing is requested while the panel is
-collapsed.
+**Suggest my next message** (Settings, off by default). After a reply, Halfstep
+waits until the conversation is visible and the composer is free. It sends
+text from up to eight recent messages (about 12 KB in total), up to 3 KB of the
+latest summary, and your current instructions and chat context in full. The
+request uses the account that answered, even if you pick a different model next.
+**Fast model** can fall back to the model that replied. **Same as chat** uses it
+directly.
 
-**Conversation titles.** When a conversation's first reply finishes, Halfstep asks
-a fast model from the same connection and account's model list (a Claude Haiku,
-GPT-6 Luna, or Gemini Flash-Lite model when the account offers one, else the chat
-model itself) for a short title. The
-request carries the typed text of the first four messages at most; attached files
-and images are named but not sent. Regenerate title sends the same request again. A
-conversation you renamed is never retitled automatically.
+Turning off suggestions, disabling that provider or changing its API key cancels
+pending suggestions. This cannot recall data already sent. Halfstep keeps
+suggestions only in memory. Opening a saved conversation alone never requests one.
+
+**Conversation titles.** After the first reply, Halfstep asks a fast model on
+the same account for a short title. If a fast model is unavailable, it can use
+the model that replied. The request includes text from up to four opening
+messages. It leaves out queued inputs, your instructions and chat context.
+Renaming a conversation prevents automatic title changes.
+
+Both features send the names of attached text files and counts of images and
+PDFs. They leave out the attachments themselves.
+
+Removing or replacing an API key prevents automatic titles and suggestions for
+earlier replies from using the new key, including on retries. When **Regenerate
+title** starts a new request, it uses the provider of the latest reply attempt
+and its **currently saved API key**, which can belong to a different account.
+For ChatGPT it uses the account selected for that reply.
 
 **Search the web** (Settings, off by default) lets replies on ChatGPT, OpenAI,
 Anthropic and Gemini connections use the provider's own web search and page reading.
