@@ -687,6 +687,26 @@ mod tests {
     }
 
     #[test]
+    fn a_wire_that_cannot_encode_a_pdf_rejects_it_before_streaming() {
+        let mut input = crate::responses::tests::request();
+        input.selection.provider = Provider::OpenRouter;
+        input.messages[1].images.push(images::tests::pdf_fixture());
+        let completion = request(&input).unwrap();
+        let refusing = openai::OpenAIConfig::with_key(&openai::wire::DEEPSEEK, "test-key")
+            .connect(SilentStreamingClient)
+            .chat("deepseek-chat");
+        let accepting = openrouter("test-key".into())
+            .connect(SilentStreamingClient)
+            .chat("openai/gpt-4.1");
+
+        let error = ensure_image_support(&refusing.wire, "deepseek-chat", &completion).unwrap_err();
+
+        assert_eq!(error.kind(), FailureKind::ModelUnavailable);
+        assert!(error.message().contains("PDF"));
+        ensure_image_support(&accepting.wire, "openai/gpt-4.1", &completion).unwrap();
+    }
+
+    #[test]
     fn a_pdf_goes_as_a_file_to_every_api_provider() {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
 

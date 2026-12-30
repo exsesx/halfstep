@@ -31,20 +31,19 @@ const SCHEMA_V1: &str = "PRAGMA journal_mode = WAL;
 /// The schema this build writes; bump with each migration.
 const CURRENT_SCHEMA: i64 = 9;
 
-#[tokio::test]
-async fn version_three_migration_retains_ids_snapshots_and_unprojected_text() {
-    let database = TestDb::new();
-    populate_v1(&database);
+fn populate_v2(database: &TestDb) -> Connection {
+    populate_v1(database);
     let connection = database.connect();
-    connection.execute_batch(
-        "ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT '';
-         ALTER TABLE sessions ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
-         ALTER TABLE sessions ADD COLUMN pending_count INTEGER NOT NULL DEFAULT 0;
-         CREATE INDEX events_by_session ON events(session_id, sequence);
-         ALTER TABLE sessions ADD COLUMN projected_sequence INTEGER NOT NULL DEFAULT 0;
-         UPDATE sessions SET projected_sequence = (SELECT MAX(sequence) FROM events WHERE session_id = sessions.id);
-         PRAGMA user_version = 3;",
-    ).expect("construct exact version 3 fixture");
+    connection
+        .execute_batch(
+            "ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT '';
+             ALTER TABLE sessions ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE sessions ADD COLUMN pending_count INTEGER NOT NULL DEFAULT 0;
+             CREATE INDEX events_by_session ON events(session_id, sequence);
+             PRAGMA user_version = 2;",
+        )
+        .expect("construct version 2 fixture");
+
     for session in legacy_sessions() {
         connection
             .execute(
@@ -58,6 +57,74 @@ async fn version_three_migration_retains_ids_snapshots_and_unprojected_text() {
             )
             .unwrap();
     }
+
+    connection
+}
+
+#[tokio::test]
+async fn version_two_migration_backfills_the_journal_position_per_session() {
+    const EMPTY: &str = "00000000-0000-4000-8000-00000000000d";
+
+    let database = TestDb::new();
+    let connection = populate_v2(&database);
+    let mut empty = snapshot(
+        EMPTY,
+        "Empty",
+        1_000,
+        false,
+        json!([]),
+        json!([]),
+        json!([]),
+    );
+    empty["working_state"] = json!([]);
+    connection
+        .execute(
+            "INSERT INTO sessions (id, updated_at_ms, snapshot, title)
+             VALUES (?1, 1000, ?2, 'Empty')",
+            params![EMPTY, empty.to_string()],
+        )
+        .expect("add a session with no journal");
+    let backend = Arc::new(CountingBackend::default());
+
+    let engine = open(&database, &backend).await;
+    let summaries = engine.list_sessions().await.unwrap();
+    let waiting = summary(&summaries, WAITING);
+    let crashed = engine
+        .session(summary(&summaries, CRASHED).id)
+        .await
+        .unwrap();
+    engine.shutdown().await.unwrap();
+
+    assert_eq!(user_version(&connection), CURRENT_SCHEMA);
+    assert_eq!(summary(&summaries, DONE).title, "Finished conversation");
+    assert_eq!(summary(&summaries, EMPTY).message_count, 0);
+    assert!(waiting.paused);
+    assert_eq!(waiting.pending_count, 2);
+    assert_eq!(crashed.runs[0].status, RunStatus::Interrupted);
+    assert_eq!(crashed.messages[1].content, "Checkpointed partial");
+    assert_eq!(backend.0.load(Ordering::Relaxed), 0);
+
+    for (id, expected) in [(DONE, 2), (WAITING, 4), (EMPTY, 0)] {
+        let position: i64 = connection
+            .query_row(
+                "SELECT projected_sequence FROM sessions WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(position, expected, "journal position for {id}");
+    }
+}
+
+#[tokio::test]
+async fn version_three_migration_retains_ids_snapshots_and_unprojected_text() {
+    let database = TestDb::new();
+    let connection = populate_v2(&database);
+    connection.execute_batch(
+        "ALTER TABLE sessions ADD COLUMN projected_sequence INTEGER NOT NULL DEFAULT 0;
+         UPDATE sessions SET projected_sequence = (SELECT MAX(sequence) FROM events WHERE session_id = sessions.id);
+         PRAGMA user_version = 3;",
+    ).expect("construct exact version 3 fixture");
     let delta = json!({"kind": "output_delta", "run_id": "22000000-0000-4000-8000-000000000001", "text": " plus unprojected delta"}).to_string();
     connection
         .execute(
