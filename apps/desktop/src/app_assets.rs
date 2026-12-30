@@ -71,6 +71,7 @@ impl AssetSource for AppAssets {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
 
     use super::*;
 
@@ -92,48 +93,54 @@ mod tests {
         );
     }
 
+    fn rust_sources(directory: &Path, files: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(directory).expect("read desktop source directory") {
+            let entry = entry.expect("read source entry");
+            let kind = entry.file_type().expect("read source type");
+            let path = entry.path();
+
+            if kind.is_dir() {
+                rust_sources(&path, files);
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                files.push(path);
+            }
+        }
+    }
+
     #[test]
     fn every_named_icon_used_by_desktop_views_has_embedded_bytes() {
         let catalog: HashMap<_, _> = assets::IconName::ALL
             .iter()
             .map(|icon| (format!("{icon:?}"), icon.path()))
             .collect();
-        let sources = [
-            ("main.rs", include_str!("main.rs")),
-            ("chat_view.rs", include_str!("chat_view.rs")),
-            (
-                "chat_view/attachments.rs",
-                include_str!("chat_view/attachments.rs"),
-            ),
-            (
-                "chat_view/dictation.rs",
-                include_str!("chat_view/dictation.rs"),
-            ),
-            ("chat_view/history.rs", include_str!("chat_view/history.rs")),
-            (
-                "chat_view/pending_tray.rs",
-                include_str!("chat_view/pending_tray.rs"),
-            ),
-            ("chat_view/web.rs", include_str!("chat_view/web.rs")),
-            ("code_blocks.rs", include_str!("code_blocks.rs")),
-            (
-                "code_blocks/reply_ui.rs",
-                include_str!("code_blocks/reply_ui.rs"),
-            ),
-            ("connections_view.rs", include_str!("connections_view.rs")),
-            ("image_preview.rs", include_str!("image_preview.rs")),
-            ("model_picker.rs", include_str!("model_picker.rs")),
-            ("tooltips.rs", include_str!("tooltips.rs")),
-            ("ui_kit.rs", include_str!("ui_kit.rs")),
-        ];
-        let mut checked = 0;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut sources = Vec::new();
+        rust_sources(&root, &mut sources);
+        sources.sort();
+        let mut checked_root = false;
+        let mut checked_nested = false;
 
-        for (file, source) in sources {
-            for reference in source.split("IconName::").skip(1) {
+        for path in sources {
+            let file = path.strip_prefix(&root).unwrap().display();
+            let source =
+                std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{file}: {error}"));
+
+            for reference in source.split(concat!("IconName", "::")).skip(1) {
                 let name: String = reference
                     .chars()
                     .take_while(|character| character.is_ascii_alphanumeric() || *character == '_')
                     .collect();
+
+                if name == "ALL" {
+                    continue;
+                }
+
+                if path.parent() == Some(&root) {
+                    checked_root = true;
+                } else {
+                    checked_nested = true;
+                }
+
                 let path = catalog
                     .get(&name)
                     .unwrap_or_else(|| panic!("{file} references unknown icon {name}"));
@@ -145,10 +152,10 @@ mod tests {
                     bytes.is_some_and(|bytes| !bytes.is_empty()),
                     "{file}: {name} has no embedded SVG bytes"
                 );
-                checked += 1;
             }
         }
 
-        assert!(checked > 0, "desktop icon references must be checked");
+        assert!(checked_root, "check icons in top-level desktop modules");
+        assert!(checked_nested, "check icons in nested desktop modules");
     }
 }
