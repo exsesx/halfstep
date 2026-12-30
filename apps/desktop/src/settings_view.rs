@@ -30,7 +30,6 @@ use crate::{
     appearance::UiMetrics,
     composer_keys,
     connections_view::ConnectionsView,
-    model_names,
     settings::{
         Appearance, ComposerMode, Density, KeyLabels, MAX_OPACITY, MIN_OPACITY, SendMode, Settings,
         SuggestionModel,
@@ -654,7 +653,10 @@ impl SettingsView {
                         .with_size(metrics.control_size())
                         .children(suggestion_model_options),
                 )
-                .child(caption(suggestion_caption(&self.settings), cx))
+                .child(caption(
+                    suggestion_caption(self.settings.suggestion_model),
+                    cx,
+                ))
         });
         let web_search = self.switch(
             "web-search",
@@ -694,7 +696,7 @@ impl SettingsView {
                     ),
                     setting_row(
                         "Suggest my next message",
-                        "After a reply, a guess appears in the empty composer. Tab fills it in without sending.",
+                        "Sends recent messages, the latest summary, your instructions and chat context to the account that replied.",
                         Some(suggest_next_message.into_any_element()),
                         cx,
                     )
@@ -1036,22 +1038,15 @@ impl Render for SettingsView {
     }
 }
 
-/// Which model writes suggestions, and what each one sends.
-fn suggestion_caption(settings: &Settings) -> String {
-    let Some(chat) = &settings.model_selection else {
-        return "Suggestions use your chat model's connection once you choose a model.".to_owned();
-    };
-    let model = match settings.suggestion_model {
+fn suggestion_caption(model: SuggestionModel) -> &'static str {
+    match model {
         SuggestionModel::Fast => {
-            "an available fast model, falling back to your chat model".to_owned()
+            "Uses a fast model if available, otherwise the model that replied. Tab fills the composer without sending."
         }
-        SuggestionModel::Chat => model_names::display_name(chat),
-    };
-
-    format!(
-        "Uses {model} on your {} connection. Each suggestion sends the last few messages, as Send does.",
-        chat.provider.display_name(),
-    )
+        SuggestionModel::Chat => {
+            "Uses the model that replied, even if you switch models. Tab fills the composer without sending."
+        }
+    }
 }
 
 fn compaction_setting(threshold: AnyElement, cx: &App) -> AnyElement {

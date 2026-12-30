@@ -474,10 +474,10 @@ impl ChatEngine {
 
     /// Asks the connection's title model for a new title, replacing the current one.
     ///
-    /// The conversation's latest reply decides the connection and account; see
-    /// [`Backend::title_model`]. The title also arrives as a
-    /// [`EngineEvent::SessionChanged`] without moving the conversation in the list. A
-    /// request already running for this conversation is joined rather than repeated.
+    /// Joins a title request already running for this conversation. A new request
+    /// uses the latest reply's connection and ChatGPT account, or the current API
+    /// key for that provider. See [`Backend::title_model`]. The title also arrives
+    /// as an [`EngineEvent::SessionChanged`] without moving the conversation in the list.
     ///
     /// # Errors
     /// Returns a title failure, keeping the current title, or a not found, storage,
@@ -1574,10 +1574,12 @@ impl Worker {
         let run_id = RunId::new();
         let assistant_id = MessageId::new();
         let selection = pending.selection.clone();
+        let credential_id = self.backend.credential_id(selection.provider);
         let request = ChatRequest {
             session_id: id,
             run_id,
             selection: selection.clone(),
+            credential_id,
             messages,
             purpose: RequestPurpose::Reply,
             web: self.config.web,
@@ -1592,6 +1594,7 @@ impl Worker {
             input_ids: inputs,
             assistant_id,
             selection,
+            credential_id,
             status: RunStatus::Running,
             error: None,
             failure: None,
@@ -1662,6 +1665,7 @@ impl Worker {
         let request = ChatRequest {
             session_id: session.id,
             run_id,
+            credential_id: self.backend.credential_id(selection.provider),
             selection: selection.clone(),
             messages: std::mem::take(&mut plan.messages),
             purpose: RequestPurpose::Summary,
@@ -1983,14 +1987,21 @@ impl Worker {
             return;
         }
 
-        let chat = session
-            .runs
-            .last()
+        let latest_reply = session.runs.last();
+        let chat = latest_reply
             .map(|run| &run.selection)
             .or_else(|| session.pending.first().map(|pending| &pending.selection));
         let request = match chat.and_then(|chat| self.backend.title_model(chat)) {
-            Some(model) => title::title_request(session, model)
-                .ok_or("Send a message before regenerating the title."),
+            Some(model) => {
+                let credential_id = if waiting.is_some() {
+                    self.backend.credential_id(model.provider)
+                } else {
+                    latest_reply.and_then(|run| run.credential_id)
+                };
+
+                title::title_request(session, model, credential_id)
+                    .ok_or("Send a message before regenerating the title.")
+            }
             None => Err("This connection cannot write titles."),
         };
         let request = match request {

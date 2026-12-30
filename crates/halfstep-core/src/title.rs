@@ -12,8 +12,8 @@ use futures_util::StreamExt;
 
 use crate::suggestion::head;
 use crate::{
-    BackendError, ChatRequest, ChatStream, ContextMessage, Message, ModelSelection, RequestPurpose,
-    Role, RunId, SessionSnapshot, Speed, StreamEvent, WebAccess,
+    BackendError, ChatRequest, ChatStream, ContextMessage, CredentialId, Message, ModelSelection,
+    RequestPurpose, Role, RunId, SessionSnapshot, Speed, StreamEvent, WebAccess,
 };
 
 /// The longest title kept, so titles stay short in the conversation picker.
@@ -61,16 +61,10 @@ pub(crate) fn conversation_title(content: &str) -> String {
     title.chars().take(TITLE_CHARACTER_LIMIT).collect()
 }
 
-/// The request for a title written by `selection`, or `None` before the user has
-/// sent anything.
-///
-/// It sends the opening messages as one plain transcript: typed text, with attached
-/// text and images named but not sent. Instructions and chat context are left out, as
-/// are queued inputs no run has taken yet, since they can still be edited, withdrawn,
-/// or bound to another connection.
 pub(crate) fn title_request(
     session: &SessionSnapshot,
     selection: ModelSelection,
+    credential_id: Option<CredentialId>,
 ) -> Option<ChatRequest> {
     let opening = session
         .messages
@@ -89,6 +83,7 @@ pub(crate) fn title_request(
         session_id: session.id,
         run_id: RunId::new(),
         selection,
+        credential_id,
         messages: vec![
             ContextMessage {
                 role: Role::System,
@@ -261,7 +256,7 @@ mod tests {
             ..ModelSelection::default()
         };
 
-        let request = title_request(&conversation, selection.clone()).unwrap();
+        let request = title_request(&conversation, selection.clone(), None).unwrap();
 
         assert_eq!(request.selection, selection);
         assert_eq!(request.purpose, RequestPurpose::Title);
@@ -297,7 +292,7 @@ mod tests {
 
     #[test]
     fn nothing_is_requested_before_the_user_writes() {
-        assert!(title_request(&session(Vec::new()), ModelSelection::default()).is_none());
+        assert!(title_request(&session(Vec::new()), ModelSelection::default(), None).is_none());
     }
 
     #[test]

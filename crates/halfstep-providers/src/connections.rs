@@ -9,8 +9,8 @@ use std::{
 };
 
 use halfstep_core::{
-    Backend, BackendError, BackendFuture, ChatRequest, FailureKind, Operation, Provider,
-    ProviderError, RequestPurpose,
+    Backend, BackendError, BackendFuture, ChatRequest, CredentialId, FailureKind, Operation,
+    Provider, ProviderError, RequestPurpose,
 };
 use tokio::sync::{Mutex, Notify};
 
@@ -109,6 +109,54 @@ pub struct Connections {
 
 type ModelCatalogs = HashMap<(Provider, Option<String>), Vec<AvailableModel>>;
 
+pub(crate) struct CredentialCache {
+    saved: Option<credentials::Credentials>,
+    ids: HashMap<&'static str, CredentialId>,
+}
+
+impl Default for CredentialCache {
+    fn default() -> Self {
+        let ids = Provider::ALL
+            .into_iter()
+            .filter_map(|provider| api_key_name(provider).ok())
+            .map(|name| (name, CredentialId::new()))
+            .collect();
+
+        Self { saved: None, ids }
+    }
+}
+
+impl CredentialCache {
+    pub(crate) fn saved(&self) -> Option<&credentials::Credentials> {
+        self.saved.as_ref()
+    }
+
+    fn replace(&mut self, saved: credentials::Credentials) {
+        if let Some(previous) = &self.saved {
+            for (&name, id) in &mut self.ids {
+                if previous.api_keys.get(name) != saved.api_keys.get(name) {
+                    *id = CredentialId::new();
+                }
+            }
+        }
+
+        self.saved = Some(saved);
+    }
+
+    fn api_key(&self, name: &str, expected: CredentialId) -> Result<Option<String>, BackendError> {
+        if self.ids.get(name) != Some(&expected) {
+            return Err(api_key_changed());
+        }
+
+        let Some(saved) = &self.saved else {
+            return Ok(None);
+        };
+        let key = saved.api_keys.get(name).ok_or_else(missing_api_key)?;
+
+        Ok(Some(key.clone()))
+    }
+}
+
 pub(crate) struct Inner {
     pub http: reqwest::Client,
     /// ChatGPT streams; shares the same connection pool as `http`.
@@ -123,9 +171,7 @@ pub(crate) struct Inner {
     openrouter_url: String,
     openrouter_zero_data_retention: AtomicBool,
     pub catalogs: RwLock<ModelCatalogs>,
-    /// Lazily populated in-memory mirror of the vault so turns, titles, suggestions,
-    /// and status checks do not pay macOS Keychain IPC on every call.
-    pub cached_credentials: RwLock<Option<credentials::Credentials>>,
+    pub cached_credentials: RwLock<CredentialCache>,
     /// Cached OpenID identity verification keys to avoid two extra HTTPS round-trips
     /// on every token refresh.
     pub cached_identity_keys:
@@ -316,31 +362,29 @@ impl Connections {
     }
 
     pub(crate) async fn load_credentials(&self) -> Result<credentials::Credentials, BackendError> {
-        if let Some(cached) = self.inner.cached_credentials.read().unwrap().as_ref() {
+        if let Some(cached) = self.inner.cached_credentials.read().unwrap().saved() {
             return Ok(cached.clone());
         }
 
         let _guard = self.inner.credentials.lock().await;
-        if let Some(cached) = self.inner.cached_credentials.read().unwrap().as_ref() {
-            return Ok(cached.clone());
-        }
 
-        let saved = credentials::load(&self.inner.vault).await?;
-        *self.inner.cached_credentials.write().unwrap() = Some(saved.clone());
-
-        Ok(saved)
+        self.load_credentials_locked().await
     }
 
     /// Loads credentials while the caller already holds `self.inner.credentials`.
     pub(crate) async fn load_credentials_locked(
         &self,
     ) -> Result<credentials::Credentials, BackendError> {
-        if let Some(cached) = self.inner.cached_credentials.read().unwrap().as_ref() {
+        if let Some(cached) = self.inner.cached_credentials.read().unwrap().saved() {
             return Ok(cached.clone());
         }
 
         let saved = credentials::load(&self.inner.vault).await?;
-        *self.inner.cached_credentials.write().unwrap() = Some(saved.clone());
+        self.inner
+            .cached_credentials
+            .write()
+            .unwrap()
+            .replace(saved.clone());
 
         Ok(saved)
     }
@@ -351,7 +395,11 @@ impl Connections {
         saved: credentials::Credentials,
     ) -> Result<(), BackendError> {
         credentials::save(&self.inner.vault, saved.clone()).await?;
-        *self.inner.cached_credentials.write().unwrap() = Some(saved);
+        self.inner
+            .cached_credentials
+            .write()
+            .unwrap()
+            .replace(saved);
 
         Ok(())
     }
@@ -510,7 +558,7 @@ impl Connections {
         let models = if provider == Provider::ChatGpt {
             oauth::models(self, account_id.as_deref()).await
         } else {
-            match self.api_key(provider).await {
+            match self.api_key(provider, self.credential_id(provider)).await {
                 Ok(key) => crate::catalog::models(provider, &key, &self.inner.http).await,
                 Err(error) => Err(error),
             }
@@ -538,16 +586,28 @@ impl Connections {
         suggestions::suggestion_model(chat, models)
     }
 
-    async fn api_key(&self, provider: Provider) -> Result<String, BackendError> {
+    async fn api_key(
+        &self,
+        provider: Provider,
+        credential_id: Option<CredentialId>,
+    ) -> Result<String, BackendError> {
         let name = api_key_name(provider)?;
-        let saved = self.load_credentials().await?;
+        let expected = credential_id.ok_or_else(api_key_changed)?;
+        let lookup = || {
+            self.inner
+                .cached_credentials
+                .read()
+                .unwrap()
+                .api_key(name, expected)
+        };
 
-        saved.api_keys.get(name).cloned().ok_or_else(|| {
-            failure(
-                FailureKind::Configuration,
-                "Save an API key for the selected provider in Providers.",
-            )
-        })
+        if let Some(key) = lookup()? {
+            return Ok(key);
+        }
+
+        self.load_credentials().await?;
+
+        lookup()?.ok_or_else(missing_api_key)
     }
 }
 
@@ -565,6 +625,18 @@ impl Backend for Connections {
                 .await
                 .map_err(|error| error.during(Operation::Inference))
         })
+    }
+
+    fn credential_id(&self, provider: Provider) -> Option<CredentialId> {
+        let name = api_key_name(provider).ok()?;
+
+        self.inner
+            .cached_credentials
+            .read()
+            .unwrap()
+            .ids
+            .get(name)
+            .copied()
     }
 
     fn context_window(&self, selection: &halfstep_core::ModelSelection) -> Option<usize> {
@@ -618,7 +690,9 @@ impl Connections {
             )
             .await;
         }
-        let key = self.api_key(request.selection.provider).await?;
+        let key = self
+            .api_key(request.selection.provider, request.credential_id)
+            .await?;
         let completion = prepare_completion(request, auxiliary, &metadata)?;
 
         rig_backend::send(
@@ -781,6 +855,20 @@ fn api_key_name(provider: Provider) -> Result<&'static str, BackendError> {
     }
 }
 
+fn api_key_changed() -> BackendError {
+    failure(
+        FailureKind::Configuration,
+        "The API key for this request is no longer available. Check the key in Providers.",
+    )
+}
+
+fn missing_api_key() -> BackendError {
+    failure(
+        FailureKind::Configuration,
+        "Save an API key for the selected provider in Providers.",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,7 +964,7 @@ mod tests {
         );
     }
 
-    fn router_request(purpose: RequestPurpose) -> ChatRequest {
+    fn router_request(connections: &Connections, purpose: RequestPurpose) -> ChatRequest {
         let mut request = crate::responses::tests::request();
         request.selection = halfstep_core::ModelSelection {
             provider: Provider::OpenRouter,
@@ -885,6 +973,7 @@ mod tests {
             display_name: None,
         };
         request.purpose = purpose;
+        request.credential_id = connections.credential_id(Provider::OpenRouter);
 
         request
     }
@@ -907,7 +996,7 @@ mod tests {
                     let backend = connections.clone();
                     connections.set_openrouter_zero_data_retention(enabled);
 
-                    let mut request = router_request(purpose);
+                    let mut request = router_request(&connections, purpose);
                     if purpose == RequestPurpose::Reply {
                         request.web = halfstep_core::WebAccess::Search;
                     }
@@ -967,7 +1056,10 @@ mod tests {
                     }],
                 );
                 connections.set_openrouter_zero_data_retention(true);
-                let stream = connections.stream(router_request(purpose)).await.unwrap();
+                let stream = connections
+                    .stream(router_request(&connections, purpose))
+                    .await
+                    .unwrap();
                 connections.set_openrouter_zero_data_retention(false);
 
                 let events: Vec<_> = stream.collect().await;
@@ -1007,7 +1099,7 @@ mod tests {
                     connections.set_openrouter_zero_data_retention(enabled);
 
                     let events: Vec<_> = connections
-                        .stream(router_request(RequestPurpose::Reply))
+                        .stream(router_request(&connections, RequestPurpose::Reply))
                         .await
                         .unwrap()
                         .collect()
@@ -1074,6 +1166,65 @@ mod tests {
             connections.status(Provider::Anthropic).await.unwrap(),
             ConnectionStatus::ApiKeySaved
         );
+    }
+
+    #[tokio::test]
+    async fn requests_reject_stale_credentials_even_if_the_same_key_is_saved_again() {
+        let mut saved = credentials::Credentials::default();
+        saved.api_keys.insert("openai".into(), "old-key".into());
+        let vault = MemoryVault(std::sync::Mutex::new(saved));
+        let connections = Connections::with_vault(Arc::new(vault)).unwrap();
+        let provider = Provider::OpenAi;
+        let initial = connections.credential_id(provider);
+        assert_eq!(
+            connections.api_key(provider, initial).await.unwrap(),
+            "old-key"
+        );
+
+        connections
+            .save_api_key(Provider::Anthropic, "anthropic-key".into())
+            .await
+            .unwrap();
+        connections
+            .save_api_key(provider, "old-key".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            connections.api_key(provider, initial).await.unwrap(),
+            "old-key"
+        );
+
+        connections
+            .save_api_key(provider, "new-key".into())
+            .await
+            .unwrap();
+        let replacement = connections.credential_id(provider);
+        assert_eq!(
+            connections.api_key(provider, replacement).await.unwrap(),
+            "new-key"
+        );
+        assert!(connections.api_key(provider, initial).await.is_err());
+
+        connections.disconnect(provider).await.unwrap();
+        connections
+            .save_api_key(provider, "new-key".into())
+            .await
+            .unwrap();
+
+        let mut request = crate::responses::tests::request();
+        request.selection.provider = provider;
+        request.selection.model = "gpt-4.1".into();
+        request.selection.account_id = None;
+        request.messages.clear();
+
+        for credential_id in [None, initial, replacement] {
+            request.credential_id = credential_id;
+            let Err(error) = connections.stream(request.clone()).await else {
+                panic!("an unbound or stale request started");
+            };
+            assert_eq!(error.kind(), FailureKind::Configuration);
+            assert_eq!(error.message(), api_key_changed().message());
+        }
     }
 
     #[tokio::test]
@@ -1163,12 +1314,14 @@ mod tests {
             account_id: None,
             display_name: None,
         };
+        request.credential_id = connections.credential_id(Provider::Anthropic);
 
         let Err(error) = connections.stream(request).await else {
             panic!("no API key is saved");
         };
 
         assert_eq!(error.kind(), FailureKind::Configuration);
+        assert_eq!(error.message(), missing_api_key().message());
         assert_eq!(error.diagnostic().operation, Some(Operation::Inference));
         assert_eq!(
             ProviderError::from(error.clone()).message,
