@@ -4540,7 +4540,7 @@ mod alignment_tests {
     }
 
     #[gpui::test]
-    fn sends_switches_retitles_and_deletes_through_a_real_engine(cx: &mut TestAppContext) {
+    async fn sends_switches_retitles_and_deletes_through_a_real_engine(cx: &mut TestAppContext) {
         // The engine wakes the view from its own threads.
         cx.executor().allow_parking();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -4550,28 +4550,25 @@ mod alignment_tests {
             .expect("runtime");
         let database =
             std::env::temp_dir().join(format!("halfstep-chat-view-{}.sqlite", std::process::id()));
-        let engine = runtime
-            .block_on(ChatEngine::open(
-                &database,
-                Arc::new(HiBackend),
-                runtime.handle(),
-            ))
+        let engine = ChatEngine::open(&database, Arc::new(HiBackend), runtime.handle())
+            .await
             .expect("open engine");
         let fixture = TestEngine {
             runtime,
             engine,
             database,
         };
-        let runtime = &fixture.runtime;
         let engine = &fixture.engine;
-        let first = runtime
-            .block_on(engine.create_session("First".to_owned()))
+        let first = engine
+            .create_session("First".to_owned())
+            .await
             .expect("first conversation");
         let first_id = first.id;
-        let first = runtime
-            .block_on(engine.rename_session(first_id, "Pinned title".into()))
+        let first = engine
+            .rename_session(first_id, "Pinned title".into())
+            .await
             .expect("manual title prevents automatic retitling");
-        let events = runtime.block_on(engine.subscribe()).expect("events");
+        let events = engine.subscribe().await.expect("events");
 
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -4588,17 +4585,6 @@ mod alignment_tests {
             chat
         });
         let mut window_cx = VisualTestContext::from_window(window, cx);
-        let wait_until =
-            |window_cx: &mut VisualTestContext, what: &str, done: &dyn Fn(&ChatView) -> bool| {
-                for _ in 0..500 {
-                    window_cx.run_until_parked();
-                    if view.read_with(window_cx, |chat, _| done(chat)) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                panic!("timed out waiting for {what}");
-            };
 
         window_cx.update(|window, cx| {
             view.update(cx, |chat, cx| {
@@ -4607,28 +4593,30 @@ mod alignment_tests {
                 chat.submit(ChordRole::Primary, window, cx);
             })
         });
-        wait_until(&mut window_cx, "the reply", &|chat| {
-            chat.snapshot.as_ref().is_some_and(|session| {
-                session.messages.len() == 2
-                    && session.messages[1].content == "Hi."
-                    && session.messages[1].status == MessageStatus::Complete
-            })
-        });
+        cx.condition(&view, |chat, _| {
+            !chat.busy
+                && chat.snapshot.as_ref().is_some_and(|session| {
+                    session.messages.len() == 2
+                        && session.messages[1].content == "Hi."
+                        && session.messages[1].status == MessageStatus::Complete
+                })
+        })
+        .await;
 
-        let second = runtime
-            .block_on(engine.create_session("Second".to_owned()))
+        let second = engine
+            .create_session("Second".to_owned())
+            .await
             .expect("second conversation")
             .id;
         window_cx.update(|window, cx| {
             view.update(cx, |chat, cx| chat.select_conversation(second, window, cx))
         });
-        wait_until(&mut window_cx, "the switch", &|chat| {
+        cx.condition(&view, |chat, _| {
             !chat.busy && chat.snapshot.as_ref().is_some_and(|open| open.id == second)
-        });
+        })
+        .await;
 
-        let listed = runtime
-            .block_on(engine.list_sessions())
-            .expect("conversations");
+        let listed = engine.list_sessions().await.expect("conversations");
         window_cx.update(|window, cx| {
             view.update(cx, |chat, cx| {
                 chat.sessions = listed;
@@ -4637,23 +4625,25 @@ mod alignment_tests {
         });
         window_cx.simulate_input("Pinned");
         history::tests::press(&mut window_cx, "shift-f10 down down enter");
-        wait_until(&mut window_cx, "the regenerated title", &|chat| {
+        cx.condition(&view, |chat, _| {
             chat.sessions
                 .iter()
                 .any(|session| session.id == first_id && session.title == "Hi")
-        });
+        })
+        .await;
 
         history::tests::press(&mut window_cx, "escape");
         window_cx.simulate_input("Second");
         history::tests::press(&mut window_cx, "shift-f10 down down down enter tab enter");
-        wait_until(&mut window_cx, "the replacement", &|chat| {
+        cx.condition(&view, |chat, _| {
             !chat.busy
                 && chat
                     .snapshot
                     .as_ref()
                     .is_some_and(|open| open.id == first_id)
                 && chat.sessions.iter().all(|session| session.id != second)
-        });
+        })
+        .await;
         assert!(
             window_cx.update(|window, cx| {
                 let chat = view.read(cx);
@@ -4676,9 +4666,10 @@ mod alignment_tests {
 
             elsewhere
         });
-        wait_until(&mut window_cx, "the second deletion", &|chat| {
+        cx.condition(&view, |chat, _| {
             !chat.busy && matches!(chat.screen, Screen::History)
-        });
+        })
+        .await;
         assert!(
             window_cx.update(|window, _| elsewhere.is_focused(window)),
             "finishing a deletion must not steal focus from another screen"
