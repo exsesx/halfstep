@@ -226,19 +226,29 @@ mod tests {
     async fn assert_first_fetch(icons: &Favicons, server: tokio::task::JoinHandle<String>) {
         let fetched = icons.fetch("github.com").await;
 
-        assert_eq!(server.await.unwrap(), "GET /ip3/github.com.ico HTTP/1.1");
+        assert_eq!(
+            crate::network::join_server(server).await,
+            "GET /ip3/github.com.ico HTTP/1.1"
+        );
         assert_eq!(fetched.as_deref(), Some(ICON));
     }
 
     #[tokio::test]
     async fn missing_and_oversized_icons_are_dropped() {
-        let (missing, _) = serve_once("404 Not Found", b"fallback".to_vec()).await;
-        let (oversized, _) = serve_once("200 OK", vec![0; MAX_ICON_BYTES + 1]).await;
-        let (empty, _) = serve_once("200 OK", Vec::new()).await;
+        for (head, body) in [
+            ("404 Not Found", b"fallback".to_vec()),
+            ("200 OK", vec![0; MAX_ICON_BYTES + 1]),
+            ("200 OK", Vec::new()),
+        ] {
+            let (service, server) = serve_once(head, body).await;
+            let fetched = local(service).fetch("example.org").await;
 
-        assert_eq!(local(missing).fetch("example.org").await, None);
-        assert_eq!(local(oversized).fetch("example.org").await, None);
-        assert_eq!(local(empty).fetch("example.org").await, None);
+            assert_eq!(fetched, None);
+            assert_eq!(
+                crate::network::join_server(server).await,
+                "GET /ip3/example.org.ico HTTP/1.1"
+            );
+        }
     }
 
     #[tokio::test]
@@ -249,7 +259,10 @@ mod tests {
 
         let fetched = local(service).fetch("example.org").await;
 
-        assert_eq!(origin.await.unwrap(), "GET /ip3/example.org.ico HTTP/1.1");
+        assert_eq!(
+            crate::network::join_server(origin).await,
+            "GET /ip3/example.org.ico HTTP/1.1"
+        );
         assert_first_fetch(&local(target), server).await;
         assert_eq!(fetched, None);
     }

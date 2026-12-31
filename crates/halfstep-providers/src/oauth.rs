@@ -1742,8 +1742,14 @@ pub(crate) mod tests {
         let (connections, _) = expired_account(&server).await;
         let owner = connections.clone();
         let task = tokio::spawn(async move { access_token(&owner, "account-a").await });
-        let (mut socket, _) = listener.accept().await.unwrap();
-        read_request(&mut socket).await;
+        let mut socket = tokio::time::timeout(crate::network::LOOPBACK_TIMEOUT, async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+
+            socket
+        })
+        .await
+        .expect("the renewal request reaches the server");
 
         assert!(connections.inner.credentials.try_lock().is_ok());
         socket
@@ -1832,14 +1838,14 @@ pub(crate) mod tests {
 
             assert_eq!(error.kind(), kind);
             assert_eq!(error.diagnostic().http_status, Some(status));
-            server.await.unwrap();
+            crate::network::join_server(server).await;
         }
         let (origin, server) = resource_server(vec![(200, serde_json::json!({"models":[{"slug":"new-model", "display_name":"New model", "visibility":"list"}, {"slug":"hidden", "display_name":"Hidden", "visibility":"hide"}]}).to_string())]).await;
         let connections = resource_connection(origin);
         let models = connections.models(Provider::ChatGpt).await.unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "new-model");
-        server.await.unwrap();
+        crate::network::join_server(server).await;
     }
 
     #[tokio::test]
@@ -1878,7 +1884,7 @@ pub(crate) mod tests {
                     .collect::<Vec<_>>()
                     .await;
                 assert!(events.iter().all(Result::is_ok), "{events:?}");
-                let bodies = server.await.unwrap();
+                let bodies = crate::network::join_server(server).await;
 
                 assert_eq!(bodies[0]["model"], "gpt-6-luna");
                 assert_eq!(bodies[0]["reasoning"]["effort"], "none");

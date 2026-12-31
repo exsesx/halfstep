@@ -779,7 +779,7 @@ pub(crate) mod tests {
         .unwrap()
         .collect::<Vec<_>>()
         .await;
-        server.await.unwrap();
+        crate::network::join_server(server).await;
 
         assert_eq!(
             events[0].as_ref().unwrap(),
@@ -947,7 +947,7 @@ pub(crate) mod tests {
             .unwrap()
             .collect::<Vec<_>>()
             .await;
-            let sent = server.await.unwrap();
+            let sent = crate::network::join_server(server).await;
 
             assert_eq!(sent, body(&request()).unwrap());
             assert!(

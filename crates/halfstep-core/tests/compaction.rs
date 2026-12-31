@@ -8,8 +8,8 @@ use async_channel::{Receiver, Sender};
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatRequest, ChatStream,
     DEFAULT_COMPACT_AT_PERCENT, EngineConfig, EngineEvent, EngineSettings, FailureKind, InputMode,
-    ModelEffort, ModelSelection, Provider, ReasoningEffort, Role, SessionId, SessionSnapshot,
-    StreamEvent,
+    ModelEffort, ModelSelection, Provider, ReasoningEffort, RequestPurpose, SessionId,
+    SessionSnapshot, StreamEvent,
 };
 use tokio::runtime::Handle;
 
@@ -42,9 +42,7 @@ struct Attempt {
 
 impl Attempt {
     fn summarizing(&self) -> bool {
-        self.request.messages.first().is_some_and(|message| {
-            message.role == Role::System && message.content.contains("compact a conversation")
-        })
+        self.request.purpose == RequestPurpose::Summary
     }
 
     fn sends(&self, text: &str) -> bool {
@@ -346,14 +344,19 @@ async fn steering_during_a_summary_waits_for_it_and_answers_every_new_input() {
     fixture.fill().await;
     let summarizing = fixture.attempt().await;
 
+    assert!(summarizing.summarizing());
     fixture.send("steer-now", InputMode::Steer).await;
-    assert!(
-        fixture.requests.try_recv().is_err(),
-        "steering does not restart the summary"
-    );
+    let waiting = fixture.engine.session(fixture.session).await.expect("load");
+
+    assert!(waiting.compacting);
+    assert_eq!(waiting.runs.len(), 4);
+    assert_eq!(waiting.pending.len(), 2);
+
     summarizing.reply("SUMMARY").await;
     let reply = fixture.attempt().await;
 
+    assert_eq!(reply.request.purpose, RequestPurpose::Reply);
+    assert!(reply.sends("SUMMARY"));
     assert!(reply.sends("question-5") && reply.sends("steer-now"));
     reply.reply("both answered").await;
     let finished = fixture.wait_for(|state| state.pending.is_empty()).await;
