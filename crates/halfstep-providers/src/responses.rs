@@ -185,7 +185,7 @@ pub(crate) async fn stream_body(
             }
 
             if let Some(event) = decode_event_str(&event.data)? {
-                completed = matches!(event, StreamEvent::Completed { .. });
+                completed = matches!(event, StreamEvent::Completed);
                 yield event;
                 if completed {
                     break;
@@ -260,9 +260,7 @@ fn decode_event_str(raw: &str) -> Result<Option<StreamEvent>, BackendError> {
                 output: usage.as_ref().and_then(|u| u.output_tokens),
             });
 
-            Ok(Some(StreamEvent::Completed {
-                finish_reason: Some("completed".into()),
-            }))
+            Ok(Some(StreamEvent::Completed))
         }
         Some("response.incomplete") => Err(failure(
             FailureKind::IncompleteResponse,
@@ -320,9 +318,7 @@ fn decode_event(value: &Value) -> Result<Option<StreamEvent>, BackendError> {
                 output: count("/response/usage/output_tokens"),
             });
 
-            Ok(Some(StreamEvent::Completed {
-                finish_reason: Some("completed".into()),
-            }))
+            Ok(Some(StreamEvent::Completed))
         }
         Some("response.failed" | "error") => Err(api_error_detail(
             None,
@@ -785,10 +781,7 @@ pub(crate) mod tests {
             events[0].as_ref().unwrap(),
             &StreamEvent::TextDelta("Привіт".into())
         );
-        assert!(matches!(
-            events.last(),
-            Some(Ok(StreamEvent::Completed { .. }))
-        ));
+        assert!(matches!(events.last(), Some(Ok(StreamEvent::Completed))));
     }
 
     #[test]
@@ -873,7 +866,7 @@ pub(crate) mod tests {
         );
         assert!(matches!(
             decode_event(&json!({"type":"response.completed"})).unwrap(),
-            Some(StreamEvent::Completed { .. })
+            Some(StreamEvent::Completed)
         ));
 
         let error = decode_event(&json!({"type":"response.failed", "response":{"error":{"code":"subscription_sharing_usage_limit_exceeded", "message":"secret-echo"}}})).unwrap_err();
@@ -954,16 +947,13 @@ pub(crate) mod tests {
                 matches!(events.first(), Some(Ok(StreamEvent::TextDelta(text))) if text == "partial")
             );
             if terminal.contains("response.completed") {
-                assert!(matches!(
-                    events.last(),
-                    Some(Ok(StreamEvent::Completed { .. }))
-                ));
+                assert!(matches!(events.last(), Some(Ok(StreamEvent::Completed))));
             } else {
                 assert!(events.last().unwrap().is_err());
                 assert!(
                     !events
                         .iter()
-                        .any(|event| matches!(event, Ok(StreamEvent::Completed { .. })))
+                        .any(|event| matches!(event, Ok(StreamEvent::Completed)))
                 );
             }
             if terminal.contains("usage_limit") {
@@ -1087,7 +1077,8 @@ pub(crate) mod tests {
     }
 
     fn assert_redacted(error: &BackendError) {
-        let rendered = format!("{error} {error:?} {}", error.diagnostic());
+        let diagnostic = serde_json::to_string(error.diagnostic()).unwrap();
+        let rendered = format!("{error} {error:?} {diagnostic}");
 
         for marker in [
             "secret",
@@ -1276,9 +1267,7 @@ pub(crate) mod tests {
                     url: "https://example.com/notes".into(),
                     title: Some("Notes".into()),
                 }),
-                StreamEvent::Completed {
-                    finish_reason: Some("completed".into())
-                },
+                StreamEvent::Completed,
             ]
         );
     }

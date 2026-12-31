@@ -115,7 +115,7 @@ impl Error for PermissionGuideError {}
 ///
 /// macOS may keep this process's first answer until it relaunches. A `false` here after
 /// the user granted access usually means System Settings' Quit & Reopen is needed.
-pub(crate) fn screen_recording_allowed() -> bool {
+fn screen_recording_allowed() -> bool {
     CGPreflightScreenCaptureAccess()
 }
 
@@ -124,7 +124,7 @@ pub(crate) fn screen_recording_allowed() -> bool {
 /// # Errors
 ///
 /// Returns an error off the main thread or when macOS cannot open the pane.
-pub fn open_screen_recording_settings() -> Result<(), PermissionGuideError> {
+fn open_screen_recording_settings() -> Result<(), PermissionGuideError> {
     open_settings_pane(SCREEN_RECORDING_PANE)
 }
 

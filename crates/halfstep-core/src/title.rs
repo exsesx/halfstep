@@ -18,7 +18,7 @@ use crate::{
 pub(crate) const TITLE_CHARACTER_LIMIT: usize = 60;
 
 /// The longest title a user may give a conversation; longer names are cut.
-pub const MAX_TITLE_CHARS: usize = 200;
+pub(super) const MAX_TITLE_CHARS: usize = 200;
 
 /// The title of a conversation nothing has been sent to, which the first input replaces.
 pub const DEFAULT_TITLE: &str = "New conversation";

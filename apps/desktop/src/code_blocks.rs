@@ -960,6 +960,78 @@ mod tests {
         cx.update(|window, cx| assert!(window.has_active_dialog(cx), "Expand opens the preview"));
     }
 
+    fn fail_preview(
+        cx: &mut VisualTestContext,
+        window: AnyWindowHandle,
+        harness: &Entity<CodeBlockHarness>,
+    ) -> (Entity<DiagramView>, Arc<str>) {
+        let diagram = cx.update(|_, cx| {
+            let block = harness.read(cx).block.read(cx);
+
+            block.diagram.clone().expect("diagram")
+        });
+        let expand = cx.debug_bounds("diagram-expand").expect("Expand").center();
+        let valid = cx.update(|_, cx| {
+            diagram.update(cx, |view, _| view.replace_preview_svg(Arc::from("<svg>")))
+        });
+
+        cx.simulate_click(expand, Modifiers::default());
+        cx.run_until_parked();
+        settle_layout(cx, window);
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+        assert!(cx.debug_bounds("diagram-expand-failure").is_some());
+
+        (diagram, valid)
+    }
+
+    #[gpui::test]
+    fn a_failed_preview_keeps_the_drawing_and_allows_retry(cx: &mut TestAppContext) {
+        let (window, harness) = rendered_fence(cx, "mermaid", "flowchart TD\n  A --> B");
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let (diagram, valid) = fail_preview(&mut cx, window, &harness);
+
+        let notice = cx
+            .debug_bounds("diagram-expand-failure")
+            .expect("retry guidance");
+        let image = cx
+            .debug_bounds("diagram-image")
+            .expect("still drawn inline");
+        assert!(notice.size.height > px(0.) && notice.bottom() <= image.top());
+
+        cx.update(|_, cx| diagram.update(cx, |view, _| view.replace_preview_svg(valid)));
+        cx.simulate_click(image.center(), Modifiers::default());
+        cx.run_until_parked();
+        settle_layout(&mut cx, window);
+
+        cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+        cx.simulate_keystrokes("escape");
+        settle_layout(&mut cx, window);
+        assert!(cx.debug_bounds("diagram-expand-failure").is_none());
+        assert!(cx.debug_bounds("diagram-image").is_some());
+    }
+
+    #[gpui::test]
+    fn redrawing_at_a_new_width_retires_the_previous_preview_failure(cx: &mut TestAppContext) {
+        let (window, harness) = rendered_fence(cx, "mermaid", "flowchart TD\n  A --> B");
+        let mut cx = VisualTestContext::from_window(window, cx);
+        fail_preview(&mut cx, window, &harness);
+
+        cx.update(|_, cx| {
+            harness.update(cx, |harness, cx| {
+                harness.width = px(320.);
+                cx.notify();
+            });
+        });
+        settle_drawing(&mut cx, window);
+
+        assert!(cx.debug_bounds("diagram-expand-failure").is_none());
+        let image = cx.debug_bounds("diagram-image").expect("redrawn diagram");
+        cx.simulate_click(image.center(), Modifiers::default());
+        cx.run_until_parked();
+        settle_layout(&mut cx, window);
+        cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+    }
+
     #[gpui::test]
     fn invalid_mermaid_stays_readable_as_code_and_other_fences_are_not_drawn(
         cx: &mut TestAppContext,

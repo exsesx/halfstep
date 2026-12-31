@@ -664,11 +664,9 @@ impl ConnectionsView {
                         message:
                             "Could not pause the conversation before changing this connection."
                                 .into(),
-                        retryable: false,
                     })?
                     .map_err(|error| ProviderError {
                         message: error.to_string(),
-                        retryable: false,
                     })?;
 
                 future.await

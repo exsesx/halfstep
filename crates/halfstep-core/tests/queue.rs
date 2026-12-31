@@ -40,12 +40,7 @@ impl Attempt {
 
     async fn complete(&self, text: &str) {
         self.delta(text).await;
-        let _ = self
-            .output
-            .send(Ok(StreamEvent::Completed {
-                finish_reason: Some("stop".to_owned()),
-            }))
-            .await;
+        let _ = self.output.send(Ok(StreamEvent::Completed)).await;
     }
 
     async fn fail(&self) {

@@ -203,6 +203,7 @@ impl Run {
 /// Explicit user-maintained context, without inferred facts or opaque summaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkingStateKind {
+    /// Pins from older conversations still enter context until removed.
     Pin,
     /// Written by the retired Correction mode. Still loads, but is no longer sent;
     /// the instruction remains in history as an ordinary user message.
@@ -559,8 +560,6 @@ pub enum ChatError {
     InputTooLarge { bytes: usize, budget: usize },
     #[error("choose a model in Providers before sending")]
     EmptyModel,
-    #[error("message is not part of this conversation")]
-    InvalidSource,
     #[error("instructions must be at most {maximum} bytes")]
     InstructionsTooLong { maximum: usize },
     #[error("message is no longer waiting in the queue")]

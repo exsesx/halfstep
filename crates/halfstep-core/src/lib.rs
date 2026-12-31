@@ -174,14 +174,11 @@ pub use session::{
     Message, MessageId, MessageStatus, ModelEffort, PendingInput, Run, RunId, RunStatus, SessionId,
     SessionSnapshot, SessionSummary, WorkingState, WorkingStateKind, context_budget_bytes,
 };
-pub use suggestion::{
-    MAX_SUGGESTION_CHARS, next_message_request, read_suggestion, suggestion_anchor,
-    suggestion_origin,
-};
+pub use suggestion::{next_message_request, read_suggestion, suggestion_anchor, suggestion_origin};
 pub use text_attachments::{
     AttachedText, MAX_TEXT_ATTACHMENT_BYTES, MessageParts, compose_message, split_message,
 };
-pub use title::{DEFAULT_TITLE, MAX_TITLE_CHARS};
+pub use title::DEFAULT_TITLE;
 pub use worker::ChatEngine;
 
 const _: () = {

@@ -41,9 +41,7 @@ fn png(width: u32, height: u32, color: u8) -> ImageInput {
 async fn complete(attempt: &Attempt) {
     attempt
         .output
-        .send(Ok(StreamEvent::Completed {
-            finish_reason: None,
-        }))
+        .send(Ok(StreamEvent::Completed))
         .await
         .expect("complete fixture");
 }

@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::{
     Compaction, Failure, InputMode, Message, MessageId, ModelSelection, Run, RunId, RunStatus,
-    SessionSnapshot, WorkingState, WorkingStateKind,
+    SessionSnapshot, WorkingStateKind,
 };
 
 /// A committed change, journaled with the snapshot it produced.
@@ -54,9 +54,10 @@ pub(crate) enum JournalEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
-    /// The pin's text is chosen from its source message, so it goes with it.
+    /// Legacy pin records still need withdrawal redaction.
+    #[cfg(test)]
     Pinned {
-        record: WorkingState,
+        record: crate::WorkingState,
     },
     Unpinned {
         source_message_id: MessageId,
@@ -108,9 +109,6 @@ impl JournalEvent {
     pub(crate) fn supersedes(&self) -> Option<(&'static [Redaction], Option<MessageId>)> {
         match self {
             Self::Edited { message_id, .. } => Some((EDITED, Some(*message_id))),
-            Self::Pinned { record } if record.kind == WorkingStateKind::Pin => {
-                Some((&[PIN], Some(record.source_message_id)))
-            }
             Self::Unpinned { source_message_id } => Some((&[PIN], Some(*source_message_id))),
             Self::ChatContextSet { .. } => Some((CHAT_CONTEXT_REPLACED, None)),
             _ => None,
@@ -271,7 +269,10 @@ mod tests {
 
     use super::*;
     use crate::store::Store;
-    use crate::{FailureKind, ImageAttachment, ImageId, ImageInput, MessageStatus, Provider, Role};
+    use crate::{
+        FailureKind, ImageAttachment, ImageId, ImageInput, MessageStatus, Provider, Role,
+        WorkingState,
+    };
 
     const SECRET: &str = "withdrawn-secret-text";
 

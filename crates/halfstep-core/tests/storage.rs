@@ -12,7 +12,7 @@ use halfstep_core::{
 };
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use support::TestDb;
+use support::{TestDb, legacy_pin, seed_legacy_state};
 use tokio::runtime::Handle;
 
 /// The exact version 1 schema, kept here because the application no longer creates it.
@@ -713,10 +713,15 @@ async fn exports_keep_every_active_legacy_duplicate_pin_and_hide_replaced_ones()
 
     let source_id = engine.session(id).await.unwrap().messages[0].id;
     engine.unpin(id, source_id).await.unwrap();
-    engine
-        .pin(id, source_id, "Active twice".into())
-        .await
-        .unwrap();
+    seed_legacy_state(
+        &database,
+        engine,
+        id,
+        vec![legacy_pin(source_id, "Active twice")],
+    )
+    .await;
+
+    let engine = open(&database, &backend).await;
     let export: Value = serde_json::from_str(&engine.export_session(id).await.unwrap()).unwrap();
 
     for replaced in [2, 3, 4] {
@@ -802,22 +807,27 @@ async fn pin_and_title_replacements_commit_with_the_snapshot_or_roll_back() {
         .execute_batch("DROP TRIGGER refuse_journal")
         .unwrap();
 
-    let updated = engine.pin(id, source, "Updated pin".into()).await.unwrap();
+    let updated = legacy_pin(source, "Updated pin");
     let mut expected = before;
-    expect_blanked(&mut expected, "/record/content", "Replaced pin");
-    expect_blanked(&mut expected, "/record/content", "Pinned legacy fact");
-    expected.push(json!({"kind": "pinned", "record": updated.working_state[0]}));
+    expected.push(json!({"kind": "pinned", "record": updated}));
+    seed_legacy_state(&database, engine, id, vec![updated]).await;
+
+    let engine = open(&database, &backend).await;
     assert_eq!(stored_journal(&connection, DONE), expected);
 
     engine.unpin(id, source).await.unwrap();
+    expect_blanked(&mut expected, "/record/content", "Replaced pin");
+    expect_blanked(&mut expected, "/record/content", "Pinned legacy fact");
+    expect_blanked(&mut expected, "/record/content", "Updated pin");
+    expected.push(json!({"kind": "unpinned", "source_message_id": source}));
+    assert_eq!(stored_journal(&connection, DONE), expected);
+
     let renamed = engine.rename_session(id, "Current".into()).await.unwrap();
     engine.shutdown().await.unwrap();
 
     let reopened = open(&database, &backend).await;
     expect_replaced_titles(&mut expected);
     expect_blanked(&mut expected, "/title", &session.title);
-    expect_blanked(&mut expected, "/record/content", "Updated pin");
-    expected.push(json!({"kind": "unpinned", "source_message_id": source}));
     expected.push(json!({"kind": "title_set", "title": "Current", "edited": true}));
 
     assert_eq!(stored_journal(&connection, DONE), expected);

@@ -28,7 +28,7 @@ const MAX_TRANSCRIPT_BYTES: usize = 12 * 1024;
 const MAX_ENTRY_BYTES: usize = 3 * 1024;
 
 /// The longest suggestion shown. Longer output is the model ignoring its brief.
-pub const MAX_SUGGESTION_CHARS: usize = 200;
+const MAX_SUGGESTION_CHARS: usize = 200;
 
 /// Received text after which reading stops, since the result would be discarded.
 const MAX_READ_BYTES: usize = 1024;
@@ -172,7 +172,7 @@ pub(crate) async fn read_capped(
         match event? {
             StreamEvent::TextDelta(delta) => text.push_str(&delta),
             StreamEvent::Web(_) | StreamEvent::Cited(_) => {}
-            StreamEvent::Completed { .. } => break,
+            StreamEvent::Completed => break,
         }
 
         if text.len() > limit {

@@ -284,6 +284,7 @@ pub(crate) struct DiagramView {
     drawing: Option<Task<()>>,
     /// The full-size raster being drawn for the preview.
     expanding: Option<Task<()>>,
+    expand_failed: bool,
     on_resize: super::ResizeCallback,
 }
 
@@ -309,6 +310,7 @@ impl DiagramView {
             available_width: None,
             drawing: None,
             expanding: None,
+            expand_failed: false,
             on_resize,
         }
     }
@@ -336,6 +338,15 @@ impl DiagramView {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn replace_preview_svg(&mut self, svg: Arc<str>) -> Arc<str> {
+        let State::Drawn { drawn, .. } = &mut self.state else {
+            panic!("expected a rendered diagram");
+        };
+
+        std::mem::replace(&mut drawn.svg, svg)
+    }
+
     /// Opens the drawing at full size in the zoomable image preview. The
     /// preview gets its own raster, so closing it cannot blank this one.
     pub fn expand(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -356,6 +367,12 @@ impl DiagramView {
                 .await;
             let _ = view.update_in(cx, |this, window, cx| {
                 this.expanding = None;
+                if this.expand_failed != result.is_err() {
+                    this.expand_failed = result.is_err();
+                    (this.on_resize)(cx);
+                    cx.notify();
+                }
+
                 match result {
                     Ok(image) => {
                         crate::image_preview::show_rendered(title.into(), image, window, cx)
@@ -363,7 +380,7 @@ impl DiagramView {
                     // The same SVG drew inline, so only an allocation can fail here. The
                     // error can quote the SVG, which holds reply text, so it is not logged.
                     Err(_) => {
-                        tracing::warn!(target: "halfstep::diagnostics", "diagram preview not drawn")
+                        tracing::warn!(target: "halfstep::diagnostics", parent: None, "diagram preview not drawn")
                     }
                 }
             });
@@ -375,6 +392,12 @@ impl DiagramView {
     pub fn sync(&mut self, source: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.source != source {
             source.clone_into(&mut self.source);
+
+            if std::mem::take(&mut self.expand_failed) {
+                let on_resize = self.on_resize.clone();
+                cx.defer(move |cx| on_resize(cx));
+                cx.notify();
+            }
         }
         let metrics = UiMetrics::read(cx);
         let available = self.available_width.map_or(FALLBACK_WIDTH, f32::from);
@@ -428,15 +451,24 @@ impl DiagramView {
         cx: &mut Context<Self>,
     ) {
         self.drawing = None;
+        self.expand_failed = false;
+
         let state = std::mem::replace(&mut self.state, State::Waiting);
         self.state = match (result, state) {
             (Ok(drawn), previous) => {
                 if let State::Drawn {
-                    drawn: previous, ..
+                    drawn: previous,
+                    source,
+                    ..
                 } = previous
                 {
+                    if source != request.source {
+                        self.expanding = None;
+                    }
+
                     let _ = window.drop_image(previous.image);
                 }
+
                 State::Drawn {
                     drawn,
                     source: request.source,
@@ -459,8 +491,10 @@ impl DiagramView {
                     drawn: previous, ..
                 } = previous
                 {
+                    self.expanding = None;
                     let _ = window.drop_image(previous.image);
                 }
+
                 State::Failed(Failure::hidden(&error))
             }
         };
@@ -544,6 +578,18 @@ impl Render for DiagramView {
             .min_w_0()
             .px(inset)
             .py(inset)
+            .when(self.expand_failed, |block| {
+                block.child(
+                    div()
+                        .id("diagram-expand-failure")
+                        .debug_selector(|| "diagram-expand-failure".to_owned())
+                        .role(gpui_kit::Role::Status)
+                        .pb(metrics.spacing(4.))
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Could not expand the diagram. Try again."),
+                )
+            })
             .child(content)
             .child(measure)
     }
@@ -644,6 +690,62 @@ mod tests {
         assert!(drawn.width <= px(480.));
         assert_eq!(pixels.width.0, (f32::from(drawn.width) * 2.).round() as i32);
         assert!((pixels.height.0 - (f32::from(drawn.height) * 2.).round() as i32).abs() <= 1);
+    }
+
+    #[gpui::test]
+    fn expand_follows_the_visible_drawing_during_redraws(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{VisualTestContext, component::WindowExt};
+
+        const ORIGINAL: &str = "flowchart TD\n  A --> B";
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(UiMetrics::default());
+        });
+
+        for (next, opens) in [
+            (ORIGINAL, true),
+            ("flowchart TD\n  A --> B\n  B -->", true),
+            ("flowchart TD\n  A --> B\n  B --> C", false),
+            ("not a diagram", false),
+        ] {
+            for click_first in [true, false] {
+                let (window, diagram) = crate::test_support::open_window(cx, None, |window, cx| {
+                    DiagramView::new(ORIGINAL, Arc::new(|_| {}), window, cx)
+                });
+                let mut panel = VisualTestContext::from_window(window, cx);
+
+                panel.update(|window, cx| {
+                    diagram.update(cx, |view, cx| {
+                        let initial = request(ORIGINAL, 480.);
+                        let drawn = draw(&initial, &cx.svg_renderer()).expect("initial diagram");
+                        view.finish(initial, Ok(drawn), window, cx);
+
+                        if click_first {
+                            view.expand(window, cx);
+                        }
+
+                        view.sync(next, window, cx);
+                        if !click_first {
+                            view.expand(window, cx);
+                        }
+
+                        let redraw = view.requested.clone().expect("pending redraw");
+                        let result = draw(&redraw, &cx.svg_renderer());
+                        view.finish(redraw, result, window, cx);
+                    });
+                });
+                panel.run_until_parked();
+
+                panel.update(|window, cx| {
+                    assert_eq!(
+                        window.has_active_dialog(cx),
+                        opens,
+                        "{next:?}, click first: {click_first}"
+                    );
+                });
+            }
+        }
     }
 
     #[test]

@@ -46,13 +46,7 @@ async fn web_steps_show_while_running_and_cited_pages_are_saved_with_the_run() {
     let first = next_attempt(&attempts).await;
     assert_eq!(first.request.web, WebAccess::Off);
     send(&first, StreamEvent::TextDelta("Plain.".into())).await;
-    send(
-        &first,
-        StreamEvent::Completed {
-            finish_reason: None,
-        },
-    )
-    .await;
+    send(&first, StreamEvent::Completed).await;
     wait_for(&events, |session| {
         session.runs.last().map(|run| run.status) == Some(RunStatus::Complete)
     })
@@ -99,13 +93,7 @@ async fn web_steps_show_while_running_and_cited_pages_are_saved_with_the_run() {
 
     send(&attempt, StreamEvent::Cited(source.clone())).await;
     send(&attempt, StreamEvent::Cited(source.clone())).await;
-    send(
-        &attempt,
-        StreamEvent::Completed {
-            finish_reason: None,
-        },
-    )
-    .await;
+    send(&attempt, StreamEvent::Completed).await;
     let done = wait_for(&events, |session| {
         session.runs.last().map(|run| run.status) == Some(RunStatus::Complete)
     })
