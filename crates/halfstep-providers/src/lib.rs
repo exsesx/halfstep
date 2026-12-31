@@ -153,11 +153,14 @@ fn network_failure(error: &reqwest::Error) -> BackendError {
 }
 
 fn unreachable_provider(transport: Transport) -> BackendError {
+    transport_failure(transport).retryable()
+}
+
+fn transport_failure(transport: Transport) -> BackendError {
     failure(
         FailureKind::Network,
         "The provider could not be reached. Check your connection and try again.",
     )
-    .retryable()
     .with_transport(transport)
 }
 

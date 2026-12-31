@@ -179,12 +179,27 @@ mod tests {
 
     #[test]
     fn new_supported_family_members_offer_fast_mode() {
-        for (provider, id) in [
-            (Provider::Anthropic, "claude-fable-5-2"),
-            (Provider::Anthropic, "claude-opus-5-9"),
-            (Provider::OpenAi, "gpt-6.2-astra"),
+        let fast = json!({"speed": "fast"});
+        let priority = json!({"service_tier": "priority"});
+
+        for (provider, id, fields) in [
+            (Provider::Anthropic, "claude-fable-5-3", &fast),
+            (Provider::Anthropic, "claude-opus-5-9", &fast),
+            (Provider::OpenAi, "gpt-6.3-astra", &priority),
+            (Provider::ChatGpt, "gpt-6.3-astra", &priority),
         ] {
-            assert!(supports_fast_mode(&selection(provider, id)), "{id}");
+            let selection = selection(provider, id);
+
+            assert!(
+                crate::context_windows::catalog_entry(&selection).is_none(),
+                "{id} is now listed; choose an unlisted family member"
+            );
+            assert!(supports_fast_mode(&selection), "{id}");
+            assert_eq!(
+                &Value::Object(fast_fields(&selection).unwrap()),
+                fields,
+                "{id}"
+            );
         }
     }
 

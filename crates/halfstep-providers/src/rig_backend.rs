@@ -1,6 +1,6 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use halfstep_core::{
     BackendError, ChatRequest, ChatStream, FailureKind, ModelSelection, Provider, ReasoningEffort,
     RequestPurpose, Role, StreamEvent, Transport, WebAccess,
@@ -8,7 +8,11 @@ use halfstep_core::{
 use rig_core::{
     ProviderResponseError,
     completion::{CacheRetention, CompletionRequest, Media, Place, ReplayTarget},
-    error::ErrorKind,
+    error::{ErrorKind, ProviderError},
+    http_client::{
+        BoxedStream, Bytes, Error as HttpError, HttpClientExt, LazyBody, MultipartForm, Request,
+        Response, Result as HttpResult, StreamingResponse,
+    },
     message::{AssistantContent, Message, UserContent},
     providers::{
         anthropic, gemini, openai,
@@ -17,6 +21,7 @@ use rig_core::{
     streaming::{Item, StreamEvent as RigEvent},
 };
 use rig_reqwest::ReqwestClient;
+use tokio::time::{error::Elapsed, timeout};
 
 use crate::{
     ModelMetadata, TokenUsage, context_windows, emit_usage, failure, fast_mode, images, reasoning,
@@ -199,6 +204,47 @@ fn zero_retention_failure(error: BackendError) -> BackendError {
     error.with_message("OpenRouter may have no provider that supports zero data retention for this request. Try another model or try again later. You can review this setting in Settings > Advanced.")
 }
 
+/// Rig discards keepalive comments before its frame deadline sees them.
+/// Time only inference bytes, leaving other users of the shared pool untimed.
+struct InferenceClient {
+    http: ReqwestClient,
+    idle: Duration,
+}
+
+impl HttpClientExt for InferenceClient {
+    fn send(
+        &self,
+        req: Request<Bytes>,
+    ) -> impl Future<Output = HttpResult<Response<LazyBody>>> + Send + 'static {
+        self.http.send(req)
+    }
+
+    fn send_multipart(
+        &self,
+        req: Request<MultipartForm>,
+    ) -> impl Future<Output = HttpResult<Response<LazyBody>>> + Send + 'static {
+        self.http.send_multipart(req)
+    }
+
+    async fn send_streaming(&self, req: Request<Bytes>) -> HttpResult<StreamingResponse> {
+        let response = timeout(self.idle, self.http.send_streaming(req))
+            .await
+            .map_err(HttpError::transient)??;
+
+        Ok(response.map(|body| timed_bytes(body, self.idle)))
+    }
+}
+
+fn timed_bytes(body: BoxedStream, idle: Duration) -> BoxedStream {
+    let mut body = body.try_filter(|bytes| std::future::ready(!bytes.is_empty()));
+
+    Box::pin(async_stream::try_stream! {
+        while let Some(bytes) = timeout(idle, body.next()).await.map_err(HttpError::transient)? {
+            yield bytes?;
+        }
+    })
+}
+
 /// Streams a prepared completion; see [`request`].
 ///
 /// `openrouter_url` and `openrouter_routing` apply to OpenRouter requests only.
@@ -210,38 +256,38 @@ pub(crate) fn send(
     openrouter_url: &str,
     openrouter_routing: OpenRouterRouting,
 ) -> Result<ChatStream, BackendError> {
+    let http = InferenceClient {
+        http: http.clone(),
+        idle: crate::network::STREAM_IDLE_TIMEOUT,
+    };
     let model = &selection.model;
     let stream = match selection.provider {
         Provider::OpenAi => {
             let target = openai::OpenAIConfig::new(key)
-                .connect(http.clone())
+                .connect(http)
                 .responses(model);
-            ensure_image_support(&target.wire, model, &completion)?;
-            target.stream(completion)
+            start_stream(target, model, completion)?
         }
         Provider::Anthropic => {
             let target = anthropic::AnthropicConfig::new(key)
-                .connect(http.clone())
+                .connect(http)
                 .completion(model);
-            ensure_image_support(&target.wire, model, &completion)?;
-            target.stream(completion)
+            start_stream(target, model, completion)?
         }
         Provider::Gemini => {
             let target = gemini::GeminiConfig::new(key)
-                .connect(http.clone())
+                .connect(http)
                 .interactions(model);
-            ensure_image_support(&target.wire, model, &completion)?;
-            target.stream(completion)
+            start_stream(target, model, completion)?
         }
         Provider::OpenRouter => {
             let target = openrouter(key)
                 .with_base_url(openrouter_url)
-                .connect(http.clone())
+                .connect(http)
                 .chat(model);
-            ensure_image_support(&target.wire, model, &completion)?;
 
             if openrouter_routing == OpenRouterRouting::ZeroRetention {
-                let stream = target.stream(zero_retention(completion)).map_err(error)?;
+                let stream = start_stream(target, model, zero_retention(completion))?;
                 let events = adapt_stream(stream, selection.provider);
 
                 return Ok(Box::pin(
@@ -249,7 +295,7 @@ pub(crate) fn send(
                 ));
             }
 
-            target.stream(completion)
+            start_stream(target, model, completion)?
         }
         Provider::ChatGpt => {
             return Err(failure(
@@ -257,10 +303,26 @@ pub(crate) fn send(
                 "ChatGPT requires its own authenticated Responses connection.",
             ));
         }
-    }
-    .map_err(error)?;
+    };
 
     Ok(adapt_stream(stream, selection.provider))
+}
+
+fn start_stream<W, T>(
+    target: rig_core::Model<W, T>,
+    model: &str,
+    completion: CompletionRequest,
+) -> Result<rig_core::streaming::CompletionStream, BackendError>
+where
+    W: rig_core::wire::Wire<Op = rig_core::operation::Completion> + ReplayTarget,
+    T: rig_core::driver::Transport<W>,
+{
+    ensure_image_support(&target.wire, model, &completion)?;
+
+    target
+        .with_idle_timeout(None)
+        .stream(completion)
+        .map_err(error)
 }
 
 fn openrouter(key: String) -> openai::OpenAIConfig {
@@ -383,12 +445,26 @@ fn adapt_stream(
     }))
 }
 
-/// Classifies a Rig failure from its kind, status, and code alone.
+fn http_transport(error: &ProviderError) -> Transport {
+    let ProviderError::Http(http) = error else {
+        return Transport::Other;
+    };
+
+    match http.as_ref() {
+        HttpError::Transient(source) if source.is::<Elapsed>() => Transport::Timeout,
+        HttpError::Transient(source) | HttpError::Permanent(source) => source
+            .downcast_ref::<reqwest::Error>()
+            .map_or(Transport::Other, crate::transport),
+        _ => Transport::Other,
+    }
+}
+
+/// Classifies a Rig failure from typed transport facts, kind, status and code.
 ///
 /// Rig's own `Display`, source chain, and preserved response can contain the request URL,
 /// provider bodies, or echoed prompts, so none of them is read.
-fn error(error: rig_core::error::ProviderError) -> BackendError {
-    if matches!(error, rig_core::error::ProviderError::Truncated) {
+fn error(error: ProviderError) -> BackendError {
+    if matches!(error, ProviderError::Truncated) {
         return failure(
             FailureKind::IncompleteResponse,
             "The provider's stream ended before completing this reply. Try again.",
@@ -402,7 +478,7 @@ fn error(error: rig_core::error::ProviderError) -> BackendError {
     let code = response.and_then(ProviderResponseError::machine_code);
     let failure = match error.kind() {
         ErrorKind::Timeout => unreachable_provider(Transport::Timeout),
-        ErrorKind::Http => unreachable_provider(Transport::Other),
+        ErrorKind::Http => crate::transport_failure(http_transport(&error)),
         ErrorKind::Json | ErrorKind::Response => failure(
             FailureKind::MalformedResponse,
             "The provider returned a reply Halfstep could not read. Try again.",
@@ -430,6 +506,11 @@ mod tests {
         wire::{Body, Mode, Wire},
     };
     use serde_json::Value;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        time::sleep,
+    };
 
     /// An OpenAI client whose transport never answers; these tests only encode.
     fn offline_openai() -> openai::OpenAI {
@@ -464,16 +545,27 @@ mod tests {
         input.selection.model = "claude-fable-5-2".into();
         input.web = WebAccess::Search;
         input.speed = halfstep_core::Speed::Fast;
-        let body = encoded_body(
-            anthropic::AnthropicConfig::new("test-key")
-                .completion(&input.selection.model)
-                .encode(request(&input).unwrap(), Mode::Streaming)
-                .unwrap(),
+        let encoded = anthropic::AnthropicConfig::new("test-key")
+            .completion(&input.selection.model)
+            .encode(request(&input).unwrap(), Mode::Streaming)
+            .unwrap();
+        let betas = encoded.request.headers()["anthropic-beta"]
+            .to_str()
+            .unwrap();
+        assert!(
+            betas
+                .split(',')
+                .any(|flag| flag.trim() == "thinking-binding-controls-2026-08-01")
         );
 
+        let body = encoded_body(encoded);
         assert_eq!(body["max_tokens"], 128_000);
         assert_eq!(body["speed"], "fast");
         assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(
+            body["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+            "drop_block"
+        );
         assert!(body.get("output_config").is_none(), "no effort was chosen");
         assert!(body.get("temperature").is_none());
         assert!(
@@ -1437,6 +1529,201 @@ mod tests {
             .await;
 
         assert!(events.iter().any(|event| matches!(event, Ok(StreamEvent::Cited(source)) if source.url == "https://example.com/page" && source.title.as_deref() == Some("Page"))), "{events:?}");
+    }
+
+    const IDLE: Duration = Duration::from_millis(300);
+    const SSE: &[u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+    const PARTIAL: &str = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"example/model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Привіт\"},\"finish_reason\":null}]}\n\n";
+
+    fn router_stream(address: std::net::SocketAddr) -> ChatStream {
+        let mut input = crate::responses::tests::request();
+        input.selection.provider = Provider::OpenRouter;
+        input.selection.model = "example/model".into();
+        let model = &input.selection.model;
+        let client = InferenceClient {
+            http: crate::network::builder().no_proxy().build().unwrap().into(),
+            idle: IDLE,
+        };
+        let target = openrouter("fake-token".into())
+            .with_base_url(format!("http://{address}"))
+            .connect(client)
+            .chat(model)
+            .with_idle_timeout(Some(IDLE));
+        let stream = start_stream(target, model, request(&input).unwrap()).unwrap();
+
+        adapt_stream(stream, Provider::OpenRouter)
+    }
+
+    async fn exchange(
+        reply: impl AsyncFnOnce(TcpStream),
+    ) -> Vec<Result<StreamEvent, BackendError>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = router_stream(listener.local_addr().unwrap());
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8192];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            reply(socket).await;
+        };
+
+        let events = timeout(Duration::from_secs(5), async {
+            let events = stream.collect::<Vec<_>>();
+            tokio::pin!(events);
+            tokio::select! {
+                received = &mut events => received,
+                () = server => events.await,
+            }
+        })
+        .await
+        .expect("the loopback exchange must finish");
+
+        for err in events.iter().filter_map(|event| event.as_ref().err()) {
+            responses::tests::assert_redacted(err);
+        }
+
+        events
+    }
+
+    #[tokio::test]
+    async fn rig_keepalive_comments_and_split_utf8_do_not_timeout() {
+        let events = exchange(async |mut socket| {
+            socket.write_all(SSE).await.unwrap();
+            for _ in 0..6 {
+                socket.write_all(b": OPENROUTER PROCESSING\n\n").await.unwrap();
+                sleep(IDLE / 4).await;
+            }
+
+            let split = PARTIAL.find('П').unwrap() + 1;
+            let (first, rest) = PARTIAL.as_bytes().split_at(split);
+            socket.write_all(first).await.unwrap();
+            sleep(IDLE / 4).await;
+            socket.write_all(rest).await.unwrap();
+            socket.write_all(b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"example/model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n").await.unwrap();
+        }).await;
+
+        assert_eq!(
+            events[0].as_ref().unwrap(),
+            &StreamEvent::TextDelta("Привіт".into())
+        );
+        assert!(matches!(events.last(), Some(Ok(StreamEvent::Completed))));
+    }
+
+    fn assert_timeout(error: &BackendError) {
+        assert_eq!(error.kind(), FailureKind::Network);
+        assert_eq!(error.diagnostic().transport, Some(Transport::Timeout));
+        assert!(error.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn rig_header_and_body_silence_fail_with_retryable_timeout() {
+        for partial in [false, true] {
+            let events = exchange(async |mut socket| {
+                if partial {
+                    socket.write_all(SSE).await.unwrap();
+                    socket.write_all(PARTIAL.as_bytes()).await.unwrap();
+                }
+                sleep(IDLE * 2).await;
+            })
+            .await;
+
+            if partial {
+                assert_eq!(
+                    events[0].as_ref().unwrap(),
+                    &StreamEvent::TextDelta("Привіт".into())
+                );
+            }
+            assert_eq!(events.len(), usize::from(partial) + 1);
+            assert_timeout(events.last().unwrap().as_ref().unwrap_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_chunks_do_not_extend_the_rig_deadline() {
+        let empty = async_stream::stream! {
+            for _ in 0..8 {
+                sleep(IDLE / 4).await;
+                yield Ok(Bytes::new());
+            }
+        };
+        let err = timed_bytes(Box::pin(empty), IDLE)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+
+        assert_timeout(&error(ProviderError::from_transport_error(err)));
+    }
+
+    #[tokio::test]
+    async fn rig_preserves_http_failures_and_truncated_replies() {
+        for (status, kind, retryable, code, transport) in [
+            (
+                "200 OK",
+                FailureKind::Network,
+                false,
+                None,
+                Some(Transport::Other),
+            ),
+            (
+                "401 Unauthorized",
+                FailureKind::Authentication,
+                false,
+                Some(401),
+                None,
+            ),
+            (
+                "429 Too Many Requests",
+                FailureKind::UsageLimit,
+                true,
+                Some(429),
+                None,
+            ),
+        ] {
+            let events = exchange(async |mut socket| {
+                let body = r#"{"error":{"code":"sk-secret-marker","message":"private"}}"#;
+                let reply = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }).await;
+
+            let err = events.last().unwrap().as_ref().unwrap_err();
+            assert_eq!(err.kind(), kind, "{status}");
+            assert_eq!(err.is_retryable(), retryable, "{status}");
+            assert_eq!(err.diagnostic().http_status, code, "{status}");
+            assert_eq!(err.diagnostic().transport, transport, "{status}");
+        }
+
+        let events = exchange(async |mut socket| {
+            socket.write_all(SSE).await.unwrap();
+            socket.write_all(PARTIAL.as_bytes()).await.unwrap();
+        })
+        .await;
+        assert_eq!(
+            events[0].as_ref().unwrap(),
+            &StreamEvent::TextDelta("Привіт".into())
+        );
+        let err = events.last().unwrap().as_ref().unwrap_err();
+        assert_eq!(err.kind(), FailureKind::IncompleteResponse);
+        assert_eq!(err.diagnostic().transport, None);
+        assert!(err.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn rig_connection_refusal_is_not_a_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let mut stream = router_stream(address);
+        let err = timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+
+        assert_eq!(err.kind(), FailureKind::Network);
+        assert_eq!(err.diagnostic().transport, Some(Transport::Connect));
+        assert!(err.is_retryable());
+        responses::tests::assert_redacted(&err);
     }
 
     #[tokio::test]

@@ -105,25 +105,26 @@ mod tests {
             )),
             Some(1_000_000)
         );
-        assert_eq!(
-            context_window(&selection(Provider::Anthropic, "claude-fable-5-3")),
-            Some(1_000_000)
-        );
-        assert_eq!(
-            output_limit(&selection(Provider::Anthropic, "claude-fable-5-3")),
-            Some(128_000)
-        );
-        assert_eq!(
-            context_window(&selection(Provider::Gemini, "gemini-4-argon")),
-            Some(1_048_576)
-        );
-        assert_eq!(
-            context_window(&selection(Provider::Gemini, "gemini-4-neon")),
-            Some(1_048_576)
-        );
-        assert_eq!(
-            context_window(&selection(Provider::OpenAi, "fixture-model")),
-            Some(128_000)
-        );
+
+        for (id, output) in [("gemini-4-argon", 32_768), ("gemini-4-neon", 65_536)] {
+            let model = selection(Provider::Gemini, id);
+
+            assert!(catalog_entry(&model).is_some(), "{id} should be listed");
+            assert_eq!(context_window(&model), Some(1_048_576), "{id}");
+            assert_eq!(output_limit(&model), Some(output), "{id}");
+        }
+
+        for (provider, id, input, output) in [
+            (Provider::Anthropic, "claude-fable-5-3", 1_000_000, 128_000),
+            (Provider::OpenAi, "gpt-6.3-astra", 922_000, 128_000),
+            (Provider::Gemini, "gemini-4-neon-preview", 1_048_576, 65_536),
+            (Provider::OpenAi, "fixture-model", 128_000, 128_000),
+        ] {
+            let model = selection(provider, id);
+
+            assert!(catalog_entry(&model).is_none(), "{id} is now listed");
+            assert_eq!(context_window(&model), Some(input), "{id}");
+            assert_eq!(output_limit(&model), Some(output), "{id}");
+        }
     }
 }
