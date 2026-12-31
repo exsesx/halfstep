@@ -164,25 +164,25 @@ struct MessageView {
 
 impl MessageView {
     fn new(
-        id: MessageId,
-        role: Role,
+        message: &Message,
         visible: bool,
         content: &str,
         more: bool,
+        code_blocks: CodeBlocks,
         cx: &mut App,
     ) -> Self {
-        let displayed = displayed(role, content, more).into_owned();
+        let displayed = displayed(message.role, content, more).into_owned();
 
         Self {
-            id,
-            role,
+            id: message.id,
+            role: message.role,
             visible,
             content: content.to_owned(),
             revealing: false,
             held: None,
             text: OnceCell::new(),
             displayed,
-            code_blocks: CodeBlocks::new(|_| {}),
+            code_blocks,
             appeared: None,
             actions_focus: cx.focus_handle().tab_stop(true),
             preview: OnceCell::new(),
@@ -850,8 +850,8 @@ impl ChatView {
                         scroller.remeasure_items(index..index + 1, cx)
                     });
                 }
-                if view.id != message.id || view.content == message.content {
-                    let settled = view.revealing && !paces(message) && view.id == message.id;
+                if view.content == message.content {
+                    let settled = view.revealing && !paces(message);
                     view.revealing &= paces(message);
                     // Everything was shown while more was expected, which held back
                     // an unfinished citation group or treated a lone backtick as code.
@@ -894,19 +894,20 @@ impl ChatView {
                 };
                 reveal |= revealing;
                 let owner = cx.weak_entity();
-                let more = message.status == MessageStatus::Streaming || revealing;
+                let more = message.status == MessageStatus::Streaming;
+                let code_blocks = CodeBlocks::new(move |cx| {
+                    let _ = owner.update(cx, |this, cx| {
+                        this.scroller.update(cx, |scroller, cx| {
+                            scroller.remeasure_items(index..index + 1, cx)
+                        });
+                        cx.notify();
+                    });
+                });
+
                 self.message_views.push(MessageView {
                     revealing,
                     appeared: (!switched).then(std::time::Instant::now),
-                    code_blocks: CodeBlocks::new(move |cx| {
-                        let _ = owner.update(cx, |this, cx| {
-                            this.scroller.update(cx, |scroller, cx| {
-                                scroller.remeasure_items(index..index + 1, cx)
-                            });
-                            cx.notify();
-                        });
-                    }),
-                    ..MessageView::new(message.id, message.role, visible, shown, more, cx)
+                    ..MessageView::new(message, visible, shown, more, code_blocks, cx)
                 });
             }
         }
@@ -2700,7 +2701,7 @@ impl ChatView {
         let id = target.id;
 
         v_flex().flex_1().justify_center().px(metrics.spacing(24.)).gap(metrics.spacing(12.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Delete “{}”?", short_title(&target.title))))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Delete “{}”?", cut(&target.title, 34))))
             .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Deletes the saved conversation, messages, and chat context. This cannot be undone."))
             .child(h_flex().gap(metrics.spacing(8.))
                 .child(Button::new("cancel-delete").outline().with_size(metrics.control_size()).label("Cancel").disabled(self.busy)
@@ -3105,20 +3106,24 @@ fn hint_tooltip(items: &[HintItem], cx: &App) -> String {
         .join(" · ")
 }
 
+fn strip_fence(line: &str) -> Option<&str> {
+    line.strip_prefix("```")
+        .or_else(|| line.strip_prefix("~~~"))
+}
+
 fn is_only_fenced_code(text: &str) -> bool {
-    let is_fence = |line: &str| line.starts_with("```") || line.starts_with("~~~");
     let mut lines = text.trim().lines().map(str::trim_start);
     let Some(first) = lines.next() else {
         return false;
     };
-    if !is_fence(first) {
+    if strip_fence(first).is_none() {
         return false;
     }
 
     let mut fences = 1usize;
     let mut last = first;
     for line in lines {
-        if is_fence(line) {
+        if strip_fence(line).is_some() {
             fences += 1;
             if fences > 2 {
                 return false;
@@ -3127,26 +3132,20 @@ fn is_only_fenced_code(text: &str) -> bool {
         last = line;
     }
 
-    fences == 2 && is_fence(last)
+    fences == 2 && strip_fence(last).is_some()
 }
 
 /// Whether Markdown text has a fenced code block (``` or ~~~ opening a line).
 fn has_fenced_code(text: &str) -> bool {
-    text.lines().any(|line| {
-        let line = line.trim_start();
-
-        line.starts_with("```") || line.starts_with("~~~")
-    })
+    text.lines()
+        .any(|line| strip_fence(line.trim_start()).is_some())
 }
 
-fn short_title(title: &str) -> String {
-    let mut chars = title.chars();
-    let prefix: String = chars.by_ref().take(34).collect();
-
-    if chars.next().is_some() {
-        format!("{prefix}…")
-    } else {
-        prefix
+/// `text` up to `limit` characters, with an ellipsis when cut.
+fn cut(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
     }
 }
 
@@ -3496,11 +3495,11 @@ mod fixtures {
             .iter()
             .map(|message| {
                 MessageView::new(
-                    message.id,
-                    message.role,
+                    message,
                     in_transcript(&session, message),
                     &message.content,
                     false,
+                    CodeBlocks::new(|_| {}),
                     cx,
                 )
             })

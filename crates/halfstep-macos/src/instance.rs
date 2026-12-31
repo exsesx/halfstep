@@ -20,6 +20,7 @@ const STATE_CLOSING: &[u8] = b"closing\n";
 #[derive(Debug)]
 #[must_use]
 pub struct InstanceGuard {
+    directory: PathBuf,
     lock_file: File,
 }
 
@@ -43,6 +44,12 @@ impl InstanceGuard {
         let directory = PathBuf::from(home).join("Library/Application Support/Halfstep");
 
         Self::acquire_with_retry(&directory, Duration::from_secs(2))
+    }
+
+    /// The application data directory protected by this instance's lock.
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.directory
     }
 
     /// Marks this primary instance as initialized and listening for reopen notifications,
@@ -79,7 +86,10 @@ impl InstanceGuard {
         loop {
             match lock_file.try_lock() {
                 Ok(()) => {
-                    let mut guard = Self { lock_file };
+                    let mut guard = Self {
+                        directory: directory.to_owned(),
+                        lock_file,
+                    };
                     guard.write_state(b"");
 
                     return Ok(Some(guard));
@@ -103,24 +113,7 @@ impl InstanceGuard {
 
     #[cfg(test)]
     fn try_acquire(directory: &Path) -> io::Result<Option<Self>> {
-        fs::create_dir_all(directory)?;
-        let lock_file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(directory.join("instance.lock"))?;
-
-        match lock_file.try_lock() {
-            Ok(()) => {
-                let mut guard = Self { lock_file };
-                guard.write_state(b"");
-
-                Ok(Some(guard))
-            }
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => Err(error),
-        }
+        Self::acquire_with_retry(directory, Duration::ZERO)
     }
 }
 
@@ -179,7 +172,9 @@ mod tests {
             .expect("open primary lock")
             .expect("first instance acquires lock");
 
-        let second = InstanceGuard::try_acquire(&directory).expect("open second lock handle");
+        assert_eq!(primary.data_dir(), directory);
+        let second =
+            InstanceGuard::try_acquire(primary.data_dir()).expect("open second lock handle");
 
         assert!(
             second.is_none(),

@@ -155,7 +155,17 @@ pub fn next_message_request(session: &SessionSnapshot, instructions: &str) -> Op
 ///
 /// # Errors
 /// Returns the stream's connection, provider, or protocol failure.
-pub async fn read_suggestion(mut stream: ChatStream) -> Result<Option<String>, BackendError> {
+pub async fn read_suggestion(stream: ChatStream) -> Result<Option<String>, BackendError> {
+    let text = read_capped(stream, MAX_READ_BYTES).await?;
+
+    Ok(clean(&text))
+}
+
+/// Stops after the first delta that takes the response past the byte limit.
+pub(crate) async fn read_capped(
+    mut stream: ChatStream,
+    limit: usize,
+) -> Result<String, BackendError> {
     let mut text = String::new();
 
     while let Some(event) = stream.next().await {
@@ -165,12 +175,12 @@ pub async fn read_suggestion(mut stream: ChatStream) -> Result<Option<String>, B
             StreamEvent::Completed { .. } => break,
         }
 
-        if text.len() > MAX_READ_BYTES {
+        if text.len() > limit {
             break;
         }
     }
 
-    Ok(clean(&text))
+    Ok(text)
 }
 
 /// The first line of `text` without labels or wrapping quotes, if it is short enough.
@@ -248,6 +258,11 @@ fn transcript(session: &SessionSnapshot) -> String {
 }
 
 fn entry(message: &Message) -> String {
+    transcript_entry(message, |text| tail(text, MAX_ENTRY_BYTES))
+}
+
+/// Formats a title or suggestion prompt entry without including attachment contents.
+pub(crate) fn transcript_entry(message: &Message, excerpt: impl FnOnce(&str) -> &str) -> String {
     let speaker = match message.role {
         Role::User => "User",
         Role::Assistant | Role::System => "Assistant",
@@ -262,10 +277,7 @@ fn entry(message: &Message) -> String {
         .map(|attachment| format!("[{} attached]\n", attachment.name))
         .collect();
 
-    format!(
-        "{speaker}:\n{}\n{images}{attached}\n",
-        tail(parts.typed, MAX_ENTRY_BYTES)
-    )
+    format!("{speaker}:\n{}\n{images}{attached}\n", excerpt(parts.typed))
 }
 
 /// At most `limit` bytes from the start of `text`, cut at a character boundary.
@@ -496,9 +508,27 @@ mod tests {
         assert!(system.contains("CONTEXT-TAIL"));
     }
 
+    #[tokio::test]
+    async fn title_and_suggestion_keep_the_delta_that_crosses_their_byte_limit() {
+        fn stream(padding: usize) -> ChatStream {
+            Box::pin(futures_util::stream::iter([
+                Ok(StreamEvent::TextDelta("\u{a0}".repeat(padding))),
+                Ok(StreamEvent::TextDelta("Next".to_owned())),
+                Err(BackendError::new(crate::FailureKind::Other, "late error")),
+            ]))
+        }
+
+        let title = crate::title::read_title(stream(256)).await.unwrap();
+        assert_eq!(title.as_deref(), Some("Next"));
+        assert!(read_suggestion(stream(256)).await.is_err());
+
+        let suggestion = read_suggestion(stream(512)).await.unwrap();
+        assert_eq!(suggestion.as_deref(), Some("Next"));
+    }
+
     #[test]
     fn long_messages_keep_their_end_and_the_transcript_stays_small() {
-        let long = format!("{}the end", "x".repeat(20_000));
+        let long = format!("{}the end  ", "x".repeat(20_000));
         let session = conversation(&[("a", &long), ("b", &long), ("c", &long), ("d", &long)]);
 
         let request = next_message_request(&session, "").unwrap();
@@ -509,7 +539,7 @@ mod tests {
             "{}",
             transcript.len()
         );
-        assert!(transcript.contains("the end\n"));
+        assert!(transcript.contains("the end  \n"));
         assert!(transcript.contains("User:\nd\n"));
     }
 

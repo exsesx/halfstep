@@ -1868,15 +1868,9 @@ fn main() {
             return;
         }
     };
+    let settings_store = SettingsStore::new(instance.data_dir());
     let mut instance = Some(instance);
-    let Ok(settings_store) = SettingsStore::for_user() else {
-        tracing::error!(target: "halfstep::diagnostics", "settings location unavailable");
-        halfstep_macos::show_startup_error(
-            "Halfstep could not access its application data. Check that your home folder is available and writable, then try again.",
-        );
 
-        return;
-    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
