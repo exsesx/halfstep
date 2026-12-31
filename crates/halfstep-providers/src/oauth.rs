@@ -74,7 +74,7 @@ impl PendingLogin {
     pub async fn finish(self) -> Result<ConnectionStatus, ProviderError> {
         self.complete()
             .await
-            .map_err(|error| ProviderError::from(error.during(Operation::SignIn)))
+            .map_err(|error| error.during(Operation::SignIn).report())
     }
 
     async fn complete(self) -> Result<ConnectionStatus, BackendError> {
@@ -132,29 +132,36 @@ impl PendingLogin {
             tokens: Some(tokens),
         };
         let connections = self.connections.clone();
-        self.connections.credential_task(async move {
-        let _guard = connections.inner.credentials.lock().await;
-        let mut saved = connections.load_credentials_locked().await?;
-        saved.active_client_id = Some(account.client_id.clone());
-        if let Some(existing) = saved
-            .accounts
-            .iter_mut()
-            .find(|existing| existing.client_id == account.client_id)
-        {
-            if existing.subject != account.subject {
-                return Err(failure(FailureKind::Authentication,
-                    "The saved registration belongs to another ChatGPT identity. Add the account separately.",
-                ));
-            }
-            *existing = account;
-        } else {
-            saved.accounts.push(account);
-        }
-        let status = connections::status(&saved, Provider::ChatGpt);
-        connections.save_credentials_locked(saved).await?;
+        self.connections
+            .credential_task(async move {
+                let _guard = connections.inner.credentials.lock().await;
+                let mut saved = connections.load_credentials_locked().await?;
+                saved.active_client_id = Some(account.client_id.clone());
 
-        Ok(status)
-        }).await
+                if let Some(existing) = saved
+                    .accounts
+                    .iter_mut()
+                    .find(|existing| existing.client_id == account.client_id)
+                {
+                    if existing.subject != account.subject {
+                        return Err(failure(
+                            FailureKind::Authentication,
+                            "The saved registration belongs to another ChatGPT identity. \
+                            Add the account separately.",
+                        ));
+                    }
+
+                    *existing = account;
+                } else {
+                    saved.accounts.push(account);
+                }
+
+                let status = connections::status(&saved, Provider::ChatGpt);
+                connections.save_credentials_locked(saved).await?;
+
+                Ok(status)
+            })
+            .await
     }
 
     async fn callback(&self) -> Result<Callback, BackendError> {
@@ -717,7 +724,13 @@ async fn renew_access_token(
             .accounts
             .into_iter()
             .find(|account| account.client_id == account_id)
-            .ok_or_else(|| failure(FailureKind::Configuration, "This message's ChatGPT account is no longer saved. Choose an account and model, then resume."))?
+            .ok_or_else(|| {
+                failure(
+                    FailureKind::Configuration,
+                    "This message's ChatGPT account is no longer saved. \
+                    Choose an account and model, then resume.",
+                )
+            })?
     };
     let old = account.tokens.as_ref().ok_or_else(|| {
         failure(
@@ -947,10 +960,16 @@ pub(crate) async fn disconnect(connections: &Connections) -> Result<(), BackendE
         return Ok(());
     };
 
-    crate::network::bounded(revoke(connections, &client_id, &refresh_token)).await.map_err(|_| {
-        failure(FailureKind::Other, "Signed out locally. Remote revocation was not confirmed; disconnect Halfstep in ChatGPT Settings to end remote access.")
+    crate::network::bounded(revoke(connections, &client_id, &refresh_token))
+        .await
+        .map_err(|_| {
+            failure(
+                FailureKind::Other,
+                "Signed out locally. Remote revocation was not confirmed; \
+                 disconnect Halfstep in ChatGPT Settings to end remote access.",
+            )
             .during(Operation::Revocation)
-    })
+        })
 }
 
 async fn revoke(

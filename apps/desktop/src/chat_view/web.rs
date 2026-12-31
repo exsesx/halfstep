@@ -51,7 +51,6 @@ fn ongoing(mut status: String) -> String {
     status
 }
 
-/// Shows inline citations, the "[example.com](https://example.com/page)" links a
 #[derive(Clone)]
 struct IndexedSource {
     url: String,
@@ -59,10 +58,11 @@ struct IndexedSource {
     title: Option<String>,
 }
 
-/// reply writes after a passage, as pills that open a card on hover.
+/// Shows inline citations as pills that open a card on hover.
 ///
-/// Claude's citations arrive as such links (Halfstep writes them), and ChatGPT
-/// writes them itself. A link whose text is not its own host stays a link.
+/// Halfstep writes links like `[example.com](https://example.com/page)` for
+/// Claude's citations. ChatGPT writes its own. A link whose text is not its
+/// own host stays a link.
 #[derive(Clone)]
 pub(super) struct Citations {
     index: usize,
@@ -556,7 +556,7 @@ fn source_pill(
                         .rounded_full()
                         .with_size(Size::XSmall)
                         .gap_1()
-                        .child(site_icon(icon, px(12.), glyph))
+                        .child(site_icon_or_globe(icon, px(12.), glyph))
                         .child(name),
                 ),
         )
@@ -576,7 +576,7 @@ fn source_pill(
                         .gap_1p5()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(site_icon(card_icon.clone(), px(16.), glyph))
+                        .child(site_icon_or_globe(card_icon.clone(), px(16.), glyph))
                         .child(div().min_w_0().truncate().child(card_host.clone())),
                 )
                 .child(
@@ -589,14 +589,7 @@ fn source_pill(
         })
 }
 
-/// The site's icon, or Kit's globe while it loads or when the site has none.
-///
-/// Site icons are drawn for light browser chrome, and many, like GitHub's, are a
-/// dark mark on a transparent background. So a loaded icon sits on a white disc
-/// in both themes, as browsers do in dark mode; the globe keeps Kit's colors.
-/// A site's icon, or a globe in `glyph` when it has none. Kit's avatar draws its
-/// placeholder in the background color, which is near black in dark mode.
-fn site_icon(icon: Option<Arc<Image>>, size: Pixels, glyph: Hsla) -> Avatar {
+fn site_icon_or_globe(icon: Option<Arc<Image>>, size: Pixels, glyph: Hsla) -> Avatar {
     let avatar = Avatar::new()
         .with_size(Size::Size(size))
         // Sized to sit inside the avatar's border: Kit sizes the placeholder on

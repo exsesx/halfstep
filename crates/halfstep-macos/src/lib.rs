@@ -44,8 +44,8 @@
 //! replacement before removing the old binding, so invalid or conflicting input keeps
 //! the working one. Ordinary keys need Command, Control, or Option; F1 to F20 may stand
 //! alone; media keys are refused because `global-hotkey` would need an event tap.
-//! Registration uses Carbon hot keys and needs no Accessibility access. Native
-//! callbacks send actions through a bounded channel to the UI's executor, with no
+//! Registration uses Carbon hot keys and needs no Accessibility access. Shortcut
+//! callbacks send actions through a bounded channel to the UI's executor without
 //! threads, polling, or timers, and AppKit values never leave the main thread.
 //!
 //! # System information
@@ -68,9 +68,10 @@
 //!
 //! The first capture can trigger the Screen Recording prompt; a denial becomes
 //! [`CaptureError::PermissionDenied`], and other errors keep their domain and code.
-//! [`PermissionGuide`] shows a card beside System Settings to guide the grant. Tests
-//! build native errors and synthetic images but never request permission or capture
-//! a screen, so the permission flow and exclusion are checked by hand in the packaged
+//! [`PermissionGuide`] checks the grant every 250 ms while open. Its card tracks
+//! the Settings window while System Settings or Halfstep is frontmost. Tests
+//! build native errors and synthetic images but never request permission or capture a
+//! screen, so the permission flow and exclusion are checked by hand in the packaged
 //! app.
 
 #[cfg(target_os = "macos")]

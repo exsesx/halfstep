@@ -2029,7 +2029,7 @@ impl Worker {
         let result = match result {
             Ok(Some(title)) => self.set_title(id, title, false),
             Ok(None) => Err(untitled("No title came back. Try again.")),
-            Err(error) => Err(ChatError::TitleFailed(error.into())),
+            Err(error) => Err(ChatError::TitleFailed(error.report())),
         };
 
         for reply in titling.waiting {

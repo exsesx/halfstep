@@ -316,12 +316,18 @@ impl BackendError {
             diagnostic: self.diagnostic,
         }
     }
+
+    /// Reports this failure's sanitized diagnostic and converts it for presentation.
+    #[must_use]
+    pub fn report(self) -> ProviderError {
+        self.failure().emit_diagnostic();
+
+        self.into()
+    }
 }
 
 impl From<BackendError> for ProviderError {
     fn from(error: BackendError) -> Self {
-        error.failure().emit_diagnostic();
-
         Self {
             message: error.message,
         }
@@ -462,16 +468,21 @@ pub(crate) mod tests {
                 .with_provider_code(marker)
                 .failure();
         });
+        let conversion = capture(|| {
+            let _ = ProviderError::from(
+                BackendError::new(FailureKind::Credentials, marker).with_http_status(401),
+            );
+        });
         let output = capture(|| {
             std::thread::spawn(|| {
-                let _ = ProviderError::from(BackendError::new(FailureKind::Other, "unsubscribed"));
+                let _ = BackendError::new(FailureKind::Other, "unsubscribed").report();
             })
             .join()
             .expect("unsubscribed fixture thread");
 
             let span = tracing::warn_span!("provider_request", payload = marker);
             let _guard = span.enter();
-            let presented = ProviderError::from(error);
+            let presented = error.report();
             assert_eq!(
                 presented.message, marker,
                 "only diagnostic emission is under test"
@@ -481,6 +492,10 @@ pub(crate) mod tests {
         assert!(
             construction.is_empty(),
             "constructing errors must not emit events"
+        );
+        assert!(
+            conversion.is_empty(),
+            "converting errors must not emit events"
         );
         assert_eq!(
             output.lines().count(),
@@ -524,8 +539,7 @@ pub(crate) mod tests {
     #[test]
     fn diagnostics_list_only_present_fields() {
         let output = capture(|| {
-            let _ =
-                ProviderError::from(BackendError::new(FailureKind::Configuration, "not logged"));
+            let _ = BackendError::new(FailureKind::Configuration, "not logged").report();
         });
 
         assert!(output.contains("kind=Configuration retryable=false"));
