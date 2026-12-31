@@ -392,6 +392,7 @@ mod tests {
         );
     }
 
+    /// Recheck the pinned reasoning levels against Rig's models.dev catalog on upgrades.
     #[test]
     fn reasoning_is_turned_off_or_set_to_the_lowest_level() {
         assert_eq!(

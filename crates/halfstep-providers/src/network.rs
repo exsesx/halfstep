@@ -29,7 +29,11 @@ pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) fn builder() -> ClientBuilder {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    Client::builder()
+    let builder = Client::builder();
+    #[cfg(test)]
+    let builder = builder.no_proxy().timeout(LOOPBACK_TIMEOUT);
+
+    builder
         .redirect(Policy::none())
         .tcp_keepalive(TCP_KEEPALIVE)
         .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
@@ -43,6 +47,18 @@ pub(crate) fn builder() -> ClientBuilder {
 /// one pool warms HTTP/2 connections from catalog fetches into the first reply.
 pub(crate) fn stream_client() -> reqwest::Result<Client> {
     builder().connect_timeout(CONNECT_TIMEOUT).build()
+}
+
+#[cfg(test)]
+pub(crate) const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A client can return without reaching its loopback server.
+#[cfg(test)]
+pub(crate) async fn join_server<T>(server: tokio::task::JoinHandle<T>) -> T {
+    tokio::time::timeout(LOOPBACK_TIMEOUT, server)
+        .await
+        .expect("the loopback server finishes")
+        .expect("the loopback server succeeds")
 }
 
 #[cfg(test)]

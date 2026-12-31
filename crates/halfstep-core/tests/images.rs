@@ -401,10 +401,8 @@ async fn an_image_write_failure_rolls_back_input_and_journal_together() {
         .await;
 
     assert!(matches!(result, Err(ChatError::Storage(_))));
-    let state = engine.session(session.id).await.unwrap();
-    assert!(state.messages.is_empty());
-    assert!(state.pending.is_empty());
-    assert!(requests.try_recv().is_err());
+    assert_eq!(engine.session(session.id).await.unwrap(), session);
+    assert!(requests.is_empty());
     let counts: (i64, i64) = connection
         .query_row(
             "SELECT (SELECT COUNT(*) FROM images), (SELECT COUNT(*) FROM events)",
@@ -464,15 +462,9 @@ async fn invalid_images_are_rejected_before_acceptance() {
         );
     }
 
-    assert!(
-        engine
-            .session(session.id)
-            .await
-            .unwrap()
-            .messages
-            .is_empty()
-    );
-    assert!(requests.try_recv().is_err());
+    assert_eq!(engine.session(session.id).await.unwrap(), session);
+    assert!(requests.is_empty());
+
     let mut jpeg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
         .encode(&[7; 12], 2, 2, ColorType::Rgb8.into())

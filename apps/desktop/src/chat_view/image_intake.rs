@@ -538,7 +538,9 @@ trailer << /Root 1 0 R >>
         assert_eq!(summary(&[]), None);
         assert_eq!(
             Rejection::Overflow(1).message(),
-            "A message holds up to 4 images and PDFs, so 1 was left out."
+            format!(
+                "A message holds up to {MAX_IMAGES_PER_MESSAGE} images and PDFs, so 1 was left out."
+            )
         );
     }
 

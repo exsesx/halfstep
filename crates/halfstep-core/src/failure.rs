@@ -468,7 +468,10 @@ pub(crate) mod tests {
         }
     }
 
+    /// Keep two dispatchers registered so a thread without a subscriber cannot
+    /// cache a shared diagnostic callsite as disabled during capture.
     pub(crate) fn capture(operation: impl FnOnce()) -> String {
+        let _unsubscribed = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let writer = Capture(Arc::clone(&bytes));
         let subscriber = tracing_subscriber::fmt()
@@ -502,6 +505,12 @@ pub(crate) mod tests {
                 .failure();
         });
         let output = capture(|| {
+            std::thread::spawn(|| {
+                let _ = ProviderError::from(BackendError::new(FailureKind::Other, "unsubscribed"));
+            })
+            .join()
+            .expect("unsubscribed fixture thread");
+
             let span = tracing::warn_span!("provider_request", payload = marker);
             let _guard = span.enter();
             let presented = ProviderError::from(error);

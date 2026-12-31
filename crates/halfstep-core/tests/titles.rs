@@ -11,7 +11,7 @@ use async_channel::{Receiver, Sender};
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatError, ChatRequest, ChatStream,
     CredentialId, EngineEvent, EngineSettings, FailureKind, InputMode, ModelEffort, ModelSelection,
-    Provider, ReasoningEffort, RequestPurpose, Role, SessionSnapshot, StreamEvent,
+    Provider, ReasoningEffort, RequestPurpose, Role, RunStatus, SessionSnapshot, StreamEvent,
     next_message_request,
 };
 use tokio::runtime::Handle;
@@ -42,6 +42,7 @@ struct TestBackend {
     requests: Sender<Attempt>,
     /// Whether the connection has a title model, as every real one does.
     titles: bool,
+    title_lookups: AtomicU64,
     credential_id: Mutex<CredentialId>,
 }
 
@@ -69,6 +70,8 @@ impl Backend for TestBackend {
     }
 
     fn title_model(&self, chat: &ModelSelection) -> Option<ModelSelection> {
+        self.title_lookups.fetch_add(1, Ordering::Relaxed);
+
         self.titles.then(|| ModelSelection {
             model: "fixture-fast".to_owned(),
             ..chat.clone()
@@ -83,9 +86,9 @@ impl Backend for TestBackend {
 struct Fixture {
     _database: TestDb,
     engine: ChatEngine,
+    backend: Arc<TestBackend>,
     requests: Receiver<Attempt>,
     events: Receiver<EngineEvent>,
-    backend: Arc<TestBackend>,
 }
 
 async fn open(titles: bool) -> Fixture {
@@ -94,6 +97,7 @@ async fn open(titles: bool) -> Fixture {
     let backend = Arc::new(TestBackend {
         requests,
         titles,
+        title_lookups: AtomicU64::new(0),
         credential_id: Mutex::default(),
     });
     let engine = ChatEngine::open(&database.0, backend.clone(), &Handle::current())
@@ -104,9 +108,9 @@ async fn open(titles: bool) -> Fixture {
     Fixture {
         _database: database,
         engine,
+        backend,
         requests: receiver,
         events,
-        backend,
     }
 }
 
@@ -126,11 +130,22 @@ async fn next_attempt(requests: &Receiver<Attempt>) -> Attempt {
         .expect("test backend remains open")
 }
 
-/// Waits briefly and checks that no request was started.
-async fn assert_no_attempt(requests: &Receiver<Attempt>) {
-    tokio::time::sleep(Duration::from_millis(200)).await;
+impl Fixture {
+    /// A session read after completion waits for the worker's synchronous title
+    /// selection, even if a spawned request hasn't reached the backend yet.
+    async fn assert_title_lookups(
+        &self,
+        session: &SessionSnapshot,
+        expected: u64,
+    ) -> SessionSnapshot {
+        let current = self.engine.session(session.id).await.expect("load");
 
-    assert!(requests.is_empty(), "no further request expected");
+        assert!(!current.is_running());
+        assert_eq!(self.backend.title_lookups.load(Ordering::Relaxed), expected);
+        assert!(self.requests.is_empty(), "no further request expected");
+
+        current
+    }
 }
 
 async fn wait_for(
@@ -175,6 +190,13 @@ async fn exchange(fixture: &Fixture, session: &SessionSnapshot, text: &str) -> C
     let reply = next_attempt(&fixture.requests).await;
     assert_eq!(reply.request.purpose, RequestPurpose::Reply);
     complete(&reply, "A synthetic answer.").await;
+    wait_for(&fixture.events, |snapshot| {
+        snapshot
+            .runs
+            .last()
+            .is_some_and(|run| run.id == reply.request.run_id && run.status == RunStatus::Complete)
+    })
+    .await;
 
     reply.request
 }
@@ -238,11 +260,9 @@ async fn the_first_reply_is_followed_by_one_title_from_the_title_model() {
     assert_eq!(accepted["message"]["content"], answered.messages[0].content);
 
     exchange(&fixture, &session, "And with a trailing comma?").await;
-    wait_for(&fixture.events, |snapshot| {
-        snapshot.messages.len() == 4 && snapshot.pending.is_empty()
-    })
-    .await;
-    assert_no_attempt(&fixture.requests).await;
+    let answered = fixture.assert_title_lookups(&session, 1).await;
+    assert_eq!(answered.messages.len(), 4);
+    assert!(answered.pending.is_empty());
 
     fixture.engine.shutdown().await.expect("shutdown");
 }
@@ -307,15 +327,21 @@ async fn regenerating_replaces_the_title_and_a_failure_keeps_it() {
         .expect("create session");
     exchange(&fixture, &session, "Plan a weekend in Lisbon").await;
     let automatic = next_attempt(&fixture.requests).await;
+    let mut joined = std::pin::pin!(fixture.engine.regenerate_title(session.id));
+    assert!(futures_util::poll!(joined.as_mut()).is_pending());
+
     automatic
         .output
         .send(Err(BackendError::new(FailureKind::Network, "offline")))
         .await
         .expect("title stream accepts a failure");
-    assert_no_attempt(&fixture.requests).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), joined)
+        .await
+        .expect("the automatic title request finished");
+    assert!(matches!(result, Err(ChatError::TitleFailed(_))));
+    let failed = fixture.assert_title_lookups(&session, 1).await;
     assert_eq!(
-        fixture.engine.session(session.id).await.unwrap().title,
-        "Plan a weekend in Lisbon",
+        failed.title, "Plan a weekend in Lisbon",
         "a failed automatic title keeps the first line quietly"
     );
 
@@ -339,7 +365,7 @@ async fn regenerating_replaces_the_title_and_a_failure_keeps_it() {
     for snapshot in [first, second] {
         assert_eq!(snapshot.expect("regenerated").title, "Weekend in Lisbon");
     }
-    assert_no_attempt(&fixture.requests).await;
+    fixture.assert_title_lookups(&session, 2).await;
 
     let failing = tokio::spawn({
         let engine = fixture.engine.clone();
@@ -370,7 +396,7 @@ async fn connections_without_a_title_model_keep_first_line_titles() {
         .await
         .expect("create session");
     exchange(&fixture, &session, "Explain borrow checking").await;
-    assert_no_attempt(&fixture.requests).await;
+    fixture.assert_title_lookups(&session, 1).await;
 
     let error = fixture
         .engine
@@ -455,11 +481,8 @@ async fn a_rename_sticks_until_the_user_regenerates() {
     assert!(renamed.title_edited);
 
     exchange(&fixture, &session, "Plan a weekend in Lisbon").await;
-    assert_no_attempt(&fixture.requests).await;
-    assert_eq!(
-        fixture.engine.session(session.id).await.unwrap().title,
-        "Trip planning"
-    );
+    let answered = fixture.assert_title_lookups(&session, 0).await;
+    assert_eq!(answered.title, "Trip planning");
 
     let waiting = tokio::spawn({
         let engine = fixture.engine.clone();

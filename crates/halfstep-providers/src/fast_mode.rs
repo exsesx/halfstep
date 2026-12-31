@@ -104,6 +104,7 @@ fn at_least(id: &str, prefix: &str, minimum: (u32, u32)) -> bool {
     (major, minor) >= minimum
 }
 
+/// Recheck the pinned fast modes against Rig's models.dev catalog on upgrades.
 #[cfg(test)]
 mod tests {
     use super::*;

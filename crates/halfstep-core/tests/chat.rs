@@ -9,7 +9,7 @@ use async_channel::{Receiver, Sender};
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatError, ChatRequest, ChatStream,
     EngineConfig, EngineEvent, EngineSettings, FailureKind, InputMode, MAX_INSTRUCTIONS_BYTES,
-    MessageStatus, ModelSelection, Provider, RequestPurpose, Role, RunStatus, SessionId,
+    MessageId, MessageStatus, ModelSelection, Provider, RequestPurpose, Role, RunStatus, SessionId,
     SessionSnapshot, StreamEvent, WorkingState, WorkingStateKind,
 };
 use tokio::runtime::Handle;
@@ -269,6 +269,16 @@ async fn accepted_inputs_and_partial_survive_restart_without_automatic_work() {
     restarted.shutdown().await.expect("shutdown");
 }
 
+fn assert_stopped_reply(content: &str, partial: &str) {
+    let (text, note) = content
+        .split_once("\n\n[Halfstep note:")
+        .expect("stop note");
+
+    assert_eq!(text, partial);
+    assert!(note.contains("stopped"), "{note}");
+    assert!(note.contains("incomplete"), "{note}");
+}
+
 #[tokio::test]
 async fn stop_pauses_the_queue_and_steering_goes_ahead_of_it() {
     let database = TestDb::new();
@@ -353,16 +363,7 @@ async fn stop_pauses_the_queue_and_steering_goes_ahead_of_it() {
     assert_eq!(contents.len(), 3, "{contents:?}");
     assert_eq!(contents[0], (Role::User, "Original"));
     assert_eq!(contents[1].0, Role::Assistant);
-    assert!(
-        contents[1]
-            .1
-            .starts_with("Partial original remains assistant text\n\n[")
-    );
-    assert!(
-        contents[1]
-            .1
-            .contains("stopped this reply before it finished")
-    );
+    assert_stopped_reply(contents[1].1, "Partial original remains assistant text");
     assert_eq!(
         contents[2],
         (Role::User, "Use metric units"),
@@ -540,11 +541,9 @@ async fn provider_failure_and_unterminated_eof_preserve_partial_without_success(
     let eof = next_attempt(&requests).await;
     eof.output.close();
     let failed = wait_for(&events, |session| {
-        session.runs.last().is_some_and(|run| {
-            run.error
-                .as_ref()
-                .is_some_and(|error| error.contains("without a completion event"))
-        })
+        session
+            .last_failure
+            .is_some_and(|failure| failure.kind == FailureKind::IncompleteResponse)
     })
     .await;
     assert_eq!(
@@ -1597,11 +1596,12 @@ async fn failures_keep_their_category_and_mention_partial_output_only_when_prese
         .expect("submit");
 
     let empty = next_attempt(&requests).await;
+    let limit_message = "The provider's usage or rate limit was reached.";
     empty
         .output
         .send(Err(BackendError::new(
             FailureKind::UsageLimit,
-            "The provider's usage or rate limit was reached.",
+            limit_message,
         )
         .retryable()
         .with_http_status(429)
@@ -1617,7 +1617,7 @@ async fn failures_keep_their_category_and_mention_partial_output_only_when_prese
     assert_eq!(failed.last_failure, Some(failure));
     assert_eq!(
         run.error.as_deref(),
-        Some("The provider's usage or rate limit was reached."),
+        Some(limit_message),
         "no partial reply exists, so none is claimed"
     );
 
@@ -1634,10 +1634,9 @@ async fn failures_keep_their_category_and_mention_partial_output_only_when_prese
         run.failure.expect("typed EOF").kind,
         FailureKind::IncompleteResponse
     );
-    assert_eq!(
-        run.error.as_deref(),
-        Some("The provider stream ended without a completion event. The partial reply was saved.")
-    );
+    let error = run.error.as_deref().expect("EOF explanation");
+    assert!(error.contains("without a completion event"), "{error}");
+    assert!(error.contains("partial reply was saved"), "{error}");
 
     let exported = engine.export_session(session.id).await.expect("export");
     let exported: serde_json::Value = serde_json::from_str(&exported).expect("JSON");
@@ -2047,12 +2046,7 @@ async fn steering_mid_stream_keeps_the_marked_partial_and_puts_the_steer_last() 
     assert_eq!(messages.len(), 3, "{messages:?}");
     assert_eq!(messages[0], user("Explain tides"));
     assert_eq!(messages[1].0, Role::Assistant);
-    assert!(
-        messages[1]
-            .1
-            .starts_with("Tides come from\n\n[Halfstep note:")
-    );
-    assert!(messages[1].1.contains("incomplete"));
+    assert_stopped_reply(&messages[1].1, "Tides come from");
     assert_eq!(messages[2], user("Only the moon part"));
     assert!(
         steered
@@ -2611,11 +2605,29 @@ async fn fail(attempt: &Attempt) {
         .expect("active stream accepts failure");
 }
 
-/// Fails if an attempt arrives within a short wait.
-async fn assert_no_attempt(requests: &Receiver<Attempt>, why: &str) {
-    let attempt = tokio::time::timeout(Duration::from_millis(200), requests.recv()).await;
+/// Wait for the previous reply to finish, then read past the worker's dispatch
+/// decision before releasing the held input.
+async fn assert_held(
+    engine: &ChatEngine,
+    events: &Receiver<EngineEvent>,
+    requests: &Receiver<Attempt>,
+    held: MessageId,
+) -> SessionSnapshot {
+    let finished = wait_for(events, |session| {
+        !session.is_running()
+            && session
+                .pending
+                .first()
+                .is_some_and(|head| head.message_id == held)
+    })
+    .await;
+    let current = engine.session(finished.id).await.expect("load");
 
-    assert!(attempt.is_err(), "{why}");
+    assert!(!current.is_running());
+    assert_eq!(current.pending, finished.pending);
+    assert!(requests.is_empty(), "the held head blocks dispatch");
+
+    current
 }
 
 #[tokio::test]
@@ -2652,15 +2664,14 @@ async fn a_held_queued_input_waits_while_earlier_ones_still_run() {
     let earlier = next_attempt(&requests).await;
     assert_eq!(transcript(&earlier).last(), Some(&user("Earlier")));
     complete(&earlier, "Earlier answer").await;
-    wait_for(&events, |session| {
-        session.pending.len() == 1
-            && session
-                .runs
-                .iter()
-                .all(|run| run.status == RunStatus::Complete)
-    })
-    .await;
-    assert_no_attempt(&requests, "a held head starts nothing").await;
+    let waiting = assert_held(&engine, &events, &requests, held.message_id).await;
+    assert_eq!(waiting.pending.len(), 1);
+    assert!(
+        waiting
+            .runs
+            .iter()
+            .all(|run| run.status == RunStatus::Complete)
+    );
 
     engine
         .release_pending(session.id, held.message_id)
@@ -2707,8 +2718,8 @@ async fn saving_a_held_edit_sends_the_new_text_in_the_same_place() {
         .await
         .expect("hold");
     complete(&running, "Running answer").await;
-    wait_for(&events, |session| session.pending.len() == 2).await;
-    assert_no_attempt(&requests, "the held head blocks dispatch").await;
+    let waiting = assert_held(&engine, &events, &requests, edited.message_id).await;
+    assert_eq!(waiting.pending.len(), 2);
 
     engine
         .edit_pending(session.id, edited.message_id, "Final".to_owned())
@@ -2776,8 +2787,8 @@ async fn steering_goes_ahead_of_queued_and_held_rows() {
     let earlier = next_attempt(&requests).await;
     assert_eq!(transcript(&earlier).last(), Some(&user("Earlier")));
     complete(&earlier, "Earlier answer").await;
-    wait_for(&events, |session| session.pending.len() == 2).await;
-    assert_no_attempt(&requests, "dispatch stops at the held row").await;
+    let waiting = assert_held(&engine, &events, &requests, held.message_id).await;
+    assert_eq!(waiting.pending.len(), 2);
 
     engine
         .release_pending(session.id, held.message_id)

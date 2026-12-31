@@ -86,6 +86,7 @@ mod tests {
         }
     }
 
+    /// Recheck the pinned limits against Rig's models.dev catalog on upgrades.
     #[test]
     fn catalog_models_keep_their_limits_and_new_families_get_defaults() {
         assert_eq!(

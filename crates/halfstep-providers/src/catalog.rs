@@ -337,7 +337,7 @@ mod tests {
         )
         .await
         .unwrap();
-        server.await.unwrap();
+        crate::network::join_server(server).await;
 
         assert_eq!(models.len(), 2);
         assert_eq!(models[1].metadata.max_output_tokens, Some(256_000));
@@ -427,7 +427,7 @@ mod tests {
         )
         .await
         .unwrap();
-        server.await.unwrap();
+        crate::network::join_server(server).await;
 
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "gemini-3.8-flash");
@@ -479,7 +479,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        server.await.unwrap();
+        crate::network::join_server(server).await;
 
         assert_eq!(error.kind(), FailureKind::Authentication);
     }
