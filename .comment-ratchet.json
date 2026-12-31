@@ -1,8 +1,8 @@
 {
-  "max_total": 339,
+  "max_total": 324,
   "files": {
     "apps/desktop/src/appearance.rs": 6,
-    "apps/desktop/src/chat_view.rs": 85,
+    "apps/desktop/src/chat_view.rs": 71,
     "apps/desktop/src/chat_view/attachments.rs": 23,
     "apps/desktop/src/chat_view/chat_context.rs": 6,
     "apps/desktop/src/chat_view/context_info.rs": 4,
@@ -24,7 +24,7 @@
     "apps/desktop/src/diagnostics.rs": 3,
     "apps/desktop/src/files.rs": 1,
     "apps/desktop/src/image_preview.rs": 29,
-    "apps/desktop/src/main.rs": 2,
+    "apps/desktop/src/main.rs": 1,
     "apps/desktop/src/model_picker.rs": 2,
     "apps/desktop/src/panel.rs": 1,
     "apps/desktop/src/settings_view.rs": 8,
