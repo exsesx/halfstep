@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use gpui_kit::Focusable as _;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Selectable, Sizable,
-    button::{Button, ButtonGroup},
+    button::Button,
     h_flex,
     input::{InputEvent, Textarea, TextareaState},
     menu::{DropdownMenu, PopupMenuItem},
@@ -462,7 +462,7 @@ impl SettingsView {
                     .flex_1()
                     .px(metrics.spacing(8.))
                     .py(metrics.spacing(4.))
-                    .rounded_md()
+                    .rounded(cx.theme().radius)
                     .border_1()
                     .border_color(if opacity_ring {
                         cx.theme().ring
@@ -645,14 +645,11 @@ impl SettingsView {
 
             v_flex()
                 .gap(metrics.spacing(8.))
-                .child(
-                    ButtonGroup::new("suggestion-model-options")
-                        .max_w_full()
-                        .flex_wrap()
-                        .outline()
-                        .with_size(metrics.control_size())
-                        .children(suggestion_model_options),
-                )
+                .child(segmented(
+                    "suggestion-model-options",
+                    suggestion_model_options,
+                    metrics,
+                ))
                 .child(caption(
                     suggestion_caption(self.settings.suggestion_model),
                     cx,

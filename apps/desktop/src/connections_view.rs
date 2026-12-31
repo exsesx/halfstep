@@ -3,7 +3,7 @@ use std::{collections::HashMap, fs, future::Future, io, path::PathBuf, sync::Arc
 use gpui_kit::Focusable as _;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt,
-    button::{Button, ButtonCustomVariant, ButtonVariants},
+    button::{Button, ButtonVariants},
     dialog::{DialogAction, DialogFooter},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -28,7 +28,7 @@ use crate::{
     model_names,
     model_picker::ModelChoices,
     tooltips::tooltip,
-    ui_kit::{hover_fill, icon_button, pressed_fill, sized_like_icon_button},
+    ui_kit::{caption, icon_button, quiet_icon_button_in, settings_rows},
 };
 
 pub(crate) const MANAGE_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
@@ -1156,9 +1156,6 @@ impl ConnectionsView {
             .px(metrics.spacing(12.))
             .py(metrics.spacing(8.))
             .gap(metrics.spacing(8.))
-            .when(index > 0, |row| {
-                row.border_t_1().border_color(cx.theme().border)
-            })
             .child(
                 h_flex()
                     .gap(metrics.spacing(8.))
@@ -1238,12 +1235,7 @@ impl ConnectionsView {
                             })),
                     ),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Billed separately by this provider."),
-            )
+            .child(caption("Billed separately by this provider.", cx))
             .into_any_element()
     }
 
@@ -1253,12 +1245,10 @@ impl ConnectionsView {
         v_flex()
             .gap(metrics.spacing(8.))
             .when(!connected, |controls| {
-                controls.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Eligible requests use your ChatGPT plan or credits balance. Halfstep does not import your ChatGPT conversations or memory."),
-                )
+                controls.child(caption(
+                    "Eligible requests use your ChatGPT plan or credits balance. Halfstep does not import your ChatGPT conversations or memory.",
+                    cx,
+                ))
             })
             .when(self.accounts.len() > 1, |controls| {
                 controls.child(
@@ -1359,36 +1349,28 @@ impl ConnectionsView {
         let star_color = cx.theme().muted_foreground;
         let star = selection.clone();
 
-        let star_button = sized_like_icon_button(
-            Button::new(("model-star", index))
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .foreground(star_color)
-                        .hover(hover_fill(cx))
-                        .active(pressed_fill(cx)),
-                )
-                .icon(
-                    Icon::new(if starred {
-                        assets::IconName::StarFill
-                    } else {
-                        assets::IconName::Star
-                    })
-                    .text_color(star_color),
-                )
-                .accessibility_id(format!("providers.star-{index}"))
-                .accessibility_label(format!("{star_label} {name}"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    // The row behind the star would otherwise also use the model.
-                    cx.stop_propagation();
-                    this.toggle_favorite(&star, cx);
-                })),
-            metrics,
-        );
+        let star_button = quiet_icon_button_in(Button::new(("model-star", index)), star_color, cx)
+            .icon(
+                Icon::new(if starred {
+                    assets::IconName::StarFill
+                } else {
+                    assets::IconName::Star
+                })
+                .text_color(star_color),
+            )
+            .debug_selector(move || format!("model-star-{index}"))
+            .accessibility_id(format!("providers.star-{index}"))
+            .accessibility_label(format!("{star_label} {name}"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // The row behind the star would otherwise also use the model.
+                cx.stop_propagation();
+                this.toggle_favorite(&star, cx);
+            }));
 
         ListItem::new(("model-row", index))
             .h(metrics.spacing(36.))
             .px(metrics.spacing(8.))
-            .rounded_md()
+            .rounded(cx.theme().radius)
             .text_sm()
             .accessibility_label(format!("Use {name} from {provider}"))
             .child(
@@ -1552,7 +1534,7 @@ impl ConnectionsView {
             .child(
                 div()
                     .id("model-list")
-                    .rounded_lg()
+                    .rounded(cx.theme().radius_lg)
                     .border_1()
                     .border_color(cx.theme().border)
                     .overflow_hidden()
@@ -1591,11 +1573,30 @@ impl Render for ConnectionsView {
             .map(|(index, provider)| self.provider_row(index, provider, cx))
             .collect();
 
-        v_flex().id("connections-body").flex_1().min_h_0().overflow_y_scroll().px(metrics.spacing(20.)).pb(metrics.spacing(20.)).gap(metrics.spacing(16.))
-            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Turn on the providers you use, then star models to list them in the composer's model menu."))
-            .child(v_flex().rounded_lg().border_1().border_color(cx.theme().border).children(rows))
+        v_flex()
+            .id("connections-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(metrics.spacing(20.))
+            .pb(metrics.spacing(20.))
+            .gap(metrics.spacing(16.))
+            .child(caption(
+                "Turn on the providers you use, then star models to list them in the composer's model menu.",
+                cx,
+            ))
+            .child(
+                v_flex()
+                    .rounded(cx.theme().radius_lg)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .children(settings_rows(rows, cx)),
+            )
             .child(self.models_section(cx))
-            .child(div().text_size(metrics.text(11.)).text_color(cx.theme().muted_foreground).child("Credentials are saved in this Mac's Keychain. Connecting does not send a chat message."))
+            .child(caption(
+                "Credentials are saved in this Mac's Keychain. Connecting does not send a chat message.",
+                cx,
+            ))
     }
 }
 
@@ -1691,6 +1692,63 @@ mod tests {
                     name: (*id).into(),
                 })
                 .collect(),
+        }
+    }
+
+    #[gpui::test]
+    fn starring_a_model_does_not_select_its_row(cx: &mut gpui_kit::TestAppContext) {
+        use crate::settings::Density;
+        use gpui_kit::{Modifiers, VisualTestContext, px, size};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        cx.update(gpui_kit::init);
+
+        for (density, edge) in [(Density::Comfortable, px(26.)), (Density::Compact, px(22.))] {
+            cx.update(|cx| {
+                cx.set_global(UiMetrics {
+                    density,
+                    ..Default::default()
+                })
+            });
+            let (window, view) = crate::test_support::open_window(
+                cx,
+                Some(size(px(440.), px(1100.))),
+                |window, cx| {
+                    let mut view = ConnectionsView::new(
+                        Connections::new().expect("connections need no credentials"),
+                        runtime.handle().clone(),
+                        None,
+                        ModelChoices::default(),
+                        None,
+                        window,
+                        cx,
+                    );
+                    view.status_loaded = true;
+                    view.state
+                        .statuses
+                        .insert(Provider::Anthropic, ConnectionStatus::ApiKeySaved);
+                    view.state
+                        .catalogs
+                        .insert(Provider::Anthropic, catalog(None, &["Notes"]));
+
+                    view
+                },
+            );
+
+            let mut panel = VisualTestContext::from_window(window, cx);
+            panel.update(|window, cx| window.draw(cx).clear(cx));
+
+            let star = panel.debug_bounds("model-star-0").expect("model star");
+            assert_eq!(star.size, size(edge, edge));
+
+            panel.simulate_click(star.center(), Modifiers::default());
+
+            view.read_with(&panel, |view, _| {
+                assert_eq!(view.state.choices.favorites[0].model, "Notes");
+                assert!(view.state.selection.is_none());
+            });
         }
     }
 

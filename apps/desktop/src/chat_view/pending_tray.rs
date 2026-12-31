@@ -2,7 +2,7 @@
 //! transcript, where they would read as already sent.
 
 use gpui_kit::component::{
-    ActiveTheme, Icon, Sizable, Size,
+    ActiveTheme, Icon, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Escape, InputEvent, Textarea, TextareaState},
@@ -65,13 +65,6 @@ pub(super) fn tray_messages(
         .iter()
         .filter(|message| is_queued(session, message.id) || editing == Some(message.id))
         .collect()
-}
-
-/// Gives a Kit button the glyph size of `ui_kit::icon_button`. The overflow button
-/// needs a Kit button for its menu, and Steer has a label, so neither can use it.
-/// Kit draws the glyph at three quarters of the size it is given.
-fn sized_like_icon_buttons(button: Button, metrics: UiMetrics) -> Button {
-    button.with_size(Size::Size(ui_kit::icon_glyph_size(metrics) / 0.75))
 }
 
 /// The typed message on one line, or a description of its attachments when it has none.
@@ -347,7 +340,7 @@ impl ChatView {
                     .min_h(row_height)
                     .px(metrics.spacing(8.))
                     .gap(metrics.spacing(6.))
-                    .rounded_md()
+                    .rounded(cx.theme().radius)
                     .hover(|this| this.bg(cx.theme().secondary))
                     // The queue waits on this row while it is edited, so it stays marked.
                     .when(edit.is_some(), |this| this.bg(cx.theme().secondary))
@@ -437,13 +430,13 @@ impl ChatView {
                             tooltip(
                                 ("steer-queued-tooltip", index),
                                 "Stop the current reply and answer this now",
-                                sized_like_icon_buttons(
+                                ui_kit::sized_with_icon(
                                     Button::new(("steer-queued", index))
+                                        .debug_selector(move || format!("steer-queued-{index}"))
                                         .ghost()
                                         .icon(Icon::new(assets::IconName::CornerDownLeft)),
                                     metrics,
                                 )
-                                .h(ui_kit::icon_button_size(metrics))
                                 .label("Steer")
                                 .accessibility_id(format!("pending.steer-{index}"))
                                 .accessibility_label(
@@ -470,36 +463,32 @@ impl ChatView {
                         tooltip(
                             ("queued-more-tooltip", index),
                             "More",
-                            sized_like_icon_buttons(
-                                Button::new(("queued-more", index))
-                                    .ghost()
-                                    .icon(Icon::new(assets::IconName::Ellipsis)),
-                                metrics,
-                            )
-                            .size(ui_kit::icon_button_size(metrics))
-                            .accessibility_id(format!("pending.more-{index}"))
-                            .accessibility_label("More actions for queued message")
-                            .dropdown_menu_with_anchor(
-                                gpui_kit::Anchor::BottomRight,
-                                move |menu, _, _| {
-                                    let edit_owner = owner.clone();
-                                    let copied = text.clone();
-                                    menu.item(PopupMenuItem::new("Edit").on_click(
-                                        move |_, window, cx| {
-                                            let _ = edit_owner.update(cx, |this, cx| {
-                                                this.begin_queued_edit(id, window, cx)
-                                            });
-                                        },
-                                    ))
-                                    .item(
-                                        PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copied.clone(),
-                                            ))
-                                        }),
-                                    )
-                                },
-                            ),
+                            ui_kit::quiet_icon_button(Button::new(("queued-more", index)), cx)
+                                .debug_selector(move || format!("queued-more-{index}"))
+                                .icon(Icon::new(assets::IconName::Ellipsis))
+                                .accessibility_id(format!("pending.more-{index}"))
+                                .accessibility_label("More actions for queued message")
+                                .dropdown_menu_with_anchor(
+                                    gpui_kit::Anchor::BottomRight,
+                                    move |menu, _, _| {
+                                        let edit_owner = owner.clone();
+                                        let copied = text.clone();
+                                        menu.item(PopupMenuItem::new("Edit").on_click(
+                                            move |_, window, cx| {
+                                                let _ = edit_owner.update(cx, |this, cx| {
+                                                    this.begin_queued_edit(id, window, cx)
+                                                });
+                                            },
+                                        ))
+                                        .item(
+                                            PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copied.clone(),
+                                                ))
+                                            }),
+                                        )
+                                    },
+                                ),
                         )
                         .flex_none(),
                     )
@@ -512,7 +501,7 @@ impl ChatView {
                 .debug_selector(|| "pending-tray".to_owned())
                 .w_full()
                 .p(metrics.spacing(2.))
-                .rounded_lg()
+                .rounded(cx.theme().radius_lg)
                 .border_1()
                 .border_color(cx.theme().border)
                 .bg(cx.theme().secondary.opacity(0.6))

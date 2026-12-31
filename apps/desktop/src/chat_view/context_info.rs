@@ -238,7 +238,7 @@ pub(super) fn render(
         .accessibility_label("Conversation info")
         .border_1()
         .border_color(cx.theme().border)
-        .rounded_lg()
+        .rounded(cx.theme().radius_lg)
         .child(TableBody::new().children(rows))
         .into_any_element()
 }

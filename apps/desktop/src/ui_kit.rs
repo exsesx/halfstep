@@ -126,32 +126,33 @@ pub(crate) fn veil(dark: f32, light: f32, cx: &App) -> Hsla {
     }
 }
 
-/// Kit's ghost button with [`hover_fill`] and [`pressed_fill`].
-fn quiet(button: Button, cx: &App) -> Button {
-    quiet_in(button, cx.theme().secondary_foreground, cx)
+/// The same size and fills as [`icon_button`] for actions with their own tooltips.
+pub(crate) fn quiet_icon_button(button: Button, cx: &App) -> Button {
+    quiet_icon_button_in(button, cx.theme().secondary_foreground, cx)
 }
 
-/// [`quiet`] with its glyph in `foreground`.
-fn quiet_in(button: Button, foreground: Hsla, cx: &App) -> Button {
-    button.custom(
-        ButtonCustomVariant::new(cx)
-            .foreground(foreground)
-            .hover(hover_fill(cx))
-            .active(pressed_fill(cx)),
-    )
+/// A [`quiet_icon_button`] with its glyph in `foreground`.
+pub(crate) fn quiet_icon_button_in(button: Button, foreground: Hsla, cx: &App) -> Button {
+    let variant = ButtonCustomVariant::new(cx)
+        .foreground(foreground)
+        .hover(hover_fill(cx))
+        .active(pressed_fill(cx));
+
+    sized_like_icon_button(button.custom(variant), UiMetrics::read(cx))
 }
 
 /// Gives any Kit icon-only button, such as the filled send button, the hit area
 /// and glyph of [`icon_button`].
 pub(crate) fn sized_like_icon_button(button: Button, metrics: UiMetrics) -> Button {
-    let size = icon_button_size(metrics);
+    sized_with_icon(button, metrics).w(icon_button_size(metrics))
+}
 
-    // Kit derives the glyph from the button size; the hit area is set after. Icon
-    // buttons are circles, so hover and press fills read as deliberate shapes.
-    button
-        .with_size(Size::Size(icon_glyph_size(metrics) / KIT_ICON_RATIO))
-        .size(size)
-        .rounded(ButtonRounded::Size(size / 2.))
+/// Matches the glyph, height and rounded ends of an icon button while leaving
+/// room for a label like Steer. Kit derives the glyph from its size preset.
+pub(crate) fn sized_with_icon(button: Button, metrics: UiMetrics) -> Button {
+    let size = Size::Size(icon_glyph_size(metrics) / KIT_ICON_RATIO);
+
+    sized_like_icon_row(button.with_size(size), metrics)
 }
 
 /// Gives a labeled button that sits in a row of icon buttons, such as the
@@ -177,12 +178,9 @@ pub(crate) fn toggle_icon_button(
         cx.theme().secondary_foreground
     };
 
-    sized_like_icon_button(
-        quiet_in(Button::new(id), foreground, cx)
-            .icon(icon)
-            .toggled(on),
-        UiMetrics::read(cx),
-    )
+    quiet_icon_button_in(Button::new(id), foreground, cx)
+        .icon(icon)
+        .toggled(on)
 }
 
 /// An icon button that opens a menu: the size, glyph and hover fill of
@@ -195,13 +193,10 @@ pub(crate) fn menu_trigger(
 ) -> Button {
     let id = id.into();
 
-    sized_like_icon_button(
-        quiet(Button::new(id.clone()), cx)
-            .icon(Icon::new(icon))
-            .accessibility_id(id.to_string())
-            .accessibility_label(label),
-        UiMetrics::read(cx),
-    )
+    quiet_icon_button(Button::new(id.clone()), cx)
+        .icon(Icon::new(icon))
+        .accessibility_id(id.to_string())
+        .accessibility_label(label)
 }
 
 pub(crate) fn icon_button(
@@ -262,7 +257,7 @@ impl IconButton {
 
 impl RenderOnce for IconButton {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let button = sized_like_icon_button(quiet(self.button, cx), UiMetrics::read(cx));
+        let button = quiet_icon_button(self.button, cx);
 
         let tooltip = match self.shortcut {
             Some(keystroke) => format!("{} ({})", self.label, key_label(keystroke, cx)),
@@ -347,26 +342,23 @@ impl RenderOnce for CopyButton {
         };
         let text = self.text;
         let click_state = state.clone();
-        let button = sized_like_icon_button(
-            quiet_in(
-                Button::new(self.id.clone()),
-                cx.theme().muted_foreground,
-                cx,
-            )
-            .icon(
-                Icon::new(if copied {
-                    assets::IconName::Check
-                } else {
-                    assets::IconName::Copy
-                })
-                .transform(Transformation::scale(size(scale, scale))),
-            )
-            .accessibility_id(self.id.to_string())
-            .accessibility_label(label)
-            .when_some(self.focus, |button, focus| button.track_focus(&focus))
-            .on_click(move |_, _, cx| copy(&click_state, text(cx), cx)),
-            UiMetrics::read(cx),
-        );
+        let button = quiet_icon_button_in(
+            Button::new(self.id.clone()),
+            cx.theme().muted_foreground,
+            cx,
+        )
+        .icon(
+            Icon::new(if copied {
+                assets::IconName::Check
+            } else {
+                assets::IconName::Copy
+            })
+            .transform(Transformation::scale(size(scale, scale))),
+        )
+        .accessibility_id(self.id.to_string())
+        .accessibility_label(label)
+        .when_some(self.focus, |button, focus| button.track_focus(&focus))
+        .on_click(move |_, _, cx| copy(&click_state, text(cx), cx));
 
         tooltips::tooltip(self.id, SharedString::from(label), button).on_hover(
             move |hovered, _, cx| {
@@ -665,15 +657,23 @@ pub(crate) fn settings_section(
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title),
         )
-        .children(rows.into_iter().enumerate().map(|(index, row)| {
-            div()
-                .w_full()
-                .when(index > 0, |this| {
-                    this.border_t_1().border_color(cx.theme().border)
-                })
-                .child(row)
-        }))
+        .children(settings_rows(rows, cx))
         .into_any_element()
+}
+
+/// The same dividers separate rows in titled sections and the untitled provider card.
+pub(crate) fn settings_rows(
+    rows: impl IntoIterator<Item = impl IntoElement>,
+    cx: &App,
+) -> impl Iterator<Item = gpui_kit::Div> {
+    rows.into_iter().enumerate().map(move |(index, row)| {
+        div()
+            .w_full()
+            .when(index > 0, |this| {
+                this.border_t_1().border_color(cx.theme().border)
+            })
+            .child(row)
+    })
 }
 
 /// How much of a text field's `limit` its `bytes` use, as "1.2 / 32 KB". It always

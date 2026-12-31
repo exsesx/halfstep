@@ -3938,10 +3938,21 @@ mod alignment_tests {
             chat.snapshot.as_ref().expect("fixture session").messages[2].id
         });
 
-        window_cx.update(|window, cx| {
-            view.update(cx, |chat, cx| chat.begin_queued_edit(third, window, cx))
-        });
         draw(&mut window_cx);
+        let more = window_cx.debug_bounds("queued-more-0").expect("queue menu");
+        let steer = window_cx.debug_bounds("steer-queued-0").expect("Steer");
+        assert_eq!(more.size, size(px(26.), px(26.)));
+        assert_eq!(steer.size.height, more.size.height);
+        assert!(steer.size.width > more.size.width);
+
+        window_cx.simulate_click(more.center(), gpui_kit::Modifiers::default());
+        draw(&mut window_cx);
+
+        for key in ["down", "enter"] {
+            window_cx.simulate_keystrokes(key);
+            draw(&mut window_cx);
+        }
+
         assert!(window_cx.debug_bounds("queued-edit").is_some());
         assert_eq!(
             view.read_with(&window_cx, |chat, cx| {
