@@ -505,7 +505,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{EXIT_DURATION, WARM_WINDOW, are_neighbors, tooltip};
-    use crate::{icon_button, panel_header};
+    use crate::{icon_button, panel_chrome::panel_header};
     use gpui_kit::component::{h_flex, v_flex};
     use gpui_kit::{
         Bounds, Context, Entity, Pixels, Point, Render, TestAppContext, VisualTestContext, Window,
