@@ -179,12 +179,8 @@ mod tests {
 
     #[test]
     fn notices_are_found_only_inside_a_bundle_that_has_them() {
-        let root = std::env::temp_dir().join(format!(
-            "halfstep-about-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now(),
-        ));
-        let contents = root.join("Halfstep.app/Contents");
+        let root = tempfile::tempdir().expect("bundle directory");
+        let contents = root.path().join("Halfstep.app/Contents");
         let executable = contents.join("MacOS/halfstep");
         std::fs::create_dir_all(contents.join("Resources")).expect("bundle folders");
 
@@ -194,8 +190,6 @@ mod tests {
         std::fs::write(&notices, "notices").expect("notices file");
 
         assert_eq!(bundled_notices(&executable), Some(notices));
-
-        std::fs::remove_dir_all(root).expect("remove the temporary bundle");
     }
 }
 
@@ -204,7 +198,6 @@ mod layout_tests {
     use std::path::PathBuf;
 
     use super::{AboutInfo, about_sections};
-    use crate::appearance::UiMetrics;
     use gpui_kit::component::v_flex;
     use gpui_kit::{
         Context, Render, TestAppContext, VisualTestContext, Window, prelude::*, px, size,
@@ -233,7 +226,6 @@ mod layout_tests {
     }
 
     fn draw(notices: Option<PathBuf>, cx: &mut TestAppContext) -> VisualTestContext {
-        cx.set_global(UiMetrics::default());
         let (window, _) =
             crate::test_support::open_window(cx, Some(size(px(WIDTH), px(600.))), |_, _| {
                 AboutHarness { notices }
@@ -246,7 +238,7 @@ mod layout_tests {
 
     #[gpui::test]
     fn acknowledgements_show_only_with_a_notices_file(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
+        crate::test_support::init(cx);
 
         let mut without = draw(None, cx);
 
@@ -261,7 +253,8 @@ mod layout_tests {
 
     #[gpui::test]
     fn about_rows_keep_to_the_panel(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
+        crate::test_support::init(cx);
+
         let mut cx = draw(Some(PathBuf::from("/nonexistent/NOTICES.md")), cx);
 
         for selector in [

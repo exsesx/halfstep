@@ -296,16 +296,13 @@ fn context_limit_message() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat_view::alignment_tests::fixture;
+    use crate::chat_view::fixtures::fixture;
     use gpui::{TestAppContext, VisualTestContext};
     use gpui_kit::{px, size};
 
     #[gpui::test]
     fn the_context_screen_shows_the_saved_chat_context(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, view) =
             crate::test_support::open_window(cx, Some(size(px(440.), px(800.))), |window, cx| {
                 let mut view = fixture(window, cx);
@@ -376,10 +373,7 @@ mod tests {
 
     #[gpui::test]
     fn reopening_context_keeps_an_edit_that_could_not_be_saved(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, view) = crate::test_support::open_window(cx, None, fixture);
         let mut window_cx = VisualTestContext::from_window(window, cx);
         let long = "x".repeat(MAX_INSTRUCTIONS_BYTES + 1);
@@ -421,10 +415,7 @@ mod tests {
 
     #[gpui::test]
     fn another_conversations_context_keeps_a_refused_edit(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, view) = crate::test_support::open_window(cx, None, fixture);
         let mut window_cx = VisualTestContext::from_window(window, cx);
         let long = "x".repeat(MAX_INSTRUCTIONS_BYTES + 1);
@@ -486,10 +477,7 @@ mod tests {
 
     #[gpui::test]
     fn new_conversation_leaves_a_conversation_with_chat_context(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, view) = crate::test_support::open_window(cx, None, |window, cx| {
             let mut view = fixture(window, cx);
             if let Some(session) = &mut view.snapshot {

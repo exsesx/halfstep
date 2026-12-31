@@ -582,10 +582,7 @@ mod view_tests {
     use halfstep_core::{EngineEvent, MessageStatus, SessionSnapshot};
 
     use super::TICK;
-    use crate::{
-        appearance::UiMetrics,
-        chat_view::{ChatView, alignment_tests::fixture_with},
-    };
+    use crate::chat_view::{ChatView, fixtures::fixture_with};
 
     const RUN: &str = "00000000-0000-0000-0000-000000000004";
 
@@ -619,10 +616,7 @@ mod view_tests {
         cx: &mut TestAppContext,
         height: f32,
     ) -> (VisualTestContext, Entity<ChatView>) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, view) =
             crate::test_support::open_window(cx, Some(size(px(440.), px(height))), |window, cx| {
                 let mut chat = fixture_with(streaming_session(), window, cx);

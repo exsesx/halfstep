@@ -625,7 +625,8 @@ mod tests {
     use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, size};
 
     use super::*;
-    use crate::chat_view::alignment_tests::fixture_with;
+    use crate::chat_view::fixtures::fixture_with;
+    use crate::test_support::init;
 
     fn turns(session: &SessionSnapshot) -> Vec<Turn> {
         super::turns(session, |_, message, limit| preview(message, limit))
@@ -696,13 +697,6 @@ mod tests {
             .collect::<Vec<_>>();
 
         conversation(&messages)
-    }
-
-    fn init(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
     }
 
     fn open(

@@ -12,6 +12,8 @@
 //! transaction held for the turn keeps automatic checkpoints from reusing the log,
 //! so its size counts every page the turn wrote.
 
+pub mod support;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,31 +21,18 @@ use std::time::{Duration, Instant};
 use async_channel::{Receiver, Sender};
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatRequest, ChatStream, EngineEvent,
-    FailureKind, InputMode, ModelSelection, Provider, RequestPurpose, SessionId, StreamEvent,
+    FailureKind, InputMode, ModelSelection, RequestPurpose, SessionId, StreamEvent,
 };
 use rusqlite::Connection;
+use support::{TestDb, model};
 use tokio::runtime::Handle;
 
 const TURN_BYTES: usize = 2 * 1024;
 const REPLY_CHUNKS: usize = 16;
 
-struct TestDb(PathBuf);
-
 impl TestDb {
-    fn new() -> Self {
-        Self(std::env::temp_dir().join(format!("halfstep-perf-{}.sqlite", uuid::Uuid::new_v4())))
-    }
-
     fn wal(&self) -> PathBuf {
         PathBuf::from(format!("{}-wal", self.0.display()))
-    }
-}
-
-impl Drop for TestDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_file(self.wal());
-        let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
     }
 }
 
@@ -79,15 +68,6 @@ impl Backend for TestBackend {
 
     fn context_window(&self, _selection: &ModelSelection) -> Option<usize> {
         Some(usize::MAX)
-    }
-}
-
-fn model() -> ModelSelection {
-    ModelSelection {
-        provider: Provider::OpenAi,
-        model: "fixture-model".to_owned(),
-        account_id: None,
-        display_name: None,
     }
 }
 

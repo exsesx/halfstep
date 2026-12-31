@@ -391,7 +391,7 @@ mod tests {
         assert!(thumbnail(b"not an image", "image/png").is_none());
     }
 
-    struct TempDir(PathBuf);
+    struct Fixtures(tempfile::TempDir);
 
     fn image(intake: Result<Intake, Rejection>) -> Result<ImageIntake, Rejection> {
         match intake? {
@@ -400,32 +400,22 @@ mod tests {
         }
     }
 
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let path =
-                std::env::temp_dir().join(format!("halfstep-intake-{name}-{}", std::process::id()));
-            std::fs::create_dir_all(&path).expect("create temp dir");
-
-            Self(path)
+    impl Fixtures {
+        fn new() -> Self {
+            Self(tempfile::tempdir().expect("attachment directory"))
         }
 
         fn file(&self, name: &str, data: &[u8]) -> PathBuf {
-            let path = self.0.join(name);
+            let path = self.0.path().join(name);
             std::fs::write(&path, data).expect("write fixture");
 
             path
         }
     }
 
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn a_png_file_becomes_a_draft_named_after_the_file() {
-        let dir = TempDir::new("png");
+        let dir = Fixtures::new();
         let path = dir.file("diagram.png", FIXTURE_PNG);
 
         let intake = image(read_file(&path)).expect("accepted");
@@ -437,7 +427,7 @@ mod tests {
 
     #[test]
     fn the_header_decides_the_type_not_the_extension() {
-        let dir = TempDir::new("header");
+        let dir = Fixtures::new();
         let renamed = dir.file("renamed.jpg", FIXTURE_PNG);
         let binary = dir.file("notes.png", b"\0\x01binary, not an image");
 
@@ -462,7 +452,7 @@ mod tests {
 trailer << /Root 1 0 R >>
 %%EOF
 ";
-        let dir = TempDir::new("pdf");
+        let dir = Fixtures::new();
 
         let intake = image(read_file(&dir.file("report.pdf", ONE_PAGE))).expect("a PDF");
 
@@ -474,10 +464,10 @@ trailer << /Root 1 0 R >>
 
     #[test]
     fn rejected_files_are_named_with_the_reason() {
-        let dir = TempDir::new("rejected");
+        let dir = Fixtures::new();
         let mut huge = FIXTURE_PNG.to_vec();
         huge.resize(MAX_IMAGE_BYTES + 1, 0);
-        let folder = dir.0.join("folder");
+        let folder = dir.0.path().join("folder");
         std::fs::create_dir_all(&folder).expect("create folder");
 
         for (path, rejection) in [
@@ -546,7 +536,7 @@ trailer << /Root 1 0 R >>
 
     #[test]
     fn text_files_of_any_format_are_read_as_text() {
-        let dir = TempDir::new("text");
+        let dir = Fixtures::new();
         let files = [
             ("notes.md", "# Notes\n"),
             ("data.json", "{\"a\": 1}"),
@@ -570,7 +560,7 @@ trailer << /Root 1 0 R >>
 
     #[test]
     fn text_drops_its_byte_order_mark_and_refuses_empty_or_oversized_files() {
-        let dir = TempDir::new("text-edges");
+        let dir = Fixtures::new();
         let bom = dir.file("bom.txt", "\u{feff}hello".as_bytes());
         let blank = dir.file("blank.txt", b" \n\n");
         let large = dir.file("large.log", &vec![b'a'; MAX_TEXT_ATTACHMENT_BYTES + 1]);

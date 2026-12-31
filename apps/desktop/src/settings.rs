@@ -387,33 +387,22 @@ mod tests {
         SuggestionModel,
     };
     use halfstep_core::{ModelEffort, ModelSelection, Provider, ReasoningEffort};
-    use std::{
-        fs,
-        sync::atomic::{AtomicU64, Ordering},
-        time::SystemTime,
-    };
+    use std::fs;
 
-    static NEXT_TEST_STORE: AtomicU64 = AtomicU64::new(0);
-
-    fn test_store() -> SettingsStore {
-        let nonce = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("test time is after Unix epoch")
-            .as_nanos();
-        let sequence = NEXT_TEST_STORE.fetch_add(1, Ordering::Relaxed);
-        let process = std::process::id();
-
-        SettingsStore {
-            file: std::sync::Arc::new(crate::files::QueuedFile::new(std::env::temp_dir().join(
-                format!("halfstep-settings-{process}-{nonce}-{sequence}/settings.json"),
-            ))),
+    fn test_store() -> (tempfile::TempDir, SettingsStore) {
+        let directory = tempfile::tempdir().expect("settings directory");
+        let file = crate::files::QueuedFile::new(directory.path().join("settings.json"));
+        let store = SettingsStore {
+            file: std::sync::Arc::new(file),
             writable: true,
-        }
+        };
+
+        (directory, store)
     }
 
     #[test]
     fn missing_settings_use_deliberate_defaults_and_round_trip_changes() {
-        let mut store = test_store();
+        let (_directory, mut store) = test_store();
         let defaults = store.load().expect("missing file uses defaults").settings;
         assert_eq!(defaults.appearance, Appearance::System);
         assert_eq!(defaults.density, Density::Comfortable);
@@ -478,8 +467,6 @@ mod tests {
         store.save(&settings).expect("settings save");
 
         assert_eq!(store.load().expect("settings reload").settings, settings);
-        fs::remove_dir_all(store.file.path().parent().expect("test directory"))
-            .expect("test cleanup");
     }
 
     #[test]
@@ -539,7 +526,7 @@ mod tests {
 
     #[test]
     fn settings_saved_with_the_retired_dock_option_still_load() {
-        let mut store = test_store();
+        let (_directory, mut store) = test_store();
         store.save(&Settings::default()).expect("create settings");
         fs::write(store.file.path(), r#"{"opacity":80,"show_in_dock":false}"#)
             .expect("write legacy settings");
@@ -552,13 +539,11 @@ mod tests {
             loaded.settings.unknown.is_empty(),
             "the retired option is not written back"
         );
-        fs::remove_dir_all(store.file.path().parent().expect("test directory"))
-            .expect("test cleanup");
     }
 
     #[test]
     fn a_save_keeps_settings_from_a_newer_build() {
-        let mut store = test_store();
+        let (_directory, mut store) = test_store();
         store.save(&Settings::default()).expect("create settings");
         fs::write(
             store.file.path(),
@@ -575,13 +560,11 @@ mod tests {
 
         assert_eq!(saved["opacity"], 90);
         assert_eq!(saved["newer_option"], serde_json::json!({"on": true}));
-        fs::remove_dir_all(store.file.path().parent().expect("test directory"))
-            .expect("test cleanup");
     }
 
     #[test]
     fn unreadable_settings_keep_valid_fields_and_a_copy_of_the_original() {
-        let mut store = test_store();
+        let (_directory, mut store) = test_store();
         store.save(&Settings::default()).expect("create settings");
         let original = r#"{"instructions":"Answer briefly.","opacity":40,"appearance":"sepia"}"#;
         fs::write(store.file.path(), original).expect("write partly invalid settings");
@@ -626,13 +609,11 @@ mod tests {
             ..Settings::default()
         };
         assert!(store.save(&invalid).is_err());
-        fs::remove_dir_all(store.file.path().parent().expect("test directory"))
-            .expect("test cleanup");
     }
 
     #[test]
     fn an_unreadable_zero_data_retention_choice_stays_on() {
-        let mut store = test_store();
+        let (_directory, mut store) = test_store();
         store.save(&Settings::default()).expect("create settings");
 
         for (saved, on) in [
@@ -678,8 +659,6 @@ mod tests {
                 "{problem}"
             );
         }
-        fs::remove_dir_all(store.file.path().parent().expect("test directory"))
-            .expect("test cleanup");
     }
 
     #[test]

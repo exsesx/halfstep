@@ -1107,7 +1107,7 @@ fn opacity_after_key(opacity: u8, key: &str) -> Option<u8> {
 
 #[cfg(test)]
 mod advanced_layout_tests {
-    use super::{UiMetrics, compaction_setting};
+    use super::compaction_setting;
     use gpui_kit::component::{button::Button, h_flex, v_flex};
     use gpui_kit::{
         Context, Render, TestAppContext, VisualTestContext, Window, assets, div, prelude::*, px,
@@ -1141,8 +1141,7 @@ mod advanced_layout_tests {
 
     #[gpui::test]
     fn the_compaction_row_shows_the_whole_threshold_control(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        cx.set_global(UiMetrics::default());
+        crate::test_support::init(cx);
         let (window, _) =
             crate::test_support::open_window(cx, Some(size(px(380.), px(600.))), |_, _| {
                 AdvancedHarness
@@ -1277,8 +1276,7 @@ mod screen_sharing_layout_tests {
 
     #[gpui::test]
     fn screen_sharing_switch_stays_inside_the_panel(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        cx.set_global(UiMetrics::default());
+        crate::test_support::init(cx);
         let (window, _) =
             crate::test_support::open_window(cx, Some(size(px(380.), px(600.))), |_, _| {
                 ScreenSharingHarness
@@ -1320,8 +1318,7 @@ mod data_retention_tests {
 
     #[gpui::test]
     fn advanced_offers_openrouter_zero_data_retention(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        cx.set_global(UiMetrics::default());
+        crate::test_support::init(cx);
         let runtime = tokio::runtime::Runtime::new().expect("test runtime");
         let (window, view) =
             crate::test_support::open_window(cx, Some(size(px(440.), px(800.))), |window, cx| {

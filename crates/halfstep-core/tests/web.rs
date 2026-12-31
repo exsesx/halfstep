@@ -1,69 +1,13 @@
 //! Provider-run web steps and citations as a reply streams and after it is saved.
 
-mod support;
+pub mod support;
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
-
-use async_channel::{Receiver, Sender};
 use halfstep_core::{
-    Backend, BackendError, BackendFuture, ChatEngine, ChatRequest, ChatStream, EngineEvent,
-    EngineSettings, FailureKind, InputMode, ModelSelection, Provider, RequestPurpose, RunStatus,
-    SessionSnapshot, StreamEvent, WebAccess, WebActivity, WebSource,
+    ChatEngine, EngineSettings, InputMode, ModelSelection, Provider, RequestPurpose, RunStatus,
+    StreamEvent, WebAccess, WebActivity, WebSource,
 };
+use support::{Attempt, TestDb, backend, next_attempt, wait_for};
 use tokio::runtime::Handle;
-
-struct TestDb(PathBuf);
-
-impl TestDb {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-
-        Self(std::env::temp_dir().join(format!(
-            "halfstep-core-web-{}-{sequence}.sqlite",
-            std::process::id()
-        )))
-    }
-}
-
-impl Drop for TestDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
-    }
-}
-
-struct Attempt {
-    request: ChatRequest,
-    output: Sender<Result<StreamEvent, BackendError>>,
-}
-
-struct TestBackend {
-    requests: Sender<Attempt>,
-}
-
-impl Backend for TestBackend {
-    fn stream(&self, request: ChatRequest) -> BackendFuture<'_> {
-        Box::pin(async move {
-            let (output, receiver) = async_channel::bounded(8);
-            self.requests
-                .send(Attempt { request, output })
-                .await
-                .map_err(|_| {
-                    BackendError::new(FailureKind::Interrupted, "test controller closed")
-                })?;
-            let stream = futures_util::stream::unfold(receiver, |receiver| async move {
-                receiver.recv().await.ok().map(|event| (event, receiver))
-            });
-
-            Ok(Box::pin(stream) as ChatStream)
-        })
-    }
-}
 
 fn model() -> ModelSelection {
     ModelSelection {
@@ -72,23 +16,6 @@ fn model() -> ModelSelection {
         account_id: None,
         display_name: None,
     }
-}
-
-async fn wait_for(
-    events: &Receiver<EngineEvent>,
-    condition: impl Fn(&SessionSnapshot) -> bool,
-) -> SessionSnapshot {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(session) = support::follow(events.recv().await.expect("worker stays open"))
-                && condition(&session)
-            {
-                return session;
-            }
-        }
-    })
-    .await
-    .expect("expected session transition should occur")
 }
 
 async fn send(attempt: &Attempt, event: StreamEvent) {
@@ -102,14 +29,10 @@ async fn send(attempt: &Attempt, event: StreamEvent) {
 #[tokio::test]
 async fn web_steps_show_while_running_and_cited_pages_are_saved_with_the_run() {
     let database = TestDb::new();
-    let (requests, attempts) = async_channel::bounded(8);
-    let engine = ChatEngine::open(
-        &database.0,
-        Arc::new(TestBackend { requests }),
-        &Handle::current(),
-    )
-    .await
-    .expect("open test storage");
+    let (backend, attempts) = backend();
+    let engine = ChatEngine::open(&database.0, backend, &Handle::current())
+        .await
+        .expect("open test storage");
     let events = engine.subscribe().await.expect("subscribe");
     let session = engine
         .create_session("Web fixture".to_owned())
@@ -120,7 +43,7 @@ async fn web_steps_show_while_running_and_cited_pages_are_saved_with_the_run() {
         .submit(session.id, "First".to_owned(), InputMode::Queue, model())
         .await
         .expect("accept without web");
-    let first = attempts.recv().await.expect("first attempt");
+    let first = next_attempt(&attempts).await;
     assert_eq!(first.request.web, WebAccess::Off);
     send(&first, StreamEvent::TextDelta("Plain.".into())).await;
     send(
@@ -146,7 +69,7 @@ async fn web_steps_show_while_running_and_cited_pages_are_saved_with_the_run() {
         .submit(session.id, "Second".to_owned(), InputMode::Queue, model())
         .await
         .expect("accept with web");
-    let attempt = attempts.recv().await.expect("second attempt");
+    let attempt = next_attempt(&attempts).await;
     assert_eq!(attempt.request.web, WebAccess::Search);
     assert_eq!(attempt.request.purpose, RequestPurpose::Reply);
 

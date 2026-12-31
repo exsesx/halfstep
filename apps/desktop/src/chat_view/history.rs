@@ -633,7 +633,7 @@ pub(super) mod tests {
     };
 
     use super::*;
-    use crate::chat_view::alignment_tests::fixture;
+    use crate::chat_view::fixtures::fixture;
 
     fn summary(n: u8, title: &str, updated_at_ms: u64, message_count: usize) -> SessionSummary {
         SessionSummary {
@@ -731,10 +731,7 @@ pub(super) mod tests {
         cx: &mut TestAppContext,
         sessions: Vec<SessionSummary>,
     ) -> (VisualTestContext, Entity<ChatView>) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, view) =
             crate::test_support::open_window(cx, Some(size(px(440.), px(700.))), |window, cx| {
                 let mut chat = fixture(window, cx);

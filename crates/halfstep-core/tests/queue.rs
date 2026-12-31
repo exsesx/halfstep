@@ -1,62 +1,16 @@
 //! Pausing, stopping, holding, and starting the queue across conversations.
 
-mod support;
+pub mod support;
 
-use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 use halfstep_core::{
-    Backend, BackendError, BackendFuture, ChatEngine, ChatError, ChatRequest, ChatStream,
-    EngineConfig, EngineEvent, FailureKind, ImageInput, InputMode, MessageId, ModelSelection,
-    Provider, Role, RunStatus, SessionId, SessionSnapshot, StreamEvent,
+    BackendError, ChatEngine, ChatError, EngineConfig, EngineEvent, FailureKind, ImageInput,
+    InputMode, MessageId, Role, RunStatus, SessionId, SessionSnapshot, StreamEvent,
 };
-use rusqlite::Connection;
+use support::{Attempt, TestDb, backend, model};
 use tokio::runtime::Handle;
-
-struct TestDb(PathBuf);
-
-impl TestDb {
-    fn new() -> Self {
-        Self(std::env::temp_dir().join(format!("halfstep-queue-{}.sqlite", uuid::Uuid::new_v4())))
-    }
-
-    fn connect(&self) -> Connection {
-        Connection::open(&self.0).expect("open fixture database directly")
-    }
-
-    fn journal_kinds(&self, id: SessionId) -> Vec<String> {
-        let connection = self.connect();
-        let mut statement = connection
-            .prepare("SELECT payload FROM events WHERE session_id = ?1 ORDER BY sequence")
-            .expect("prepare journal query");
-
-        statement
-            .query_map([id.to_string()], |row| row.get::<_, String>(0))
-            .expect("query journal")
-            .map(|payload| {
-                let payload: serde_json::Value =
-                    serde_json::from_str(&payload.expect("read payload")).expect("JSON");
-
-                payload["kind"].as_str().expect("event kind").to_owned()
-            })
-            .collect()
-    }
-}
-
-impl Drop for TestDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
-    }
-}
-
-struct Attempt {
-    request: ChatRequest,
-    output: Sender<Result<StreamEvent, BackendError>>,
-}
 
 impl Attempt {
     fn users(&self) -> Vec<&str> {
@@ -105,27 +59,6 @@ impl Attempt {
     }
 }
 
-struct TestBackend {
-    requests: Sender<Attempt>,
-}
-
-impl Backend for TestBackend {
-    fn stream(&self, request: ChatRequest) -> BackendFuture<'_> {
-        Box::pin(async move {
-            let (output, receiver) = async_channel::bounded(8);
-            self.requests
-                .send(Attempt { request, output })
-                .await
-                .map_err(|_| BackendError::new(FailureKind::Interrupted, "test closed"))?;
-            let stream = futures_util::stream::unfold(receiver, |receiver| async move {
-                receiver.recv().await.ok().map(|event| (event, receiver))
-            });
-
-            Ok(Box::pin(stream) as ChatStream)
-        })
-    }
-}
-
 struct Fixture {
     engine: ChatEngine,
     requests: Receiver<Attempt>,
@@ -138,20 +71,15 @@ impl Fixture {
     }
 
     async fn open_with(database: &TestDb, config: EngineConfig) -> Self {
-        let (requests, receiver) = async_channel::bounded(8);
-        let engine = ChatEngine::open_with_config(
-            &database.0,
-            Arc::new(TestBackend { requests }),
-            &Handle::current(),
-            config,
-        )
-        .await
-        .expect("open fixture storage");
+        let (backend, requests) = backend();
+        let engine = ChatEngine::open_with_config(&database.0, backend, &Handle::current(), config)
+            .await
+            .expect("open fixture storage");
         let events = engine.subscribe().await.expect("subscribe");
 
         Self {
             engine,
-            requests: receiver,
+            requests,
             events,
         }
     }
@@ -177,10 +105,7 @@ impl Fixture {
     }
 
     async fn attempt(&self) -> Attempt {
-        tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
-            .await
-            .expect("provider attempt is scheduled")
-            .expect("test backend stays open")
+        support::next_attempt(&self.requests).await
     }
 
     async fn assert_no_attempt(&self, why: &str) {
@@ -207,19 +132,10 @@ impl Fixture {
         session: SessionId,
         condition: impl Fn(&SessionSnapshot) -> bool,
     ) -> SessionSnapshot {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(changed) =
-                    support::follow(self.events.recv().await.expect("worker stays open"))
-                    && changed.id == session
-                    && condition(&changed)
-                {
-                    return changed;
-                }
-            }
+        support::wait_for(&self.events, |changed| {
+            changed.id == session && condition(changed)
         })
         .await
-        .expect("expected transition occurs")
     }
 
     /// Sends `text` and lets its reply finish.
@@ -228,15 +144,6 @@ impl Fixture {
         self.attempt().await.complete("Answer").await;
         self.wait_for(session, |state| state.pending.is_empty())
             .await;
-    }
-}
-
-fn model() -> ModelSelection {
-    ModelSelection {
-        provider: Provider::OpenAi,
-        model: "fixture-model".to_owned(),
-        account_id: None,
-        display_name: None,
     }
 }
 

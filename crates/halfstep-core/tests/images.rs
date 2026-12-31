@@ -1,68 +1,14 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+pub mod support;
 
-mod support;
-
-use async_channel::{Receiver, Sender};
 use base64::Engine as _;
 use halfstep_core::{
-    Backend, BackendError, BackendFuture, ChatEngine, ChatError, ChatRequest, ChatStream,
-    EngineEvent, ImageInput, InputMode, MAX_CONTEXT_IMAGE_BYTES, MAX_IMAGE_BYTES,
+    ChatEngine, ChatError, ImageInput, InputMode, MAX_CONTEXT_IMAGE_BYTES, MAX_IMAGE_BYTES,
     MAX_IMAGE_DIMENSION, MAX_IMAGES_PER_MESSAGE, ModelSelection, PDF_MIME_TYPE, Provider,
     SessionSnapshot, StreamEvent,
 };
 use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
-use rusqlite::Connection;
+use support::{Attempt, TestDb, backend, next_attempt as attempt, wait_for as changed};
 use tokio::runtime::Handle;
-
-struct TestDb(PathBuf);
-
-impl TestDb {
-    fn new() -> Self {
-        Self(std::env::temp_dir().join(format!("halfstep-images-{}.sqlite", uuid::Uuid::new_v4())))
-    }
-
-    fn connect(&self) -> Connection {
-        Connection::open(&self.0).expect("open temporary fixture")
-    }
-}
-
-impl Drop for TestDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
-    }
-}
-
-struct TestBackend(Sender<Attempt>);
-
-struct Attempt {
-    request: ChatRequest,
-    output: Sender<Result<StreamEvent, BackendError>>,
-}
-
-impl Backend for TestBackend {
-    fn stream(&self, request: ChatRequest) -> BackendFuture<'_> {
-        Box::pin(async move {
-            let (output, receiver) = async_channel::bounded(8);
-            self.0
-                .send(Attempt { request, output })
-                .await
-                .expect("test controller exists");
-            let stream = futures_util::stream::unfold(receiver, |receiver| async move {
-                receiver.recv().await.ok().map(|event| (event, receiver))
-            });
-
-            Ok(Box::pin(stream) as ChatStream)
-        })
-    }
-}
-
-fn backend() -> (Arc<dyn Backend>, Receiver<Attempt>) {
-    let (sender, receiver) = async_channel::bounded(8);
-
-    (Arc::new(TestBackend(sender)), receiver)
-}
 
 fn selection() -> ModelSelection {
     ModelSelection {
@@ -90,30 +36,6 @@ fn png(width: u32, height: u32, color: u8) -> ImageInput {
         name: None,
         pages: None,
     }
-}
-
-async fn attempt(requests: &Receiver<Attempt>) -> Attempt {
-    tokio::time::timeout(Duration::from_secs(5), requests.recv())
-        .await
-        .expect("provider request arrives")
-        .expect("test backend remains open")
-}
-
-async fn changed(
-    events: &Receiver<EngineEvent>,
-    matches: impl Fn(&SessionSnapshot) -> bool,
-) -> SessionSnapshot {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(snapshot) = support::follow(events.recv().await.expect("engine open"))
-                && matches(&snapshot)
-            {
-                return snapshot;
-            }
-        }
-    })
-    .await
-    .expect("expected state arrives")
 }
 
 async fn complete(attempt: &Attempt) {

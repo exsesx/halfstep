@@ -361,7 +361,7 @@ impl Drop for AbortOnDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat_view::alignment_tests::fixture_with;
+    use crate::chat_view::fixtures::fixture_with;
     use gpui::{TestAppContext, VisualTestContext};
     use gpui_kit::{px, size};
 
@@ -407,11 +407,9 @@ mod tests {
     }
 
     fn open(cx: &mut TestAppContext) -> (VisualTestContext, gpui_kit::Entity<ChatView>) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-            cx.bind_keys(crate::composer_bindings());
-        });
+        crate::test_support::init(cx);
+        cx.update(|cx| cx.bind_keys(crate::composer_bindings()));
+
         let (window, view) =
             crate::test_support::open_window(cx, Some(size(px(520.), px(900.))), |window, cx| {
                 let mut view = fixture_with(finished_conversation(), window, cx);

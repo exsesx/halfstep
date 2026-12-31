@@ -1,8 +1,10 @@
 //! Schema migration and storage-shape fixtures, built only in temporary databases.
 
+pub mod support;
+
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatError, ChatRequest, FailureKind,
@@ -10,6 +12,7 @@ use halfstep_core::{
 };
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
+use support::TestDb;
 use tokio::runtime::Handle;
 
 /// The exact version 1 schema, kept here because the application no longer creates it.
@@ -201,6 +204,26 @@ async fn version_three_migration_retains_ids_snapshots_and_unprojected_text() {
     engine.shutdown().await.unwrap();
 }
 
+#[test]
+fn a_panicking_test_leaves_no_database_or_sidecars() {
+    let database = TestDb::new();
+    let directory = database.directory().to_owned();
+    let connection = database.connect();
+    connection
+        .execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE fixture (value TEXT);")
+        .expect("start a WAL database");
+    assert!(database.0.with_extension("sqlite-wal").exists());
+
+    let result = std::panic::catch_unwind(move || {
+        let _database = database;
+        panic!("interrupted fixture");
+    });
+
+    assert!(result.is_err());
+    assert!(!directory.exists());
+    drop(connection);
+}
+
 #[tokio::test]
 async fn shutdown_closes_the_database_before_it_returns() {
     let database = TestDb::new();
@@ -236,32 +259,6 @@ async fn shutdown_closes_the_database_before_it_returns() {
 const DONE: &str = "00000000-0000-4000-8000-00000000000a";
 const WAITING: &str = "00000000-0000-4000-8000-00000000000b";
 const CRASHED: &str = "00000000-0000-4000-8000-00000000000c";
-
-struct TestDb(PathBuf);
-
-impl TestDb {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-
-        Self(std::env::temp_dir().join(format!(
-            "halfstep-storage-{}-{sequence}.sqlite",
-            std::process::id()
-        )))
-    }
-
-    fn connect(&self) -> Connection {
-        Connection::open(&self.0).expect("open fixture database directly")
-    }
-}
-
-impl Drop for TestDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
-    }
-}
 
 /// Counts provider attempts; migration and recovery must never start one.
 #[derive(Default)]

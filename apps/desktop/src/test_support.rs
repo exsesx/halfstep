@@ -7,6 +7,15 @@ use gpui_kit::{
 use halfstep_core::SessionSnapshot;
 use serde_json::{Value, json};
 
+use crate::appearance::UiMetrics;
+
+pub(crate) fn init(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(UiMetrics::default());
+    });
+}
+
 /// Mount the same Kit root as the app, using GPUI's synchronous test window
 /// so fixtures can borrow local data and control when pending tasks run.
 pub(crate) fn open_window<V: Render>(

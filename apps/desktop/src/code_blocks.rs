@@ -616,10 +616,7 @@ mod tests {
             language: "rust".to_owned(),
             code: code.to_owned(),
         };
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, harness) =
             crate::test_support::open_window(cx, Some(size(px(400.), px(1400.))), |window, cx| {
                 CodeBlockHarness {
@@ -829,10 +826,7 @@ mod tests {
             language: language.to_owned(),
             code: code.to_owned(),
         };
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, harness) =
             crate::test_support::open_window(cx, Some(size(px(480.), px(1400.))), |window, cx| {
                 let block = cx.new(|cx| {
@@ -1133,10 +1127,7 @@ mod tests {
     fn a_line_of_zeros_is_drawn_along_its_axis(cx: &mut TestAppContext) {
         let source = r#"{"type":"line","data":[{"label":"a","value":0},{"label":"b","value":0},{"label":"c","value":0}]}"#;
         let view = reply_ui::parse("ui", source).expect("a line of zeros is valid");
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, _) =
             crate::test_support::open_window(cx, Some(size(px(440.), px(400.))), |_, _| {
                 BareReplyUi(view)

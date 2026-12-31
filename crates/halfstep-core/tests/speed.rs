@@ -1,69 +1,15 @@
 //! Fast replies and thinking efforts for the models the user chose them for.
 
-mod support;
+pub mod support;
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
-
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 use halfstep_core::{
-    Backend, BackendError, BackendFuture, ChatEngine, ChatRequest, ChatStream, EngineEvent,
-    EngineSettings, FailureKind, InputMode, ModelEffort, ModelSelection, Provider, ReasoningEffort,
-    RunStatus, SessionSnapshot, Speed, StreamEvent, next_message_request,
+    ChatEngine, ChatRequest, EngineEvent, EngineSettings, InputMode, ModelEffort, ModelSelection,
+    Provider, ReasoningEffort, RunStatus, SessionSnapshot, Speed, StreamEvent,
+    next_message_request,
 };
+use support::{Attempt, TestDb, backend, next_attempt, wait_for};
 use tokio::runtime::Handle;
-
-struct TestDb(PathBuf);
-
-impl TestDb {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-
-        Self(std::env::temp_dir().join(format!(
-            "halfstep-core-speed-{}-{sequence}.sqlite",
-            std::process::id()
-        )))
-    }
-}
-
-impl Drop for TestDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
-    }
-}
-
-struct Attempt {
-    request: ChatRequest,
-    output: Sender<Result<StreamEvent, BackendError>>,
-}
-
-struct TestBackend {
-    requests: Sender<Attempt>,
-}
-
-impl Backend for TestBackend {
-    fn stream(&self, request: ChatRequest) -> BackendFuture<'_> {
-        Box::pin(async move {
-            let (output, receiver) = async_channel::bounded(8);
-            self.requests
-                .send(Attempt { request, output })
-                .await
-                .map_err(|_| {
-                    BackendError::new(FailureKind::Interrupted, "test controller closed")
-                })?;
-            let stream = futures_util::stream::unfold(receiver, |receiver| async move {
-                receiver.recv().await.ok().map(|event| (event, receiver))
-            });
-
-            Ok(Box::pin(stream) as ChatStream)
-        })
-    }
-}
 
 fn model(id: &str, account: Option<&str>) -> ModelSelection {
     ModelSelection {
@@ -72,23 +18,6 @@ fn model(id: &str, account: Option<&str>) -> ModelSelection {
         account_id: account.map(str::to_owned),
         display_name: None,
     }
-}
-
-async fn wait_for(
-    events: &Receiver<EngineEvent>,
-    condition: impl Fn(&SessionSnapshot) -> bool,
-) -> SessionSnapshot {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(session) = support::follow(events.recv().await.expect("worker stays open"))
-                && condition(&session)
-            {
-                return session;
-            }
-        }
-    })
-    .await
-    .expect("expected session transition should occur")
 }
 
 /// Sends one input as `selection`, finishes its reply, and returns the speed it ran at.
@@ -118,7 +47,7 @@ async fn reply(
         .submit(session.id, "Hello".to_owned(), InputMode::Queue, selection)
         .await
         .expect("accept input");
-    let attempt = attempts.recv().await.expect("attempt");
+    let attempt = next_attempt(attempts).await;
     let runs = wait_for(events, |snapshot| !snapshot.runs.is_empty())
         .await
         .runs
@@ -144,14 +73,10 @@ async fn reply(
 #[tokio::test]
 async fn replies_run_fast_only_for_the_models_and_account_turned_on() {
     let database = TestDb::new();
-    let (requests, attempts) = async_channel::bounded(8);
-    let engine = ChatEngine::open(
-        &database.0,
-        Arc::new(TestBackend { requests }),
-        &Handle::current(),
-    )
-    .await
-    .expect("open test storage");
+    let (backend, attempts) = backend();
+    let engine = ChatEngine::open(&database.0, backend, &Handle::current())
+        .await
+        .expect("open test storage");
     let events = engine.subscribe().await.expect("subscribe");
     let session = engine
         .create_session("Speed fixture".to_owned())
@@ -202,14 +127,10 @@ async fn replies_run_fast_only_for_the_models_and_account_turned_on() {
 #[tokio::test]
 async fn replies_carry_the_effort_chosen_for_their_model_and_account() {
     let database = TestDb::new();
-    let (requests, attempts) = async_channel::bounded(8);
-    let engine = ChatEngine::open(
-        &database.0,
-        Arc::new(TestBackend { requests }),
-        &Handle::current(),
-    )
-    .await
-    .expect("open test storage");
+    let (backend, attempts) = backend();
+    let engine = ChatEngine::open(&database.0, backend, &Handle::current())
+        .await
+        .expect("open test storage");
     let events = engine.subscribe().await.expect("subscribe");
     let session = engine
         .create_session("Effort fixture".to_owned())
