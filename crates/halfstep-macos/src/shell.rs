@@ -21,16 +21,17 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSSquareStatusItemLength,
-    NSStatusBar, NSStatusItem, NSView, NSWindow, NSWindowButton, NSWindowSharingType,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
-    NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSApplication, NSImage, NSMenu,
+    NSMenuDelegate, NSMenuItem, NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSView,
+    NSWindow, NSWindowButton, NSWindowSharingType, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
 use objc2_foundation::{
     NSAppleEventDescriptor, NSAppleEventManager, NSData, NSDistributedNotificationCenter,
     NSNotification, NSNotificationSuspensionBehavior, NSObject, NSObjectProtocol, NSPoint, NSRect,
     NSSize, NSString, ns_string,
 };
+use objc2_quartz_core::{CAMediaTimingFunction, kCAMediaTimingFunctionEaseOut};
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle};
 
 /// Menu actions are infrequent; this bounds queued clicks while the UI is busy.
@@ -469,22 +470,16 @@ pub fn fade_in_panel(handle: &impl HasWindowHandle, opacity: f64) -> Result<(), 
 
     let window = native_window(handle)?;
     window.setAlphaValue(0.0);
-    let context = objc2::class!(NSAnimationContext);
-    let timing = objc2::class!(CAMediaTimingFunction);
-    // SAFETY: These are NSAnimationContext's documented class and instance
-    // methods with their declared argument and return types; the grouping is
-    // opened and closed on the main thread that owns this window, and the
-    // animator proxy is the window's own and retained by AppKit while in use.
-    unsafe {
-        let _: () = msg_send![context, beginGrouping];
-        let current: *mut AnyObject = msg_send![context, currentContext];
-        let _: () = msg_send![current, setDuration: PANEL_FADE_SECONDS];
-        let curve: *mut AnyObject = msg_send![timing, functionWithName: ns_string!("easeOut")];
-        let _: () = msg_send![current, setTimingFunction: curve];
-        let animator: *mut AnyObject = msg_send![&*window, animator];
-        let _: () = msg_send![animator, setAlphaValue: opacity];
-        let _: () = msg_send![context, endGrouping];
-    }
+
+    // SAFETY: `kCAMediaTimingFunctionEaseOut` is an immutable Core Animation
+    // constant exported for the process lifetime.
+    let curve = CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseOut });
+    NSAnimationContext::beginGrouping();
+    let context = NSAnimationContext::currentContext();
+    context.setDuration(PANEL_FADE_SECONDS);
+    context.setTimingFunction(Some(&curve));
+    window.animator().setAlphaValue(opacity);
+    NSAnimationContext::endGrouping();
 
     Ok(())
 }

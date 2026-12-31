@@ -209,7 +209,7 @@ impl Connections {
     /// Returns an error if the local HTTP client cannot be initialized.
     #[cfg(target_os = "macos")]
     pub fn new() -> Result<Self, ProviderError> {
-        Ok(Self::with_vault(Arc::new(credentials::keychain::Keychain))?)
+        Self::with_vault(Arc::new(credentials::keychain::Keychain)).map_err(BackendError::report)
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -406,16 +406,20 @@ impl Connections {
         Ok(())
     }
 
+    async fn load_credentials_or_report(&self) -> Result<credentials::Credentials, ProviderError> {
+        self.load_credentials().await.map_err(BackendError::report)
+    }
+
     /// Read only Halfstep's protected connection state, without contacting a provider.
     pub async fn status(&self, provider: Provider) -> Result<ConnectionStatus, ProviderError> {
-        let saved = self.load_credentials().await?;
+        let saved = self.load_credentials_or_report().await?;
 
         Ok(status(&saved, provider))
     }
 
     /// Read all local connection metadata once when the user opens Connections.
     pub async fn overview(&self) -> Result<ConnectionOverview, ProviderError> {
-        let saved = self.load_credentials().await?;
+        let saved = self.load_credentials_or_report().await?;
 
         Ok(ConnectionOverview {
             statuses: Provider::ALL.map(|provider| (provider, status(&saved, provider))),
@@ -435,14 +439,15 @@ impl Connections {
         provider: Provider,
         key: String,
     ) -> Result<ConnectionStatus, ProviderError> {
-        let name = api_key_name(provider)?;
+        let name = api_key_name(provider).map_err(BackendError::report)?;
         let key = key.trim();
+
         if key.is_empty() || reqwest::header::HeaderValue::from_str(key).is_err() {
             return Err(failure(
                 FailureKind::Configuration,
                 "Enter a nonempty API key without line breaks.",
             )
-            .into());
+            .report());
         }
 
         let key = key.to_owned();
@@ -456,7 +461,7 @@ impl Connections {
             Ok(ConnectionStatus::ApiKeySaved)
         })
         .await
-        .map_err(ProviderError::from)
+        .map_err(BackendError::report)
     }
 
     /// Remove the selected credential; ChatGPT also attempts renewable-session revocation.
@@ -476,12 +481,12 @@ impl Connections {
             connections.save_credentials_locked(saved).await
         })
         .await
-        .map_err(ProviderError::from)
+        .map_err(BackendError::report)
     }
 
     /// List saved ChatGPT registrations without network access.
     pub async fn accounts(&self) -> Result<Vec<SavedAccount>, ProviderError> {
-        let saved = self.load_credentials().await?;
+        let saved = self.load_credentials_or_report().await?;
 
         Ok(saved
             .accounts
@@ -492,7 +497,7 @@ impl Connections {
 
     /// Whether the first successful ChatGPT plan sign-in still needs its usage explanation.
     pub async fn needs_plan_notice(&self) -> Result<bool, ProviderError> {
-        let saved = self.load_credentials().await?;
+        let saved = self.load_credentials_or_report().await?;
 
         Ok(!saved.plan_notice_acknowledged && status(&saved, Provider::ChatGpt).is_connected())
     }
@@ -508,7 +513,7 @@ impl Connections {
             connections.save_credentials_locked(saved).await
         })
         .await
-        .map_err(ProviderError::from)
+        .map_err(BackendError::report)
     }
 
     /// Select a saved registration; model discovery remains an explicit separate action.
@@ -531,32 +536,33 @@ impl Connections {
             Ok(selected)
         })
         .await
-        .map_err(ProviderError::from)
+        .map_err(BackendError::report)
     }
 
     /// Start user-requested sign-in for the selected account, or register the first account.
     ///
     /// Open the returned URL in the system browser, then await `PendingLogin::finish`.
     pub async fn begin_chatgpt_login(&self) -> Result<oauth::PendingLogin, ProviderError> {
-        Ok(oauth::begin(self, oauth::LoginChoice::Selected)
+        oauth::begin(self, oauth::LoginChoice::Selected)
             .await
-            .map_err(|error| error.during(Operation::SignIn))?)
+            .map_err(|error| error.during(Operation::SignIn).report())
     }
 
     /// Start a separate account/workspace registration without replacing the active account.
     pub async fn begin_add_chatgpt_account(&self) -> Result<oauth::PendingLogin, ProviderError> {
-        Ok(oauth::begin(self, oauth::LoginChoice::New)
+        oauth::begin(self, oauth::LoginChoice::New)
             .await
-            .map_err(|error| error.during(Operation::SignIn))?)
+            .map_err(|error| error.during(Operation::SignIn).report())
     }
 
     /// Fetch a live catalog only in response to an explicit connect or model-selection action.
     pub async fn models(&self, provider: Provider) -> Result<Vec<AvailableModel>, ProviderError> {
         let account_id = if provider == Provider::ChatGpt {
-            self.load_credentials().await?.active_client_id
+            self.load_credentials_or_report().await?.active_client_id
         } else {
             None
         };
+
         let models = if provider == Provider::ChatGpt {
             oauth::models(self, account_id.as_deref()).await
         } else {
@@ -565,7 +571,7 @@ impl Connections {
                 Err(error) => Err(error),
             }
         }
-        .map_err(|error| error.during(Operation::ModelCatalog))?;
+        .map_err(|error| error.during(Operation::ModelCatalog).report())?;
         self.restore_catalog(provider, account_id, models.clone());
 
         Ok(models)
@@ -1388,10 +1394,7 @@ mod tests {
         );
         // A parallel test can initialize the shared callsite without a subscriber.
         std::thread::spawn(|| {
-            let _ = ProviderError::from(BackendError::new(
-                FailureKind::Other,
-                "unsubscribed-test-marker",
-            ));
+            let _ = BackendError::new(FailureKind::Other, "unsubscribed-test-marker").report();
         })
         .join()
         .expect("unsubscribed fixture thread");

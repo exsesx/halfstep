@@ -511,16 +511,16 @@ fn settings_window_frame(anchor: &Cell<Option<i64>>) -> Option<NSRect> {
     // CFDictionary values, which are toll-free bridged to NSDictionary.
     let windows: &NSArray<NSDictionary<NSString, AnyObject>> =
         unsafe { &*(&*windows as *const _ as *const NSArray<NSDictionary<NSString, AnyObject>>) };
-    // SAFETY: These Core Graphics keys are immutable CFStrings for the process lifetime,
-    // toll-free bridged to NSString.
-    let (owner_key, layer_key, bounds_key, number_key) = unsafe {
-        (
-            bridged(kCGWindowOwnerPID),
-            bridged(kCGWindowLayer),
-            bridged(kCGWindowBounds),
-            bridged(kCGWindowNumber),
-        )
-    };
+    // SAFETY: Core Graphics exports these immutable CFStrings for the process lifetime.
+    let [owner_key, layer_key, bounds_key, number_key]: [&NSString; 4] = unsafe {
+        [
+            kCGWindowOwnerPID,
+            kCGWindowLayer,
+            kCGWindowBounds,
+            kCGWindowNumber,
+        ]
+    }
+    .map(AsRef::as_ref);
     let primary_height = NSScreen::screens(main_thread)
         .firstObject()
         .map(|screen| screen.frame().size.height)?;
@@ -586,14 +586,6 @@ fn appkit_rect(x: f64, y: f64, width: f64, height: f64, primary_height: f64) -> 
         NSPoint::new(x, primary_height - y - height),
         NSSize::new(width, height),
     )
-}
-
-/// # Safety
-///
-/// `key` must be a live CFString, which is toll-free bridged to NSString.
-unsafe fn bridged<T>(key: &T) -> &NSString {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { &*(key as *const T as *const NSString) }
 }
 
 fn number(

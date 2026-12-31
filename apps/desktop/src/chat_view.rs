@@ -2342,16 +2342,51 @@ impl ChatView {
         let metrics = UiMetrics::read(cx);
         let id = target.id;
 
-        v_flex().flex_1().justify_center().px(metrics.spacing(24.)).gap(metrics.spacing(12.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Delete “{}”?", cut(&target.title, 34))))
-            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Deletes the saved conversation, messages, and chat context. This cannot be undone."))
-            .child(h_flex().gap(metrics.spacing(8.))
-                .child(Button::new("cancel-delete").outline().with_size(metrics.control_size()).label("Cancel").disabled(self.busy)
-                    .track_focus(&self.history.cancel_delete)
-                    .on_click(cx.listener(|this, _, window, cx| this.return_to_history(window, cx))))
-                .child(Button::new("confirm-delete").danger().with_size(metrics.control_size()).label("Delete conversation").disabled(self.busy)
-                    .track_focus(&self.history.confirm_delete)
-                    .on_click(cx.listener(move |this, _, window, cx| this.delete_conversation(id, window, cx)))))
+        v_flex()
+            .flex_1()
+            .justify_center()
+            .px(metrics.spacing(24.))
+            .gap(metrics.spacing(12.))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("Delete “{}”?", cut(&target.title, 34))),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "Deletes the saved conversation, messages, and chat context. \
+                        This cannot be undone.",
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap(metrics.spacing(8.))
+                    .child(
+                        Button::new("cancel-delete")
+                            .outline()
+                            .with_size(metrics.control_size())
+                            .label("Cancel")
+                            .disabled(self.busy)
+                            .track_focus(&self.history.cancel_delete)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.return_to_history(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("confirm-delete")
+                            .danger()
+                            .with_size(metrics.control_size())
+                            .label("Delete conversation")
+                            .disabled(self.busy)
+                            .track_focus(&self.history.confirm_delete)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.delete_conversation(id, window, cx);
+                            })),
+                    ),
+            )
             .into_any_element()
     }
 
