@@ -73,6 +73,7 @@
 //! a screen, so the permission flow and exclusion are checked by hand in the packaged
 //! app.
 
+#[cfg(target_os = "macos")]
 mod capture;
 
 #[cfg(target_os = "macos")]
@@ -108,12 +109,11 @@ mod shell;
 #[cfg(target_os = "macos")]
 mod system;
 
-pub use capture::{
-    CaptureError, CaptureMetadata, CapturedImage, capture_display, display_under_pointer,
-};
+#[cfg(target_os = "macos")]
+pub use capture::{CaptureError, CaptureMetadata, CapturedImage};
 
 #[cfg(target_os = "macos")]
-pub use screen_capture::display_of_window;
+pub use screen_capture::{capture_display, display_of_window, display_under_pointer};
 
 #[cfg(target_os = "macos")]
 pub use clock::{LocalTime, local_time, uses_24_hour_clock};
@@ -141,7 +141,7 @@ pub use pdf::{PdfError, PdfPageImage, pdf_page_count, pdf_page_image};
 #[cfg(target_os = "macos")]
 pub use permission_guide::{
     GuideEvent, PermissionGuide, PermissionGuideError, declares_speech_recognition_use,
-    open_screen_recording_settings, open_speech_recognition_settings, reset_screen_recording_grant,
+    open_speech_recognition_settings, reset_screen_recording_grant,
 };
 
 #[cfg(target_os = "macos")]

@@ -11,7 +11,10 @@ use halfstep_core::{
 };
 use tokio::runtime::Handle;
 
-use support::{Attempt, TestDb, backend, complete, model, next_attempt, wait_for};
+use support::{
+    Attempt, TestDb, backend, complete, legacy_pin, model, next_attempt, seed_legacy_state,
+    wait_for,
+};
 
 async fn assert_stream_dropped(attempt: &Attempt) {
     tokio::time::timeout(Duration::from_secs(5), attempt.output.closed())
@@ -300,7 +303,7 @@ async fn stop_pauses_the_queue_and_steering_goes_ahead_of_it() {
 async fn actual_role_history_pins_and_new_sessions_stay_isolated() {
     let database = TestDb::new();
     let (backend, requests) = backend();
-    let engine = ChatEngine::open(&database.0, backend, &Handle::current())
+    let engine = ChatEngine::open(&database.0, backend.clone(), &Handle::current())
         .await
         .expect("open");
     let events = engine.subscribe().await.expect("subscribe");
@@ -320,14 +323,16 @@ async fn actual_role_history_pins_and_new_sessions_stay_isolated() {
     let first = next_attempt(&requests).await;
     complete(&first, "First: tea\nSecond: coffee").await;
     wait_for(&events, |session| session.pending.is_empty()).await;
-    engine
-        .pin(
-            session.id,
-            input.message_id,
-            "Private goal: choose tea".to_owned(),
-        )
+    seed_legacy_state(
+        &database,
+        engine,
+        session.id,
+        vec![legacy_pin(input.message_id, "Private goal: choose tea")],
+    )
+    .await;
+    let engine = ChatEngine::open(&database.0, backend, &Handle::current())
         .await
-        .expect("pin");
+        .expect("reopen");
     engine
         .submit(
             session.id,
@@ -505,7 +510,7 @@ async fn context_budget_blocks_without_silently_discarding_accepted_history() {
 async fn export_and_delete_cover_history_working_state_and_journal() {
     let database = TestDb::new();
     let (backend, requests) = backend();
-    let engine = ChatEngine::open(&database.0, backend, &Handle::current())
+    let engine = ChatEngine::open(&database.0, backend.clone(), &Handle::current())
         .await
         .expect("open");
     let events = engine.subscribe().await.expect("subscribe");
@@ -525,10 +530,16 @@ async fn export_and_delete_cover_history_working_state_and_journal() {
     let attempt = next_attempt(&requests).await;
     complete(&attempt, "Retained answer").await;
     wait_for(&events, |session| session.pending.is_empty()).await;
-    engine
-        .pin(session.id, input.message_id, "Protected fact".to_owned())
+    seed_legacy_state(
+        &database,
+        engine,
+        session.id,
+        vec![legacy_pin(input.message_id, "Protected fact")],
+    )
+    .await;
+    let engine = ChatEngine::open(&database.0, backend, &Handle::current())
         .await
-        .expect("pin");
+        .expect("reopen");
     let exported: serde_json::Value =
         serde_json::from_str(&engine.export_session(session.id).await.expect("export"))
             .expect("valid JSON");
@@ -924,18 +935,15 @@ async fn context_blocked_input_can_be_removed_from_the_queue_before_it_runs() {
 async fn withdrawing_every_queued_input_leaves_none_of_their_text_in_the_export() {
     let database = TestDb::new();
     let (backend, requests) = backend();
-    let engine = ChatEngine::open_with_config(
-        &database.0,
-        backend,
-        &Handle::current(),
-        EngineConfig {
-            context_budget_bytes: Some(256),
-            response_limit_bytes: 1024,
-            ..EngineConfig::default()
-        },
-    )
-    .await
-    .expect("open");
+    let config = EngineConfig {
+        context_budget_bytes: Some(256),
+        response_limit_bytes: 1024,
+        ..EngineConfig::default()
+    };
+    let engine =
+        ChatEngine::open_with_config(&database.0, backend.clone(), &Handle::current(), config)
+            .await
+            .expect("open");
     let events = engine.subscribe().await.expect("subscribe");
     let session = engine
         .create_session("New conversation".to_owned())
@@ -956,14 +964,18 @@ async fn withdrawing_every_queued_input_leaves_none_of_their_text_in_the_export(
         )
         .await
         .expect("queue behind the blocked input");
-    engine
-        .pin(
-            session.id,
-            waiting.message_id,
-            "pinned-secret-draft".to_owned(),
-        )
+    seed_legacy_state(
+        &database,
+        engine,
+        session.id,
+        vec![legacy_pin(waiting.message_id, "pinned-secret-draft")],
+    )
+    .await;
+    let engine = ChatEngine::open_with_config(&database.0, backend, &Handle::current(), config)
         .await
-        .expect("pin the waiting input");
+        .expect("reopen");
+    let legacy = engine.session(session.id).await.unwrap();
+    assert_eq!(legacy.working_state[0].content, "pinned-secret-draft");
     let titled = engine
         .remove_queued(session.id, blocked.message_id)
         .await
@@ -985,6 +997,20 @@ async fn withdrawing_every_queued_input_leaves_none_of_their_text_in_the_export(
     assert!(!exported.contains("secret-draft"), "{exported}");
     assert!(!exported.contains("xxxxxxxxxx"), "{exported}");
     engine.shutdown().await.expect("shutdown");
+
+    let connection = rusqlite::Connection::open(&database.0).unwrap();
+    let stored_pin: String = connection
+        .query_row(
+            "SELECT json_extract(payload, '$.record.content') FROM events
+             WHERE session_id = ?1 AND json_extract(payload, '$.kind') = 'pinned'",
+            [session.id.to_string()],
+            |row| row.get(0),
+        )
+        .expect("retained pin record");
+    assert!(
+        stored_pin.is_empty(),
+        "withdrawal must redact the stored pin"
+    );
 }
 
 #[tokio::test]
@@ -1562,7 +1588,7 @@ async fn failures_keep_their_category_and_mention_partial_output_only_when_prese
 }
 
 #[tokio::test]
-async fn pin_updates_and_unpin_removes_legacy_duplicates_while_retired_corrections_load_unsent() {
+async fn unpin_removes_legacy_duplicates_while_retired_corrections_load_unsent() {
     let database = TestDb::new();
     let (backend, requests) = backend();
     let engine = ChatEngine::open(&database.0, backend.clone(), &Handle::current())
@@ -1594,36 +1620,7 @@ async fn pin_updates_and_unpin_removes_legacy_duplicates_while_retired_correctio
         content: "Keep the original correction".into(),
     };
 
-    let pinned = engine
-        .pin(session.id, source.message_id, "Initial pin summary".into())
-        .await
-        .expect("pin");
-    let repeated = engine
-        .pin(session.id, source.message_id, "Initial pin summary".into())
-        .await
-        .expect("repeat pin");
-    let updated = engine
-        .pin(session.id, source.message_id, "Revised pin summary".into())
-        .await
-        .expect("update pin");
-
-    assert_eq!(
-        pinned, repeated,
-        "repeating a pin must not duplicate working state"
-    );
-    assert_eq!(updated.working_state.len(), 1);
-    assert_eq!(updated.working_state[0].content, "Revised pin summary");
-    assert_eq!(updated.messages, completed.messages);
-
-    let with_other_pin = engine
-        .pin(
-            session.id,
-            completed.messages[1].id,
-            "Other source fact".into(),
-        )
-        .await
-        .expect("pin a different source");
-    let other_pin = with_other_pin.working_state[1].clone();
+    let other_pin = legacy_pin(completed.messages[1].id, "Other source fact");
 
     engine
         .submit(
@@ -1640,33 +1637,23 @@ async fn pin_updates_and_unpin_removes_legacy_duplicates_while_retired_correctio
         .session(session.id)
         .await
         .expect("capture retained history");
-    engine
-        .shutdown()
-        .await
-        .expect("close before legacy fixture edit");
-
-    {
-        let connection = rusqlite::Connection::open(&database.0).expect("open fixture only");
-        let mut legacy = before.clone();
-        // A retired Correction record shares its source with the pin, as old builds wrote it.
-        legacy.working_state.insert(0, correction.clone());
-        let mut duplicate = legacy.working_state[1].clone();
-        duplicate.content = "Legacy duplicate pin summary".into();
-        legacy.working_state.extend([duplicate.clone(), duplicate]);
-        connection
-            .execute(
-                "UPDATE snapshots SET snapshot = ?2 WHERE session_id = ?1",
-                rusqlite::params![
-                    session.id.to_string(),
-                    serde_json::to_string(&legacy).expect("fixture JSON")
-                ],
-            )
-            .expect("seed legacy duplicate pins");
-    }
+    let duplicate = legacy_pin(source.message_id, "Legacy duplicate pin summary");
+    let records = vec![
+        correction.clone(),
+        legacy_pin(source.message_id, "Revised pin summary"),
+        other_pin.clone(),
+        duplicate.clone(),
+        duplicate,
+    ];
+    seed_legacy_state(&database, engine, session.id, records.clone()).await;
 
     let reopened = ChatEngine::open(&database.0, backend.clone(), &Handle::current())
         .await
         .expect("reopen legacy pins");
+    assert_eq!(
+        reopened.session(session.id).await.unwrap().working_state,
+        records
+    );
     let unpinned = reopened
         .unpin(session.id, source.message_id)
         .await
@@ -1700,8 +1687,8 @@ async fn pin_updates_and_unpin_removes_legacy_duplicates_while_retired_correctio
             .iter()
             .filter(|event| event["kind"] == "pinned")
             .count(),
-        3,
-        "identical repeated pins do not journal another mutation"
+        4,
+        "unpin preserves the four historical pin entries"
     );
     let source_id = source.message_id.to_string();
     for event in journal.iter().filter(|event| event["kind"] == "pinned") {
@@ -1814,15 +1801,36 @@ async fn unpin_during_streaming_absorbs_partial_output_without_replaying_it_twic
         )
         .await
         .expect("submit");
-    let attempt = next_attempt(&requests).await;
-    engine
-        .pin(
-            session.id,
-            source.message_id,
-            "Temporary protected fact".into(),
-        )
+    complete(&next_attempt(&requests).await, "Original answer").await;
+    wait_for(&events, |session| {
+        !session.runs.is_empty() && session.pending.is_empty()
+    })
+    .await;
+    seed_legacy_state(
+        &database,
+        engine,
+        session.id,
+        vec![legacy_pin(source.message_id, "Temporary protected fact")],
+    )
+    .await;
+
+    let engine = ChatEngine::open(&database.0, backend.clone(), &Handle::current())
         .await
-        .expect("pin while streaming");
+        .expect("reopen");
+    let events = engine.subscribe().await.expect("subscribe");
+    engine
+        .submit(session.id, "Follow-up".into(), InputMode::Queue, model())
+        .await
+        .expect("start a new reply");
+    let attempt = next_attempt(&requests).await;
+    assert!(
+        attempt
+            .request
+            .messages
+            .iter()
+            .any(|message| message.role == Role::System
+                && message.content.contains("Temporary protected fact"))
+    );
     stream_text(&attempt, &events, "A", "A").await;
     engine
         .export_session(session.id)
@@ -1837,7 +1845,7 @@ async fn unpin_during_streaming_absorbs_partial_output_without_replaying_it_twic
 
     assert!(unpinned.working_state.is_empty());
     assert_eq!(
-        unpinned.runs[0].status,
+        unpinned.runs[1].status,
         RunStatus::Running,
         "unpin must not interrupt the active run"
     );
@@ -1874,8 +1882,9 @@ async fn unpin_during_streaming_absorbs_partial_output_without_replaying_it_twic
     assert!(recovered.working_state.is_empty());
     assert_eq!(recovered.messages[0].id, source.message_id);
     assert_eq!(recovered.messages[0].content, "Retained original request");
-    assert_eq!(recovered.messages[1].content, "AB");
-    assert_eq!(recovered.runs[0].status, RunStatus::Interrupted);
+    assert_eq!(recovered.messages[1].content, "Original answer");
+    assert_eq!(recovered.messages[3].content, "AB");
+    assert_eq!(recovered.runs[1].status, RunStatus::Interrupted);
     assert!(requests.try_recv().is_err());
     reopened.shutdown().await.expect("shutdown");
 }

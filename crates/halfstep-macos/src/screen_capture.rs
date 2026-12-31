@@ -25,7 +25,26 @@ const JPEG_QUALITY: f64 = 0.85;
 
 type CaptureResult = Result<CapturedImage, CaptureError>;
 
-pub(crate) async fn capture_display(display_id: u32) -> CaptureResult {
+/// Captures the display with this Core Graphics identifier once after an explicit
+/// user action and returns an owned JPEG.
+///
+/// Polling this future may trigger the macOS Screen Recording consent dialog. Call it
+/// only from a user-requested capture action. All windows owned by this process are
+/// excluded. The native completion handler resizes and encodes the image in memory
+/// before returning owned bytes. The maximum edge is 2576 pixels, JPEG quality is
+/// 0.85, and output larger than 5 MiB is rejected. This function does not save or
+/// upload the image, and no capture stream is started.
+///
+/// Requires macOS 15 or later. The caller supplies its executor; this function does
+/// not create threads or a Tokio runtime. Dropping an already-polled future discards
+/// its result but does not cancel the native request already submitted to macOS.
+///
+/// # Errors
+///
+/// Returns a typed error for denied permission, unavailable display or application,
+/// missing native output, failed encoding, oversized output or other ScreenCaptureKit
+/// failures. [`CaptureError::DisplayUnavailable`] means the display is not connected.
+pub async fn capture_display(display_id: u32) -> Result<CapturedImage, CaptureError> {
     let (sender, receiver) = async_channel::bounded(1);
     start_capture(display_id, sender);
 
@@ -35,10 +54,13 @@ pub(crate) async fn capture_display(display_id: u32) -> CaptureResult {
         .map_err(|_| CaptureError::CompletionDropped)?
 }
 
-/// The display under the mouse pointer, or the main display when that cannot be read.
+/// The Core Graphics identifier of the display under the mouse pointer.
 ///
-/// `NSScreen` is main-thread only; other threads always get the main display.
-pub(crate) fn display_under_pointer() -> u32 {
+/// Falls back to the main display when called off the main thread or when no
+/// screen contains the pointer. Reads only the pointer location and screen frames;
+/// it needs no permission and captures nothing.
+#[must_use]
+pub fn display_under_pointer() -> u32 {
     let Some(main_thread) = MainThreadMarker::new() else {
         return graphics::CGMainDisplayID();
     };
@@ -181,7 +203,7 @@ fn capture_content(
             // SAFETY: ScreenCaptureKit owns these nullable objects throughout this
             // callback. Encoding finishes synchronously before its owned bytes leave it.
             let (image, error) = unsafe { (image.as_ref(), error.as_ref()) };
-            let result = capture_result(image, error, display_id);
+            let result = capture_result(image, error);
             let _ = sender.try_send(result);
         });
     });
@@ -199,11 +221,7 @@ fn capture_content(
     Ok(())
 }
 
-fn capture_result(
-    image: Option<&CGImage>,
-    error: Option<&NSError>,
-    display_id: u32,
-) -> CaptureResult {
+fn capture_result(image: Option<&CGImage>, error: Option<&NSError>) -> CaptureResult {
     if let Some(error) = error {
         return Err(native_error(error));
     }
@@ -228,11 +246,7 @@ fn capture_result(
     };
 
     Ok(CapturedImage {
-        metadata: CaptureMetadata {
-            width,
-            height,
-            display_id,
-        },
+        metadata: CaptureMetadata { width, height },
         jpeg,
     })
 }
@@ -359,7 +373,7 @@ mod tests {
     fn encoded_capture_is_a_decodable_bounded_jpeg_with_preserved_image_content() {
         let original = synthetic_image(4096, 1024);
 
-        let captured = capture_result(Some(&original), None, 7).expect("encoded capture");
+        let captured = capture_result(Some(&original), None).expect("encoded capture");
         let data = CFData::from_bytes(&captured.jpeg);
         // SAFETY: The input is immutable owned data and no options are supplied.
         let source = unsafe { CGImageSource::with_data(&data, None) }.expect("JPEG source");
@@ -377,7 +391,6 @@ mod tests {
         assert_eq!(CGImage::height(Some(&decoded)), 644);
         assert_eq!(captured.metadata.width, 2576);
         assert_eq!(captured.metadata.height, 644);
-        assert_eq!(captured.metadata.display_id, 7);
         assert!(captured.jpeg.len() <= MAX_JPEG_BYTES);
         assert!(captured.jpeg.starts_with(&[0xff, 0xd8, 0xff]));
 
@@ -409,7 +422,7 @@ mod tests {
         );
 
         let original = synthetic_image(64, 32);
-        let captured = capture_result(Some(&original), None, 7).expect("small capture");
+        let captured = capture_result(Some(&original), None).expect("small capture");
 
         assert_eq!(
             (captured.metadata.width, captured.metadata.height),
@@ -446,7 +459,7 @@ mod tests {
         };
 
         assert_eq!(
-            capture_result(None, Some(&denied), 1),
+            capture_result(None, Some(&denied)),
             Err(CaptureError::PermissionDenied)
         );
 
@@ -456,13 +469,13 @@ mod tests {
             NSError::errorWithDomain_code_userInfo(&domain, SCStreamErrorCode::UserDeclined.0, None)
         };
 
-        let result = capture_result(None, Some(&error), 1);
+        let result = capture_result(None, Some(&error));
 
         assert!(
             matches!(result, Err(CaptureError::Native { domain, code: -3801, .. }) if domain == "test.other-domain")
         );
         assert_eq!(
-            capture_result(None, None, 1),
+            capture_result(None, None),
             Err(CaptureError::MissingContent)
         );
     }

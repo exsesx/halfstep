@@ -53,12 +53,7 @@ async fn reply(
         .runs
         .len();
 
-    for event in [
-        StreamEvent::TextDelta("Hi.".into()),
-        StreamEvent::Completed {
-            finish_reason: None,
-        },
-    ] {
+    for event in [StreamEvent::TextDelta("Hi.".into()), StreamEvent::Completed] {
         attempt.output.send(Ok(event)).await.expect("stream open");
     }
     let finished = wait_for(events, |snapshot| {

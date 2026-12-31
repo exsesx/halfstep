@@ -216,47 +216,6 @@ pub struct Diagnostic {
     pub json: Option<JsonFailure>,
 }
 
-impl fmt::Display for Diagnostic {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut separator = "";
-        let mut field = |formatter: &mut fmt::Formatter<'_>, value: fmt::Arguments<'_>| {
-            let result = write!(formatter, "{separator}{value}");
-            separator = " ";
-
-            result
-        };
-
-        if let Some(operation) = self.operation {
-            field(formatter, format_args!("operation={operation:?}"))?;
-        }
-
-        if let Some(status) = self.http_status {
-            field(formatter, format_args!("http_status={status}"))?;
-        }
-
-        if let Some(code) = self.provider_code {
-            field(formatter, format_args!("provider_code={code:?}"))?;
-        }
-
-        if let Some(status) = self.os_status {
-            field(formatter, format_args!("os_status={status}"))?;
-        }
-
-        if let Some(transport) = self.transport {
-            field(formatter, format_args!("transport={transport:?}"))?;
-        }
-
-        if let Some(json) = self.json {
-            field(
-                formatter,
-                format_args!("json={:?}@{}:{}", json.category, json.line, json.column),
-            )?;
-        }
-
-        Ok(())
-    }
-}
-
 /// A presentable, categorized failure from a [`Backend`](crate::Backend).
 ///
 /// The message is Halfstep's own wording, never provider or transport text.
@@ -365,7 +324,6 @@ impl From<BackendError> for ProviderError {
 
         Self {
             message: error.message,
-            retryable: error.retryable,
         }
     }
 }
@@ -582,11 +540,14 @@ pub(crate) mod tests {
             .with_os_status(-25293);
 
         assert_eq!(
-            error.diagnostic().to_string(),
-            "operation=Keychain os_status=-25293",
+            serde_json::to_value(error.diagnostic()).unwrap(),
+            serde_json::json!({"operation": "Keychain", "os_status": -25293}),
             "the first operation is kept and absent fields are left out"
         );
-        assert_eq!(Diagnostic::default().to_string(), "");
+        assert_eq!(
+            serde_json::to_value(Diagnostic::default()).unwrap(),
+            serde_json::json!({})
+        );
     }
 
     #[test]
@@ -597,7 +558,12 @@ pub(crate) mod tests {
         );
         let error = BackendError::new(FailureKind::UsageLimit, "Limit reached.")
             .with_provider_code("contains sk-secret-echo");
-        assert!(!format!("{error:?} {error} {}", error.diagnostic()).contains("secret"));
+        assert!(!format!("{error:?} {error}").contains("secret"));
+        assert!(
+            !serde_json::to_string(error.diagnostic())
+                .unwrap()
+                .contains("secret")
+        );
 
         let future: Failure = serde_json::from_str(
             r#"{"kind":"QuotaSomething","retryable":true,"diagnostic":{"operation":"Teleport","transport":"Pigeon","provider_code":"new_code"}}"#,

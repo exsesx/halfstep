@@ -20,7 +20,7 @@ use crate::{
     MAX_INSTRUCTIONS_BYTES, Message, MessageId, MessageStatus, ModelEffort, ModelSelection,
     Operation, PendingInput, ProviderError, ReasoningEffort, RequestPurpose, Role, Run, RunId,
     RunStatus, SessionId, SessionSnapshot, SessionSummary, Speed, StreamEvent, WebAccess,
-    WebActivity, WebSource, WorkingState, WorkingStateKind, context_budget_bytes,
+    WebActivity, WebSource, WorkingStateKind, context_budget_bytes,
 };
 
 /// Bounds commands and provider deltas without blocking the UI thread.
@@ -48,7 +48,6 @@ enum Command {
     },
     Stop(SessionId, Reply<SessionSnapshot>),
     Resume(SessionId, Option<ModelSelection>, Reply<SessionSnapshot>),
-    Pin(SessionId, MessageId, String, Reply<SessionSnapshot>),
     Unpin(SessionId, MessageId, Reply<SessionSnapshot>),
     SetChatContext(SessionId, Option<String>, Reply<SessionSnapshot>),
     RemoveQueued(SessionId, MessageId, Reply<SessionSnapshot>),
@@ -318,21 +317,7 @@ impl ChatEngine {
             .await
     }
 
-    /// Adds or updates one pin per source, collapsing any legacy duplicate pins.
-    ///
-    /// # Errors
-    /// Returns validation, not found, storage, or closed-worker errors.
-    pub async fn pin(
-        &self,
-        id: SessionId,
-        source: MessageId,
-        text: String,
-    ) -> Result<SessionSnapshot, ChatError> {
-        self.request(|reply| Command::Pin(id, source, text, reply))
-            .await
-    }
-
-    /// Removes all pins for this source without changing messages or active inference.
+    /// Removes all legacy pins for this source without changing messages or active inference.
     ///
     /// The updated working state applies to future requests. An absent pin is a no-op.
     ///
@@ -489,7 +474,7 @@ impl ChatEngine {
     }
 
     /// Names the conversation as the user wrote it, on one line and at most
-    /// [`MAX_TITLE_CHARS`](crate::MAX_TITLE_CHARS) characters.
+    /// 200 characters.
     ///
     /// The name sticks: automatic titles never replace it, and a title request
     /// already running is canceled, answering any regeneration waiting on it with
@@ -716,7 +701,6 @@ impl Worker {
                     let result = self.resume(id, selection).and_then(|()| self.load(id));
                     respond(reply, result);
                 }
-                Command::Pin(id, source, text, reply) => respond(reply, self.pin(id, source, text)),
                 Command::Unpin(id, source, reply) => respond(reply, self.unpin(id, source)),
                 Command::SetChatContext(id, text, reply) => {
                     respond(reply, self.set_chat_context(id, text));
@@ -1348,61 +1332,6 @@ impl Worker {
         self.release(id, target)?;
 
         self.load(id)
-    }
-
-    fn pin(
-        &mut self,
-        id: SessionId,
-        source: MessageId,
-        text: String,
-    ) -> Result<SessionSnapshot, ChatError> {
-        if text.trim().is_empty() {
-            return Err(ChatError::EmptyInput);
-        }
-
-        let mut session = self.load(id)?;
-
-        if !session.messages.iter().any(|message| message.id == source) {
-            return Err(ChatError::InvalidSource);
-        }
-
-        let record = WorkingState {
-            kind: WorkingStateKind::Pin,
-            source_message_id: source,
-            content: text,
-        };
-        let mut has_pin = false;
-        let mut changed = false;
-        session.working_state.retain_mut(|existing| {
-            if existing.kind != WorkingStateKind::Pin || existing.source_message_id != source {
-                return true;
-            }
-
-            if has_pin {
-                changed = true;
-
-                return false;
-            }
-
-            has_pin = true;
-            if existing.content != record.content {
-                existing.content.clone_from(&record.content);
-                changed = true;
-            }
-
-            true
-        });
-
-        if !has_pin {
-            session.working_state.push(record.clone());
-            changed = true;
-        }
-
-        if changed {
-            self.commit(&session, JournalEvent::Pinned { record })?;
-        }
-
-        Ok(session)
     }
 
     fn unpin(&mut self, id: SessionId, source: MessageId) -> Result<SessionSnapshot, ChatError> {
@@ -2116,7 +2045,7 @@ impl Worker {
             return Err(ChatError::EmptyTitle);
         }
 
-        let title = title.chars().take(crate::MAX_TITLE_CHARS).collect();
+        let title = title.chars().take(title::MAX_TITLE_CHARS).collect();
         let session = self.set_title(id, title, true)?;
 
         if let Some(titling) = self.titles.remove(&id) {
@@ -2323,7 +2252,7 @@ async fn stream(backend: Arc<dyn Backend>, request: ChatRequest, commands: Sende
                 }
                 Some(Ok(StreamEvent::Web(activity))) => ProviderUpdate::Web(activity),
                 Some(Ok(StreamEvent::Cited(source))) => ProviderUpdate::Cited(source),
-                Some(Ok(StreamEvent::Completed { .. })) => ProviderUpdate::Complete,
+                Some(Ok(StreamEvent::Completed)) => ProviderUpdate::Complete,
                 Some(Err(error)) => ProviderUpdate::Failed(error),
                 None => ProviderUpdate::Failed(BackendError::new(
                     FailureKind::IncompleteResponse,
@@ -2549,7 +2478,6 @@ fn presentable(error: &BackendError, partial: &str) -> String {
 fn untitled(message: &str) -> ChatError {
     ChatError::TitleFailed(ProviderError {
         message: message.to_owned(),
-        retryable: true,
     })
 }
 

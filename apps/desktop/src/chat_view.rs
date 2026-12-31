@@ -4910,9 +4910,7 @@ mod alignment_tests {
             Box::pin(async {
                 let (events, stream) = async_channel::unbounded();
                 let _ = events.try_send(Ok(halfstep_core::StreamEvent::TextDelta("Hi.".into())));
-                let _ = events.try_send(Ok(halfstep_core::StreamEvent::Completed {
-                    finish_reason: None,
-                }));
+                let _ = events.try_send(Ok(halfstep_core::StreamEvent::Completed));
 
                 Ok(Box::pin(stream) as halfstep_core::ChatStream)
             })

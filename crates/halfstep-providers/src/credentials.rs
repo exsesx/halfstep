@@ -1,17 +1,12 @@
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
-use halfstep_core::{BackendError, FailureKind, Operation};
+use halfstep_core::{BackendError, FailureKind};
 use serde::{Deserialize, Serialize};
 
 use crate::failure;
 
-const SERVICE: &str = "dev.exsesx.halfstep";
-const ACCOUNT: &str = "provider-credentials-v1";
 /// The OAuth scope that authorizes ChatGPT plan inference; also requested in `oauth::SCOPES`.
 pub(crate) const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
-/// `errSecItemNotFound`: nothing has been saved yet, which is not a failure.
-#[cfg(target_os = "macos")]
-const ITEM_NOT_FOUND: i32 = -25300;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Credentials {
@@ -70,12 +65,22 @@ pub(crate) trait Vault: Send + Sync {
     fn save(&self, credentials: &Credentials) -> Result<(), BackendError>;
 }
 
-pub(crate) struct Keychain;
+#[cfg(target_os = "macos")]
+pub(crate) mod keychain {
+    use halfstep_core::{BackendError, FailureKind, Operation};
 
-impl Vault for Keychain {
-    fn load(&self) -> Result<Credentials, BackendError> {
-        #[cfg(target_os = "macos")]
-        {
+    use super::{Credentials, Vault};
+    use crate::failure;
+
+    const SERVICE: &str = "dev.exsesx.halfstep";
+    const ACCOUNT: &str = "provider-credentials-v1";
+    /// `errSecItemNotFound`: nothing has been saved yet, which is not a failure.
+    const ITEM_NOT_FOUND: i32 = -25300;
+
+    pub(crate) struct Keychain;
+
+    impl Vault for Keychain {
+        fn load(&self) -> Result<Credentials, BackendError> {
             match security_framework::passwords::get_generic_password(SERVICE, ACCOUNT) {
                 Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
                     keychain_failure("Halfstep's saved credentials could not be read.")
@@ -89,15 +94,7 @@ impl Vault for Keychain {
             }
         }
 
-        #[cfg(not(target_os = "macos"))]
-        Err(keychain_failure(
-            "Protected provider credentials require macOS Keychain.",
-        ))
-    }
-
-    fn save(&self, credentials: &Credentials) -> Result<(), BackendError> {
-        #[cfg(target_os = "macos")]
-        {
+        fn save(&self, credentials: &Credentials) -> Result<(), BackendError> {
             let bytes = serde_json::to_vec(credentials).map_err(|error| {
                 keychain_failure("Halfstep could not prepare credentials for Keychain.")
                     .with_json(&error)
@@ -112,20 +109,11 @@ impl Vault for Keychain {
                 },
             )
         }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = credentials;
-
-            Err(keychain_failure(
-                "Protected provider credentials require macOS Keychain.",
-            ))
-        }
     }
-}
 
-fn keychain_failure(message: &str) -> BackendError {
-    failure(FailureKind::Credentials, message).during(Operation::Keychain)
+    fn keychain_failure(message: &str) -> BackendError {
+        failure(FailureKind::Credentials, message).during(Operation::Keychain)
+    }
 }
 
 pub(crate) async fn load(vault: &Arc<dyn Vault>) -> Result<Credentials, BackendError> {

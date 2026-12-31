@@ -195,9 +195,7 @@ async fn a_refused_final_write_interrupts_the_queue_without_losing_the_answer() 
     database.refuse_writes();
     attempt
         .output
-        .send(Ok(StreamEvent::Completed {
-            finish_reason: None,
-        }))
+        .send(Ok(StreamEvent::Completed))
         .await
         .unwrap();
     storage_failed(&events).await;
@@ -232,9 +230,7 @@ async fn a_refused_final_write_is_saved_before_the_next_change_to_its_conversati
     database.refuse_writes();
     attempt
         .output
-        .send(Ok(StreamEvent::Completed {
-            finish_reason: Some("stop".to_owned()),
-        }))
+        .send(Ok(StreamEvent::Completed))
         .await
         .expect("complete");
     storage_failed(&events).await;
@@ -267,9 +263,7 @@ async fn a_refused_final_write_is_saved_before_the_next_change_to_its_conversati
     );
 
     next.output
-        .send(Ok(StreamEvent::Completed {
-            finish_reason: Some("stop".to_owned()),
-        }))
+        .send(Ok(StreamEvent::Completed))
         .await
         .expect("complete next");
     engine.shutdown().await.expect("shutdown");

@@ -379,7 +379,7 @@ fn adapt_stream(
             ))?;
         }
 
-        yield StreamEvent::Completed { finish_reason: Some("stop".into()) };
+        yield StreamEvent::Completed;
     }))
 }
 
@@ -771,7 +771,8 @@ mod tests {
         ));
 
         let error = error(provider_error);
-        let rendered = format!("{error} {error:?} {}", error.diagnostic());
+        let diagnostic = serde_json::to_string(error.diagnostic()).unwrap();
+        let rendered = format!("{error} {error:?} {diagnostic}");
 
         assert_eq!(error.kind(), FailureKind::InvalidRequest);
         assert!(!rendered.contains(&payload));
@@ -801,7 +802,7 @@ mod tests {
             assert!(
                 !events
                     .iter()
-                    .any(|event| matches!(event, Ok(StreamEvent::Completed { .. })))
+                    .any(|event| matches!(event, Ok(StreamEvent::Completed)))
             );
             assert!(!format!("{events:?}").contains("secret-key-echo"));
         }
@@ -816,10 +817,7 @@ mod tests {
             .collect::<Vec<_>>()
             .await;
 
-        assert!(matches!(
-            events.last(),
-            Some(Ok(StreamEvent::Completed { .. }))
-        ));
+        assert!(matches!(events.last(), Some(Ok(StreamEvent::Completed))));
     }
 
     fn anthropic_body(input: &ChatRequest) -> Value {
@@ -1419,9 +1417,7 @@ mod tests {
                     url: url.into(),
                     title: Some("Announcing Rust 1.90.0".into()),
                 }),
-                StreamEvent::Completed {
-                    finish_reason: Some("stop".into())
-                },
+                StreamEvent::Completed,
             ]
         );
     }
@@ -1459,7 +1455,7 @@ mod tests {
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, Ok(StreamEvent::Completed { .. })))
+                .any(|event| matches!(event, Ok(StreamEvent::Completed)))
         );
     }
 }

@@ -203,9 +203,7 @@ async fn long_conversation() {
 
         attempt
             .output
-            .send(Ok(StreamEvent::Completed {
-                finish_reason: Some("stop".to_owned()),
-            }))
+            .send(Ok(StreamEvent::Completed))
             .await
             .expect("complete");
         settled(&events, id).await;

@@ -241,9 +241,7 @@ pub enum StreamEvent {
     Web(WebActivity),
     /// The reply cited a page.
     Cited(WebSource),
-    Completed {
-        finish_reason: Option<String>,
-    },
+    Completed,
 }
 
 /// A presentable connection failure; credentials must never be included.
@@ -253,7 +251,6 @@ pub enum StreamEvent {
 #[error("{message}")]
 pub struct ProviderError {
     pub message: String,
-    pub retryable: bool,
 }
 
 /// A stream owned by the session worker and dropped when the run is canceled.

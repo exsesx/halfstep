@@ -15,7 +15,7 @@ use halfstep_core::{
 use tokio::sync::{Mutex, Notify};
 
 use crate::{
-    credentials::{self, Keychain, Vault},
+    credentials::{self, Vault},
     failure, oauth, responses,
     rig_backend::{self, OpenRouterRouting},
     suggestions,
@@ -207,10 +207,12 @@ impl Connections {
     ///
     /// # Errors
     /// Returns an error if the local HTTP client cannot be initialized.
+    #[cfg(target_os = "macos")]
     pub fn new() -> Result<Self, ProviderError> {
-        Ok(Self::with_vault(Arc::new(Keychain))?)
+        Ok(Self::with_vault(Arc::new(credentials::keychain::Keychain))?)
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn with_vault(vault: Arc<dyn Vault>) -> Result<Self, BackendError> {
         let unavailable = |_| {
             failure(
@@ -959,7 +961,7 @@ mod tests {
         use halfstep_core::StreamEvent::{Completed, TextDelta};
 
         assert!(
-            matches!(events, [Ok(TextDelta(text)), Ok(Completed { .. })] if text == "Hi"),
+            matches!(events, [Ok(TextDelta(text)), Ok(Completed)] if text == "Hi"),
             "{events:?}"
         );
     }

@@ -7,10 +7,67 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use halfstep_core::{
-    Backend, BackendError, BackendFuture, ChatRequest, ChatStream, EngineEvent, FailureKind,
-    ModelSelection, Provider, SessionId, SessionSnapshot, StreamEvent,
+    Backend, BackendError, BackendFuture, ChatEngine, ChatRequest, ChatStream, EngineEvent,
+    FailureKind, MessageId, ModelSelection, Provider, SessionId, SessionSnapshot, StreamEvent,
+    WorkingState, WorkingStateKind,
 };
 use rusqlite::Connection;
+
+pub fn legacy_pin(source_message_id: MessageId, content: &str) -> WorkingState {
+    WorkingState {
+        kind: WorkingStateKind::Pin,
+        source_message_id,
+        content: content.to_owned(),
+    }
+}
+
+/// Adds records as an older build would have stored them, with the engine closed.
+pub async fn seed_legacy_state(
+    database: &TestDb,
+    engine: ChatEngine,
+    id: SessionId,
+    records: Vec<WorkingState>,
+) {
+    let mut session = engine.session(id).await.expect("load fixture");
+    assert!(!session.is_running());
+    engine
+        .shutdown()
+        .await
+        .expect("close before editing fixture");
+
+    let mut connection = database.connect();
+    let transaction = connection.transaction().unwrap();
+    let id = id.to_string();
+
+    for record in records
+        .iter()
+        .filter(|record| record.kind == WorkingStateKind::Pin)
+    {
+        let event = serde_json::json!({"kind": "pinned", "record": record});
+        transaction
+            .execute(
+                "INSERT INTO events (session_id, payload) VALUES (?1, ?2)",
+                rusqlite::params![id, event.to_string()],
+            )
+            .unwrap();
+    }
+
+    session.working_state.extend(records);
+    transaction
+        .execute(
+            "UPDATE sessions SET projected_sequence =
+             (SELECT COALESCE(MAX(sequence), 0) FROM events WHERE session_id = ?1) WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "UPDATE snapshots SET snapshot = ?2 WHERE session_id = ?1",
+            rusqlite::params![id, serde_json::to_string(&session).unwrap()],
+        )
+        .unwrap();
+    transaction.commit().unwrap();
+}
 
 /// The directory owns the database and any SQLite sidecars left after a test.
 pub struct TestDb(pub PathBuf, tempfile::TempDir);
@@ -126,9 +183,7 @@ pub async fn complete(attempt: &Attempt, text: &str) {
         .expect("active stream accepts text");
     attempt
         .output
-        .send(Ok(StreamEvent::Completed {
-            finish_reason: Some("stop".to_owned()),
-        }))
+        .send(Ok(StreamEvent::Completed))
         .await
         .expect("active stream accepts terminal event");
 }
