@@ -6,7 +6,7 @@ use async_channel::{Receiver, Sender};
 use halfstep_core::{
     Backend, BackendError, BackendFuture, ChatEngine, ChatRequest, DEFAULT_COMPACT_AT_PERCENT,
     EngineConfig, EngineEvent, EngineSettings, FailureKind, InputMode, ModelEffort, ModelSelection,
-    ReasoningEffort, RequestPurpose, SessionId, SessionSnapshot, StreamEvent,
+    ReasoningEffort, RequestPurpose, RunStatus, SessionId, SessionSnapshot, StreamEvent,
 };
 use support::{Attempt, TestDb, model};
 use tokio::runtime::Handle;
@@ -233,11 +233,90 @@ async fn stopping_a_summary_pauses_and_resume_writes_it_again() {
 }
 
 #[tokio::test]
-async fn failed_summary_pauses_with_an_actionable_error_and_unchanged_history() {
+async fn a_refused_summary_write_interrupts_the_reply_before_inference() {
+    refuse_summary_write(false).await;
+}
+
+#[tokio::test]
+async fn a_held_edit_cannot_mask_a_refused_summary_write() {
+    refuse_summary_write(true).await;
+}
+
+async fn refuse_summary_write(hold: bool) {
     let database = TestDb::new();
     let fixture = Fixture::open(&database).await;
     fixture.fill().await;
+    let summary = fixture.attempt().await;
+    assert!(summary.summarizing());
+    let queued = fixture.wait_for(|state| state.compacting).await.pending[0].message_id;
+    if hold {
+        fixture
+            .engine
+            .hold_pending(fixture.session, queued)
+            .await
+            .unwrap();
+    }
+
+    let unread = fixture.engine.subscribe().await.expect("reply status");
+    let connection = rusqlite::Connection::open(&database.0).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER refuse_summary BEFORE INSERT ON events
+         WHEN json_extract(NEW.payload, '$.kind') = 'compacted'
+         BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+        )
+        .unwrap();
+
+    summary.reply("Summary").await;
+    let kept = fixture.wait_for(|session| session.paused).await;
+    assert_eq!(kept.compactions.len(), 1);
+    assert_eq!(kept.pending.len(), 1);
+    assert!(fixture.requests.is_empty());
+    connection
+        .execute_batch("DROP TRIGGER refuse_summary")
+        .unwrap();
+
+    if hold {
+        fixture
+            .engine
+            .release_pending(fixture.session, queued)
+            .await
+            .unwrap();
+        let released = fixture.engine.session(fixture.session).await.unwrap();
+        assert!(
+            released.paused,
+            "ending the edit does not resume a storage pause"
+        );
+    }
+
+    fixture
+        .engine
+        .shutdown()
+        .await
+        .expect("save retained summary");
+    assert_eq!(
+        std::iter::from_fn(|| unread.try_recv().ok()).find_map(|event| match event {
+            EngineEvent::ReplyStatus { status, .. } => Some(status),
+            _ => None,
+        }),
+        Some(RunStatus::Interrupted)
+    );
+}
+
+#[tokio::test]
+async fn failed_summary_pauses_with_an_actionable_error_and_unchanged_history() {
+    let database = TestDb::new();
+    let fixture = Fixture::open(&database).await;
+    let events = fixture.engine.subscribe().await.expect("reply status");
+    fixture.fill().await;
     let summarizing = fixture.attempt().await;
+    let status = || {
+        std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+            EngineEvent::ReplyStatus { status, .. } => Some(status),
+            _ => None,
+        })
+    };
+    assert_eq!(status(), Some(RunStatus::Running));
 
     summarizing
         .output
@@ -268,6 +347,7 @@ async fn failed_summary_pauses_with_an_actionable_error_and_unchanged_history() 
         Some(FailureKind::UsageLimit)
     );
     fixture.engine.shutdown().await.expect("shutdown");
+    assert_eq!(status(), Some(RunStatus::Failed));
 }
 
 #[tokio::test]

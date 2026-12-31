@@ -22,7 +22,7 @@ mod tooltips;
 mod ui_kit;
 
 use appearance::UiMetrics;
-use chat_view::{ChatEvent, ChatView};
+use chat_view::{ChatEvent, ChatView, ReplyCue};
 use composer_keys::ChordRole;
 use connections_view::{CatalogCache, ConnectionsEvent, ConnectionsView};
 use gpui_kit::component::{
@@ -37,7 +37,7 @@ use gpui_kit::{
     WindowingRequest, actions, application, assets, div, open_window, prelude::*, px, size,
     transparent_black,
 };
-use halfstep_core::{ChatError, MAX_INSTRUCTIONS_BYTES};
+use halfstep_core::{ChatError, MAX_INSTRUCTIONS_BYTES, SessionId};
 use halfstep_macos::{
     MenuBar, MenuBarAction, PanelAppearance, PanelMaterial, PanelPresentation, PanelSize,
     WindowVisibility,
@@ -104,6 +104,51 @@ async fn stop_engine_in_time(
 async fn stop_for_committed_quit(stop: impl Future<Output = Result<(), ChatError>>) {
     if stop_engine_in_time(stop).await.is_err() {
         tracing::warn!(target: "halfstep::diagnostics", "conversation saving failed during committed quit");
+    }
+}
+
+#[derive(Default)]
+struct PillReply {
+    running: Option<SessionId>,
+    /// One unseen outcome per conversation, newest last.
+    unseen: Vec<(SessionId, ReplyCue)>,
+}
+
+impl PillReply {
+    fn cue(&self) -> Option<ReplyCue> {
+        if self.running.is_some() {
+            return Some(ReplyCue::Running);
+        }
+
+        self.unseen.last().map(|(_, cue)| *cue)
+    }
+
+    fn update(&mut self, id: SessionId, cue: Option<ReplyCue>, layout: PanelLayout) -> bool {
+        let before = self.cue();
+        self.running = (cue == Some(ReplyCue::Running)).then_some(id);
+
+        if layout.is_collapsed()
+            && let Some(outcome @ (ReplyCue::Finished | ReplyCue::Failed)) = cue
+        {
+            self.unseen.retain(|(session, _)| *session != id);
+            self.unseen.push((id, outcome));
+        }
+
+        layout.is_collapsed() && self.cue() != before
+    }
+
+    fn forget(&mut self, id: SessionId) -> bool {
+        let before = self.cue();
+        if self.running == Some(id) {
+            self.running = None;
+        }
+        self.unseen.retain(|(session, _)| *session != id);
+
+        self.cue() != before
+    }
+
+    fn acknowledge(&mut self, chat: &ChatView) {
+        self.unseen.retain(|(id, _)| !chat.shows_conversation(*id));
     }
 }
 
@@ -253,6 +298,7 @@ struct Halfstep {
     /// Both global shortcuts are unregistered while either recorder records.
     global_shortcuts_paused: bool,
     pill_pointer: Entity<PillPointerState>,
+    pill_reply: PillReply,
     settings: Settings,
     settings_store: SettingsStore,
     errors: PanelErrors,
@@ -321,6 +367,16 @@ impl Halfstep {
             )
         });
         cx.subscribe_in(&chat, window, |this, _, event, window, cx| match event {
+            ChatEvent::ReplyChanged(id, cue) => {
+                if this.pill_reply.update(*id, *cue, this.panel_layout) {
+                    cx.notify();
+                }
+            }
+            ChatEvent::ConversationDeleted(id) => {
+                if this.pill_reply.forget(*id) && this.panel_layout.is_collapsed() {
+                    cx.notify();
+                }
+            }
             ChatEvent::OpenConnections => this.open_connections(window, cx),
             ChatEvent::OpenShortcuts => {
                 this.open_settings(Some(SettingsTab::Shortcuts), window, cx)
@@ -469,6 +525,7 @@ impl Halfstep {
             settings_view,
             global_shortcuts_paused: false,
             pill_pointer,
+            pill_reply: PillReply::default(),
             settings,
             settings_store,
             errors,
@@ -1306,7 +1363,7 @@ impl Halfstep {
                 }
             }));
 
-        collapsed_pill(open, cx)
+        collapsed_pill(open, self.pill_reply.cue(), cx)
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 if event.button != MouseButton::Left {
                     return;
@@ -1458,8 +1515,74 @@ fn panel_header_with(
         .into_any_element()
 }
 
-fn collapsed_pill(open: Button, cx: &App) -> gpui_kit::Div {
+fn expanded_body(
+    settings: Option<AnyElement>,
+    chat: &Entity<ChatView>,
+    reply: &mut PillReply,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    if let Some(settings) = settings {
+        return ui_kit::screen_enter("screen-settings", settings, cx);
+    }
+
+    reply.acknowledge(chat.read(cx));
+    if gpui_kit::component::WindowExt::has_active_dialog(window, cx) {
+        chat.clone()
+            .cached(gpui_kit::StyleRefinement::default().size_full().min_h_0())
+            .into_any_element()
+    } else {
+        chat.clone().into_any_element()
+    }
+}
+
+fn collapsed_pill(open: Button, cue: Option<ReplyCue>, cx: &App) -> gpui_kit::Div {
     let metrics = UiMetrics::read(cx);
+    let (label, badge) = match cue {
+        None => ("Open Halfstep", None),
+        Some(ReplyCue::Running) => (
+            "Open Halfstep, reply in progress",
+            Some(assets::IconName::CircleEllipsis),
+        ),
+        Some(ReplyCue::Finished) => (
+            "Open Halfstep, reply finished",
+            Some(assets::IconName::CircleCheck),
+        ),
+        Some(ReplyCue::Failed) => (
+            "Open Halfstep, reply failed",
+            Some(assets::IconName::CircleAlert),
+        ),
+    };
+    let logo = div()
+        .debug_selector(|| "pill-logo".to_owned())
+        .relative()
+        .size(metrics.text(18.))
+        .flex_shrink_0()
+        .child(
+            Icon::default()
+                .path(app_assets::BRAND_MARK)
+                .text_color(cx.theme().primary)
+                .size(metrics.text(18.)),
+        )
+        .when_some(badge, |logo, glyph| {
+            let color = if cue == Some(ReplyCue::Failed) {
+                cx.theme().danger
+            } else {
+                cx.theme().foreground
+            };
+            logo.child(
+                h_flex()
+                    .debug_selector(|| "pill-badge".to_owned())
+                    .absolute()
+                    .right(-metrics.text(5.))
+                    .bottom(-metrics.text(5.))
+                    .size(metrics.text(14.))
+                    .justify_center()
+                    .rounded_full()
+                    .bg(cx.theme().background)
+                    .child(Icon::new(glyph).text_color(color).size(metrics.text(12.))),
+            )
+        });
 
     h_flex()
         .size_full()
@@ -1492,13 +1615,8 @@ fn collapsed_pill(open: Button, cx: &App) -> gpui_kit::Div {
                         .small()
                         .size_full()
                         .accessibility_id("pill.open")
-                        .accessibility_label("Open Halfstep")
-                        .child(
-                            Icon::default()
-                                .path(app_assets::BRAND_MARK)
-                                .text_color(cx.theme().primary)
-                                .size(metrics.text(18.)),
-                        ),
+                        .accessibility_label(label)
+                        .child(logo),
                 ),
         )
 }
@@ -1602,23 +1720,15 @@ impl Render for Halfstep {
                     .when(self.quitting, |this| {
                         this.child(div().p(metrics.spacing(20.)).child("Saving and closing…"))
                     })
-                    .when(!self.quitting && self.settings_open, |this| {
-                        this.child(ui_kit::screen_enter(
-                            "screen-settings",
-                            self.settings_view.clone(),
+                    .when(!self.quitting, |this| {
+                        this.child(expanded_body(
+                            self.settings_open
+                                .then(|| self.settings_view.clone().into_any_element()),
+                            &self.chat,
+                            &mut self.pill_reply,
+                            window,
                             cx,
                         ))
-                    })
-                    .when(!self.quitting && !self.settings_open, |this| {
-                        if gpui_kit::component::WindowExt::has_active_dialog(window, cx) {
-                            this.child(
-                                self.chat.clone().cached(
-                                    gpui_kit::StyleRefinement::default().size_full().min_h_0(),
-                                ),
-                            )
-                        } else {
-                            this.child(self.chat.clone())
-                        }
                     })
             })
             .when_some(
@@ -2301,18 +2411,24 @@ mod header_layout_tests {
 
 #[cfg(test)]
 mod pill_layout_tests {
-    use super::{UiMetrics, collapsed_pill};
+    use super::{ReplyCue, UiMetrics, collapsed_pill};
     use gpui_kit::component::button::Button;
     use gpui_kit::{
         Context, Render, TestAppContext, VisualTestContext, Window, prelude::*, px, size,
     };
     use halfstep_macos::PanelSize;
 
-    struct PillHarness;
+    #[derive(Default)]
+    struct PillHarness {
+        cue: Option<ReplyCue>,
+        opens: usize,
+    }
 
     impl Render for PillHarness {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            collapsed_pill(Button::new("expand-overlay"), cx)
+            let open = Button::new("expand-overlay")
+                .on_click(cx.listener(|this, _, _, _| this.opens += 1));
+            collapsed_pill(open, self.cue, cx)
         }
     }
 
@@ -2331,8 +2447,8 @@ mod pill_layout_tests {
                 px(PanelSize::COLLAPSED.height as f32 * scale),
             );
             cx.set_global(metrics);
-            let (window, _) =
-                crate::test_support::open_window(cx, Some(overlay), |_, _| PillHarness);
+            let (window, view) =
+                crate::test_support::open_window(cx, Some(overlay), |_, _| PillHarness::default());
             let mut window_cx = VisualTestContext::from_window(window, cx);
             window_cx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -2362,6 +2478,28 @@ mod pill_layout_tests {
                 open.size.width >= px(36. * scale),
                 "open action keeps a comfortable hit area: {open:?}"
             );
+            let logo = window_cx.debug_bounds("pill-logo").expect("logo laid out");
+            assert!(window_cx.debug_bounds("pill-badge").is_none());
+            for cue in [ReplyCue::Running, ReplyCue::Finished, ReplyCue::Failed] {
+                let before = window_cx.update(|window, cx| window.focused(cx));
+                view.update(&mut window_cx, |view, cx| {
+                    view.cue = Some(cue);
+                    cx.notify();
+                });
+                window_cx.update(|window, cx| window.draw(cx).clear(cx));
+                assert_eq!(window_cx.debug_bounds("pill-grip"), Some(grip));
+                assert_eq!(window_cx.debug_bounds("pill-open"), Some(open));
+                assert_eq!(window_cx.debug_bounds("pill-logo"), Some(logo));
+                let badge = window_cx
+                    .debug_bounds("pill-badge")
+                    .expect("badge laid out");
+                assert!(badge.left() < logo.right() && badge.right() > logo.right());
+                assert!(badge.top() < logo.bottom() && badge.bottom() > logo.bottom());
+                assert!(badge.right() < open.right() && badge.bottom() < open.bottom());
+                assert_eq!(window_cx.update(|window, cx| window.focused(cx)), before);
+                window_cx.simulate_click(badge.center(), Default::default());
+            }
+            assert_eq!(view.read_with(&window_cx, |view, _| view.opens), 3);
         }
     }
 }
