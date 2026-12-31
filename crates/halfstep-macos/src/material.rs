@@ -66,34 +66,17 @@ pub fn install_panel_material(
     });
     let autoresize =
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
-    let material = if glass_available() {
-        let glass =
-            NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(main_thread), host.bounds());
+    let material = if let Some(glass) = glass_view(host.bounds(), main_thread) {
         glass.setIdentifier(Some(ns_string!("dev.exsesx.halfstep.material")));
         glass.setAutoresizingMask(autoresize);
-        glass.setStyle(NSGlassEffectViewStyle::Regular);
-        glass.setCornerRadius(EXPANDED_CORNER_RADIUS);
         host.addSubview(&glass);
         glass.setContentView(Some(&renderer));
 
         PanelMaterial::LiquidGlass
     } else {
-        let vibrancy = NSVisualEffectView::initWithFrame(
-            NSVisualEffectView::alloc(main_thread),
-            host.bounds(),
-        );
+        let vibrancy = vibrancy_view(host.bounds(), main_thread);
         vibrancy.setIdentifier(Some(ns_string!("dev.exsesx.halfstep.material")));
         vibrancy.setAutoresizingMask(autoresize);
-        vibrancy.setMaterial(NSVisualEffectMaterial::HUDWindow);
-        vibrancy.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-        vibrancy.setState(NSVisualEffectState::Active);
-        vibrancy.setWantsLayer(true);
-
-        if let Some(layer) = vibrancy.layer() {
-            layer.setCornerRadius(EXPANDED_CORNER_RADIUS);
-            layer.setMasksToBounds(true);
-        }
-
         host.addSubview(&vibrancy);
         vibrancy.addSubview(&renderer);
         renderer.setFrame(NSRect::new(NSPoint::ZERO, vibrancy.bounds().size));
@@ -166,6 +149,40 @@ pub(super) fn set_material_presentation(window: &NSWindow, presentation: PanelPr
     } else if let Some(layer) = material.layer() {
         layer.setCornerRadius(radius);
     }
+}
+
+pub(super) fn glass_view(
+    bounds: NSRect,
+    main_thread: MainThreadMarker,
+) -> Option<Retained<NSGlassEffectView>> {
+    if !glass_available() {
+        return None;
+    }
+
+    let glass = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(main_thread), bounds);
+    glass.setStyle(NSGlassEffectViewStyle::Regular);
+    glass.setCornerRadius(EXPANDED_CORNER_RADIUS);
+
+    Some(glass)
+}
+
+pub(super) fn vibrancy_view(
+    bounds: NSRect,
+    main_thread: MainThreadMarker,
+) -> Retained<NSVisualEffectView> {
+    let vibrancy =
+        NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(main_thread), bounds);
+    vibrancy.setMaterial(NSVisualEffectMaterial::HUDWindow);
+    vibrancy.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    vibrancy.setState(NSVisualEffectState::Active);
+    vibrancy.setWantsLayer(true);
+
+    if let Some(layer) = vibrancy.layer() {
+        layer.setCornerRadius(EXPANDED_CORNER_RADIUS);
+        layer.setMasksToBounds(true);
+    }
+
+    vibrancy
 }
 
 fn glass_available() -> bool {

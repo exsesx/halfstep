@@ -80,7 +80,7 @@ pub fn display_of_window(handle: &impl HasWindowHandle) -> u32 {
 }
 
 /// Half-open on the far edges, so a pointer on a shared border picks one display.
-fn contains(frame: NSRect, point: NSPoint) -> bool {
+pub(super) fn contains(frame: NSRect, point: NSPoint) -> bool {
     point.x >= frame.origin.x
         && point.x < frame.origin.x + frame.size.width
         && point.y >= frame.origin.y

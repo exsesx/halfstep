@@ -8,12 +8,10 @@
 //! [`Backend::title_model`]: crate::Backend::title_model
 //! [`ChatEngine::regenerate_title`]: crate::ChatEngine::regenerate_title
 
-use futures_util::StreamExt;
-
-use crate::suggestion::head;
+use crate::suggestion::{head, read_capped, transcript_entry};
 use crate::{
     BackendError, ChatRequest, ChatStream, ContextMessage, CredentialId, Message, ModelSelection,
-    RequestPurpose, Role, RunId, SessionSnapshot, Speed, StreamEvent, WebAccess,
+    RequestPurpose, Role, RunId, SessionSnapshot, Speed, WebAccess,
 };
 
 /// The longest title kept, so titles stay short in the conversation picker.
@@ -108,20 +106,8 @@ pub(crate) fn title_request(
 ///
 /// # Errors
 /// Returns the stream's connection, provider, or protocol failure.
-pub(crate) async fn read_title(mut stream: ChatStream) -> Result<Option<String>, BackendError> {
-    let mut text = String::new();
-
-    while let Some(event) = stream.next().await {
-        match event? {
-            StreamEvent::TextDelta(delta) => text.push_str(&delta),
-            StreamEvent::Web(_) | StreamEvent::Cited(_) => {}
-            StreamEvent::Completed { .. } => break,
-        }
-
-        if text.len() > MAX_READ_BYTES {
-            break;
-        }
-    }
+pub(crate) async fn read_title(stream: ChatStream) -> Result<Option<String>, BackendError> {
+    let text = read_capped(stream, MAX_READ_BYTES).await?;
 
     Ok(clean(&text))
 }
@@ -172,24 +158,7 @@ fn shorten(title: &str) -> String {
 }
 
 fn entry(message: &Message) -> String {
-    let speaker = match message.role {
-        Role::User => "User",
-        Role::Assistant | Role::System => "Assistant",
-    };
-    let images = crate::describe_attachments(&message.images)
-        .map(|attached| format!("[{attached} attached]\n"))
-        .unwrap_or_default();
-    let parts = crate::split_message(&message.content);
-    let attached: String = parts
-        .attachments
-        .iter()
-        .map(|attachment| format!("[{} attached]\n", attachment.name))
-        .collect();
-
-    format!(
-        "{speaker}:\n{}\n{images}{attached}\n",
-        head(parts.typed.trim(), MAX_ENTRY_BYTES)
-    )
+    transcript_entry(message, |text| head(text.trim(), MAX_ENTRY_BYTES))
 }
 
 #[cfg(test)]
@@ -245,7 +214,7 @@ mod tests {
             message(Role::User, &pasted),
             message(
                 Role::Assistant,
-                &format!("A missing comma.{}", "x".repeat(5_000)),
+                &format!("  A missing comma.{}", "x".repeat(5_000)),
             ),
             image_question,
             message(Role::Assistant, "Same issue."),

@@ -28,7 +28,7 @@ use halfstep_core::{
 use halfstep_macos::CapturedImage;
 
 use super::{
-    ChatView,
+    ChatView, cut,
     image_intake::{self, ImageIntake, Intake, Rejection, TextIntake, Thumbnail},
 };
 use crate::{appearance::UiMetrics, settings::Density, text_preview, tooltips::tooltip};
@@ -306,10 +306,7 @@ impl PendingText {
             .find(|line| !line.is_empty())
             .map_or_else(
                 || PASTED_TEXT_NAME.to_owned(),
-                |line| match line.char_indices().nth(TITLE_CHARACTERS) {
-                    Some((end, _)) => format!("{}…", &line[..end]),
-                    None => line.to_owned(),
-                },
+                |line| cut(line, TITLE_CHARACTERS),
             );
 
         Self::new(PASTED_TEXT_NAME.to_owned(), title, text)

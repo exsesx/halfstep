@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use halfstep_core::{WebActivity, WebSource};
 
-use super::{conversation_web_link, favicons};
+use super::{conversation_web_link, cut, favicons};
 use crate::appearance::UiMetrics;
 
 /// Longest search query shown in a status before it is cut.
@@ -636,14 +636,6 @@ fn host(url: &gpui_kit::http_client::Url) -> Option<String> {
     let host = url.host_str()?;
 
     Some(host.strip_prefix("www.").unwrap_or(host).to_owned())
-}
-
-/// `text` up to `limit` characters, with an ellipsis when cut.
-fn cut(text: &str, limit: usize) -> String {
-    match text.char_indices().nth(limit) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_owned(),
-    }
 }
 
 #[cfg(test)]

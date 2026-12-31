@@ -245,9 +245,7 @@ fn line_start(text: &str, end: usize) -> usize {
 
 /// The language of a fence line, empty when it names none; `None` for other lines.
 fn fence_info(line: &str) -> Option<&str> {
-    let info = line
-        .strip_prefix("```")
-        .or_else(|| line.strip_prefix("~~~"))?;
+    let info = super::strip_fence(line)?;
 
     Some(
         info.trim_start_matches(['`', '~'])

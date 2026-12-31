@@ -1,5 +1,5 @@
 use std::{
-    env, fs, io,
+    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -253,17 +253,11 @@ impl SettingsStore {
         self.file.path().with_file_name("model-catalogs.json")
     }
 
-    pub fn for_user() -> io::Result<Self> {
-        let home = env::var_os("HOME").ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "home directory is unavailable")
-        })?;
-
-        Ok(Self {
-            file: Arc::new(QueuedFile::new(
-                PathBuf::from(home).join("Library/Application Support/Halfstep/settings.json"),
-            )),
+    pub fn new(directory: &Path) -> Self {
+        Self {
+            file: Arc::new(QueuedFile::new(directory.join("settings.json"))),
             writable: true,
-        })
+        }
     }
 
     /// Where the original file is kept when some of its settings could not be read.
@@ -391,13 +385,26 @@ mod tests {
 
     fn test_store() -> (tempfile::TempDir, SettingsStore) {
         let directory = tempfile::tempdir().expect("settings directory");
-        let file = crate::files::QueuedFile::new(directory.path().join("settings.json"));
-        let store = SettingsStore {
-            file: std::sync::Arc::new(file),
-            writable: true,
-        };
+        let store = SettingsStore::new(directory.path());
 
         (directory, store)
+    }
+
+    #[test]
+    fn all_application_files_follow_the_supplied_data_directory() {
+        let directory = std::path::Path::new("Application Support/Halfstep");
+        let store = SettingsStore::new(directory);
+
+        assert_eq!(store.file.path(), directory.join("settings.json"));
+        assert_eq!(
+            store.history_path(),
+            directory.join("conversations.sqlite3")
+        );
+        assert_eq!(
+            store.catalog_cache_path(),
+            directory.join("model-catalogs.json")
+        );
+        assert_eq!(store.data_dir().as_deref(), Some(directory));
     }
 
     #[test]

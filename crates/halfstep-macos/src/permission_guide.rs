@@ -14,16 +14,15 @@ use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
     msg_send,
     rc::Retained,
-    runtime::{AnyClass, AnyObject, ProtocolObject},
+    runtime::{AnyObject, ProtocolObject},
     sel,
 };
 use objc2_app_kit::{
     NSAccessibility, NSBackingStoreType, NSButton, NSColor, NSDragOperation, NSDraggingContext,
     NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent, NSFont, NSFontWeightSemibold,
-    NSGlassEffectView, NSGlassEffectViewStyle, NSImage, NSImageScaling, NSImageView,
-    NSLineBreakMode, NSPanel, NSPopUpMenuWindowLevel, NSRunningApplication, NSScreen, NSTextField,
-    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
-    NSVisualEffectView, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSPanel, NSPopUpMenuWindowLevel,
+    NSRunningApplication, NSScreen, NSTextField, NSView, NSWindowCollectionBehavior,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_graphics::{
     CGPreflightScreenCaptureAccess, CGWindowListCopyWindowInfo, CGWindowListOption,
@@ -32,6 +31,11 @@ use objc2_core_graphics::{
 use objc2_foundation::{
     NSArray, NSBundle, NSDictionary, NSFileManager, NSNumber, NSObjectProtocol, NSPoint, NSRect,
     NSSize, NSString, NSTimer, NSURL, ns_string,
+};
+
+use crate::{
+    material::{glass_view, vibrancy_view},
+    screen_capture::contains,
 };
 
 /// Opens Privacy & Security > Screen & System Audio Recording (macOS 13 and later).
@@ -51,7 +55,6 @@ const CARD_SIZE: NSSize = NSSize::new(420.0, 76.0);
 const TILE_SIZE: f64 = 48.0;
 const PADDING: f64 = 14.0;
 const CLOSE_SIZE: f64 = 16.0;
-const CORNER_RADIUS: f64 = 18.0;
 /// Space between the card and the System Settings window.
 const GAP: f64 = 12.0;
 /// System Settings' list pane sits right of its sidebar; its center is near this
@@ -327,27 +330,13 @@ fn material(
     bounds: NSRect,
     main_thread: MainThreadMarker,
 ) -> Retained<NSView> {
-    if AnyClass::get(c"NSGlassEffectView").is_some() {
-        let glass = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(main_thread), bounds);
-        glass.setStyle(NSGlassEffectViewStyle::Regular);
-        glass.setCornerRadius(CORNER_RADIUS);
+    if let Some(glass) = glass_view(bounds, main_thread) {
         glass.setContentView(Some(&content));
 
         return Retained::into_super(glass);
     }
 
-    let vibrancy =
-        NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(main_thread), bounds);
-    vibrancy.setMaterial(NSVisualEffectMaterial::HUDWindow);
-    vibrancy.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-    vibrancy.setState(NSVisualEffectState::Active);
-    vibrancy.setWantsLayer(true);
-
-    if let Some(layer) = vibrancy.layer() {
-        layer.setCornerRadius(CORNER_RADIUS);
-        layer.setMasksToBounds(true);
-    }
-
+    let vibrancy = vibrancy_view(bounds, main_thread);
     vibrancy.addSubview(&content);
 
     Retained::into_super(vibrancy)
@@ -500,13 +489,6 @@ fn panel_screen_frame(window: NSRect) -> NSRect {
     containing
         .or_else(|| NSScreen::mainScreen(main_thread))
         .map_or(window, |screen| screen.visibleFrame())
-}
-
-fn contains(rect: NSRect, point: NSPoint) -> bool {
-    point.x >= rect.origin.x
-        && point.x < rect.origin.x + rect.size.width
-        && point.y >= rect.origin.y
-        && point.y < rect.origin.y + rect.size.height
 }
 
 /// The main System Settings window in AppKit screen coordinates, or `None` while it is
