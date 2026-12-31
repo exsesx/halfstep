@@ -24,5 +24,8 @@ objc2-screen-capture-kit = { workspace = true, features = ["SCError", "SCScreens
 raw-window-handle = { workspace = true, features = ["std"] }
 resvg.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

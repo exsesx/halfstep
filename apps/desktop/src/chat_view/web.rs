@@ -649,7 +649,7 @@ fn cut(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat_view::{ChatView, alignment_tests::fixture_with};
+    use crate::chat_view::{ChatView, fixtures::fixture_with};
     use gpui_kit::{TestAppContext, VisualTestContext, size};
     use halfstep_core::SessionSnapshot;
 
@@ -913,10 +913,7 @@ mod tests {
         session: SessionSnapshot,
         cx: &mut TestAppContext,
     ) -> (VisualTestContext, gpui_kit::Entity<ChatView>) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, view) = crate::test_support::open_window(
             cx,
             Some(size(px(WINDOW_WIDTH), px(480.))),

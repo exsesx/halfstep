@@ -1004,10 +1004,7 @@ mod tests {
 
     #[gpui::test]
     fn a_pdf_keeps_its_frame_across_pages_and_centers_its_zoom(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, viewer) =
             crate::test_support::open_window(cx, Some(size(px(500.), px(600.))), |_, cx| {
                 let mut preview = ImagePreview::new(
@@ -1057,10 +1054,7 @@ mod tests {
     fn a_pdf_names_the_page_it_shows(cx: &mut TestAppContext) {
         let page_size = size(px(1700.), px(2000.));
         let page = || bgra_image(vec![u8::MAX; 4], 1, 1).expect("a one-pixel page");
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, viewer) = crate::test_support::open_window(cx, None, |_, cx| {
             let mut preview =
                 ImagePreview::new("report.pdf".into(), test_image().into(), page_size, cx);
@@ -1192,9 +1186,8 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> (VisualTestContext, Rc<RefCell<WeakEntity<ImagePreview>>>) {
         let newest = Rc::new(RefCell::new(WeakEntity::new_invalid()));
+        crate::test_support::init(cx);
         cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
             let newest = Rc::clone(&newest);
             cx.observe_new(move |_: &mut ImagePreview, _, cx| {
                 *newest.borrow_mut() = cx.weak_entity();
@@ -1421,10 +1414,7 @@ mod tests {
 
     #[gpui::test]
     fn rendered_controls_and_native_gestures_update_the_same_viewport(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, viewer) =
             crate::test_support::open_window(cx, Some(size(px(400.), px(600.))), |_, cx| {
                 ImagePreview::new(

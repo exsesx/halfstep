@@ -113,15 +113,8 @@ mod tests {
 
     #[test]
     fn replacing_a_file_leaves_no_partial_file() {
-        let directory = std::env::temp_dir().join(format!(
-            "halfstep-files-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time after epoch")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&directory).expect("create test directory");
+        let root = tempfile::tempdir().expect("test directory");
+        let directory = root.path();
         let path = directory.join("chat.json");
         std::fs::write(&path, "old").expect("write earlier file");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
@@ -136,7 +129,7 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o600, "the replacement keeps the permissions");
         assert_eq!(
-            std::fs::read_dir(&directory)
+            std::fs::read_dir(directory)
                 .expect("list directory")
                 .count(),
             1,
@@ -153,7 +146,7 @@ mod tests {
             "a file cannot replace a non-empty directory"
         );
         assert_eq!(
-            std::fs::read_dir(&directory)
+            std::fs::read_dir(directory)
                 .expect("list directory")
                 .count(),
             2,
@@ -163,20 +156,12 @@ mod tests {
             std::fs::read_to_string(occupied.join("kept")).expect("read kept file"),
             "kept"
         );
-        std::fs::remove_dir_all(&directory).expect("test cleanup");
     }
 
     #[test]
     fn a_queued_file_writes_only_the_newest_save() {
-        let directory = std::env::temp_dir().join(format!(
-            "halfstep-queued-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time after epoch")
-                .as_nanos()
-        ));
-        let file = QueuedFile::new(directory.join("nested/settings.json"));
+        let directory = tempfile::tempdir().expect("test directory");
+        let file = QueuedFile::new(directory.path().join("nested/settings.json"));
 
         file.queue(b"first".to_vec());
         file.queue(b"second".to_vec());
@@ -189,21 +174,12 @@ mod tests {
             std::fs::read_to_string(file.path()).expect("read file"),
             "second"
         );
-        std::fs::remove_dir_all(&directory).expect("test cleanup");
     }
 
     #[test]
     fn a_failed_queued_write_is_retried_without_a_new_save() {
-        let directory = std::env::temp_dir().join(format!(
-            "halfstep-queued-retry-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time after epoch")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&directory).expect("create test directory");
-        let blocker = directory.join("blocked");
+        let directory = tempfile::tempdir().expect("test directory");
+        let blocker = directory.path().join("blocked");
         std::fs::write(&blocker, "a file where the folder belongs").expect("block folder");
         let file = QueuedFile::new(blocker.join("settings.json"));
 
@@ -218,6 +194,5 @@ mod tests {
             std::fs::read_to_string(file.path()).expect("read file"),
             "instructions"
         );
-        std::fs::remove_dir_all(&directory).expect("test cleanup");
     }
 }

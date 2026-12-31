@@ -245,7 +245,7 @@ mod tests {
     use gpui_kit::{App, AppContext, TestAppContext, VisualTestContext, px, size};
 
     use super::*;
-    use crate::{appearance::UiMetrics, chat_view::alignment_tests::fixture};
+    use crate::chat_view::fixtures::fixture;
 
     /// Hands the session's sink to the test, which then speaks for it.
     #[derive(Clone, Default)]
@@ -307,10 +307,7 @@ mod tests {
     }
 
     fn open(cx: &mut TestAppContext) -> (VisualTestContext, Entity<ChatView>, FakeRecognizer) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let recognizer = FakeRecognizer::default();
         let (window, view) =
             crate::test_support::open_window(cx, Some(size(px(440.), px(600.))), |window, cx| {

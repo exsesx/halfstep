@@ -1,44 +1,18 @@
-use std::path::PathBuf;
-mod support;
+pub mod support;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use halfstep_core::{
-    Backend, BackendError, BackendFuture, ChatEngine, ChatRequest, ChatStream,
-    DEFAULT_COMPACT_AT_PERCENT, EngineConfig, EngineEvent, EngineSettings, FailureKind, InputMode,
-    ModelEffort, ModelSelection, Provider, ReasoningEffort, RequestPurpose, SessionId,
-    SessionSnapshot, StreamEvent,
+    Backend, BackendError, BackendFuture, ChatEngine, ChatRequest, DEFAULT_COMPACT_AT_PERCENT,
+    EngineConfig, EngineEvent, EngineSettings, FailureKind, InputMode, ModelEffort, ModelSelection,
+    ReasoningEffort, RequestPurpose, SessionId, SessionSnapshot, StreamEvent,
 };
+use support::{Attempt, TestDb, model};
 use tokio::runtime::Handle;
 
 /// Small enough that a few kilobyte-sized turns overflow it.
 const BUDGET: usize = 8 * 1024;
-
-struct TestDb(PathBuf);
-
-impl TestDb {
-    fn new() -> Self {
-        Self(std::env::temp_dir().join(format!(
-            "halfstep-compaction-{}.sqlite",
-            uuid::Uuid::new_v4()
-        )))
-    }
-}
-
-impl Drop for TestDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
-    }
-}
-
-struct Attempt {
-    request: ChatRequest,
-    output: Sender<Result<StreamEvent, BackendError>>,
-}
 
 impl Attempt {
     fn summarizing(&self) -> bool {
@@ -53,16 +27,7 @@ impl Attempt {
     }
 
     async fn reply(&self, text: &str) {
-        self.output
-            .send(Ok(StreamEvent::TextDelta(text.to_owned())))
-            .await
-            .expect("active stream accepts text");
-        self.output
-            .send(Ok(StreamEvent::Completed {
-                finish_reason: Some("stop".to_owned()),
-            }))
-            .await
-            .expect("active stream accepts its terminator");
+        support::complete(self, text).await;
     }
 }
 
@@ -73,18 +38,7 @@ struct TestBackend {
 
 impl Backend for TestBackend {
     fn stream(&self, request: ChatRequest) -> BackendFuture<'_> {
-        Box::pin(async move {
-            let (output, receiver) = async_channel::bounded(8);
-            self.requests
-                .send(Attempt { request, output })
-                .await
-                .map_err(|_| BackendError::new(FailureKind::Interrupted, "test closed"))?;
-            let stream = futures_util::stream::unfold(receiver, |receiver| async move {
-                receiver.recv().await.ok().map(|event| (event, receiver))
-            });
-
-            Ok(Box::pin(stream) as ChatStream)
-        })
+        support::stream(&self.requests, request)
     }
 
     fn context_window(&self, _selection: &ModelSelection) -> Option<usize> {
@@ -152,26 +106,14 @@ impl Fixture {
     }
 
     async fn attempt(&self) -> Attempt {
-        tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
-            .await
-            .expect("provider attempt is scheduled")
-            .expect("test backend stays open")
+        support::next_attempt(&self.requests).await
     }
 
     async fn wait_for(&self, condition: impl Fn(&SessionSnapshot) -> bool) -> SessionSnapshot {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(session) =
-                    support::follow(self.events.recv().await.expect("worker stays open"))
-                    && session.id == self.session
-                    && condition(&session)
-                {
-                    return session;
-                }
-            }
+        support::wait_for(&self.events, |session| {
+            session.id == self.session && condition(session)
         })
         .await
-        .expect("expected transition occurs")
     }
 
     /// Sends four kilobyte-sized turns; the fifth input no longer fits verbatim.
@@ -186,15 +128,6 @@ impl Fixture {
         }
 
         self.send(&turn_text("question", 5), InputMode::Queue).await;
-    }
-}
-
-fn model() -> ModelSelection {
-    ModelSelection {
-        provider: Provider::OpenAi,
-        model: "fixture-model".to_owned(),
-        account_id: None,
-        display_name: None,
     }
 }
 

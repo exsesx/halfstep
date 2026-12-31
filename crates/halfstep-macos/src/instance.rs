@@ -163,31 +163,18 @@ pub(super) fn open_notification_name() -> &'static NSString {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::atomic::{AtomicU64, Ordering},
-        time::{SystemTime, UNIX_EPOCH},
-    };
-
     use super::*;
 
-    static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+    fn test_directory() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().expect("test directory");
+        let directory = root.path().join("Halfstep");
 
-    fn test_directory() -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("test clock is after Unix epoch")
-            .as_nanos();
-        let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
-
-        env::temp_dir().join(format!(
-            "halfstep-instance-{}-{nonce}-{sequence}",
-            std::process::id()
-        ))
+        (root, directory)
     }
 
     #[test]
     fn exclusive_owner_blocks_another_handle_and_releases_when_dropped() {
-        let directory = test_directory();
+        let (_root, directory) = test_directory();
         let primary = InstanceGuard::try_acquire(&directory)
             .expect("open primary lock")
             .expect("first instance acquires lock");
@@ -210,12 +197,11 @@ mod tests {
         );
 
         drop(next);
-        fs::remove_dir_all(directory).expect("remove test directory");
     }
 
     #[test]
     fn storage_errors_are_not_reported_as_an_existing_instance() {
-        let directory = test_directory();
+        let (_root, directory) = test_directory();
         fs::write(&directory, "not a directory").expect("create obstructing test file");
 
         let result = InstanceGuard::try_acquire(&directory);
@@ -224,12 +210,11 @@ mod tests {
             result.is_err(),
             "unusable storage must stop startup with an error"
         );
-        fs::remove_file(directory).expect("remove test file");
     }
 
     #[test]
     fn retry_acquires_after_a_terminating_instance_releases_its_lock() {
-        let directory = test_directory();
+        let (_root, directory) = test_directory();
         let primary = InstanceGuard::try_acquire(&directory)
             .expect("open primary lock")
             .expect("first instance acquires lock");
@@ -244,12 +229,11 @@ mod tests {
 
         release.join().expect("release thread");
         drop(next);
-        fs::remove_dir_all(directory).expect("remove test directory");
     }
 
     #[test]
     fn retry_defers_to_an_instance_that_keeps_running() {
-        let directory = test_directory();
+        let (_root, directory) = test_directory();
         let primary = InstanceGuard::try_acquire(&directory)
             .expect("open primary lock")
             .expect("first instance acquires lock");
@@ -259,12 +243,11 @@ mod tests {
 
         assert!(next.is_none());
         drop(primary);
-        fs::remove_dir_all(directory).expect("remove test directory");
     }
 
     #[test]
     fn ready_instance_defers_immediately_without_waiting() {
-        let directory = test_directory();
+        let (_root, directory) = test_directory();
         let mut primary = InstanceGuard::try_acquire(&directory)
             .expect("open primary lock")
             .expect("first instance acquires lock");
@@ -280,6 +263,5 @@ mod tests {
             "ready owner should not make a relaunch wait"
         );
         drop(primary);
-        fs::remove_dir_all(directory).expect("remove test directory");
     }
 }

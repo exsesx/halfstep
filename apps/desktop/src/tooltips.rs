@@ -505,7 +505,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{EXIT_DURATION, WARM_WINDOW, are_neighbors, tooltip};
-    use crate::{appearance::UiMetrics, icon_button, panel_header};
+    use crate::{icon_button, panel_header};
     use gpui_kit::component::{h_flex, v_flex};
     use gpui_kit::{
         Bounds, Context, Entity, Pixels, Point, Render, TestAppContext, VisualTestContext, Window,
@@ -550,11 +550,9 @@ mod tests {
     }
 
     fn open(cx: &mut TestAppContext) -> (VisualTestContext, Entity<Harness>) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-            cx.set_reduce_motion(true);
-        });
+        crate::test_support::init(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+
         let (window, harness) =
             crate::test_support::open_window(cx, Some(size(px(440.), px(460.))), |_, _| Harness {
                 shows_back: true,

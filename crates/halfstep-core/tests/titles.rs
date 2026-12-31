@@ -1,42 +1,20 @@
 //! Model-written conversation titles, with a synthetic backend.
 
-mod support;
+pub mod support;
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use halfstep_core::{
-    Backend, BackendError, BackendFuture, ChatEngine, ChatError, ChatRequest, ChatStream,
-    CredentialId, EngineEvent, EngineSettings, FailureKind, InputMode, ModelEffort, ModelSelection,
-    Provider, ReasoningEffort, RequestPurpose, Role, RunStatus, SessionSnapshot, StreamEvent,
+    Backend, BackendError, BackendFuture, ChatEngine, ChatError, ChatRequest, CredentialId,
+    EngineEvent, EngineSettings, FailureKind, InputMode, ModelEffort, ModelSelection, Provider,
+    ReasoningEffort, RequestPurpose, Role, RunStatus, SessionSnapshot, StreamEvent,
     next_message_request,
 };
+use support::{Attempt, TestDb, complete, next_attempt, wait_for};
 use tokio::runtime::Handle;
-
-struct TestDb(PathBuf);
-
-impl TestDb {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-
-        Self(std::env::temp_dir().join(format!(
-            "halfstep-titles-{}-{sequence}.sqlite",
-            std::process::id()
-        )))
-    }
-}
-
-impl Drop for TestDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
-    }
-}
 
 struct TestBackend {
     requests: Sender<Attempt>,
@@ -46,27 +24,9 @@ struct TestBackend {
     credential_id: Mutex<CredentialId>,
 }
 
-struct Attempt {
-    request: ChatRequest,
-    output: Sender<Result<StreamEvent, BackendError>>,
-}
-
 impl Backend for TestBackend {
     fn stream(&self, request: ChatRequest) -> BackendFuture<'_> {
-        Box::pin(async move {
-            let (output, receiver) = async_channel::bounded(8);
-            self.requests
-                .send(Attempt { request, output })
-                .await
-                .map_err(|_| {
-                    BackendError::new(FailureKind::Interrupted, "test controller closed")
-                })?;
-            let stream = futures_util::stream::unfold(receiver, |receiver| async move {
-                receiver.recv().await.ok().map(|event| (event, receiver))
-            });
-
-            Ok(Box::pin(stream) as ChatStream)
-        })
+        support::stream(&self.requests, request)
     }
 
     fn title_model(&self, chat: &ModelSelection) -> Option<ModelSelection> {
@@ -123,13 +83,6 @@ fn model() -> ModelSelection {
     }
 }
 
-async fn next_attempt(requests: &Receiver<Attempt>) -> Attempt {
-    tokio::time::timeout(Duration::from_secs(5), requests.recv())
-        .await
-        .expect("provider attempt should be scheduled")
-        .expect("test backend remains open")
-}
-
 impl Fixture {
     /// A session read after completion waits for the worker's synchronous title
     /// selection, even if a spawned request hasn't reached the backend yet.
@@ -146,38 +99,6 @@ impl Fixture {
 
         current
     }
-}
-
-async fn wait_for(
-    events: &Receiver<EngineEvent>,
-    condition: impl Fn(&SessionSnapshot) -> bool,
-) -> SessionSnapshot {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(session) = support::follow(events.recv().await.expect("worker stays open"))
-                && condition(&session)
-            {
-                return session;
-            }
-        }
-    })
-    .await
-    .expect("expected session transition should occur")
-}
-
-async fn complete(attempt: &Attempt, text: &str) {
-    attempt
-        .output
-        .send(Ok(StreamEvent::TextDelta(text.to_owned())))
-        .await
-        .expect("active stream accepts text");
-    attempt
-        .output
-        .send(Ok(StreamEvent::Completed {
-            finish_reason: Some("stop".to_owned()),
-        }))
-        .await
-        .expect("active stream accepts terminal event");
 }
 
 /// Sends `text` and finishes its reply, returning the reply's request.

@@ -1608,10 +1608,7 @@ mod tests {
     #[gpui::test]
     async fn a_failed_pause_prevents_the_credential_change(cx: &mut gpui_kit::TestAppContext) {
         cx.executor().allow_parking();
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -1699,19 +1696,16 @@ mod tests {
         }
     }
 
-    fn test_cache() -> CatalogCache {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    fn test_cache() -> (tempfile::TempDir, CatalogCache) {
+        let directory = tempfile::tempdir().expect("catalog directory");
+        let cache = CatalogCache::new(directory.path().join("model-catalogs.json"));
 
-        CatalogCache::new(std::env::temp_dir().join(format!(
-            "halfstep-catalogs-{}-{sequence}/model-catalogs.json",
-            std::process::id()
-        )))
+        (directory, cache)
     }
 
     #[test]
     fn saved_catalogs_load_at_the_next_launch_with_their_accounts() {
-        let cache = test_cache();
+        let (_directory, cache) = test_cache();
         let mut catalogs = HashMap::new();
         catalogs.insert(
             Provider::ChatGpt,
@@ -1725,13 +1719,11 @@ mod tests {
         let loaded = cache.load();
 
         assert_eq!(loaded, catalogs);
-        fs::remove_dir_all(cache.file.path().parent().unwrap()).expect("test cleanup");
     }
 
     #[test]
     fn legacy_catalogs_load_and_live_limits_survive_save() {
-        let cache = test_cache();
-        fs::create_dir_all(cache.file.path().parent().unwrap()).unwrap();
+        let (_directory, cache) = test_cache();
         let old = serde_json::json!([{
             "provider": Provider::Anthropic,
             "account_id": null,
@@ -1747,13 +1739,11 @@ mod tests {
         cache.save(&catalogs).unwrap();
 
         assert_eq!(cache.load(), catalogs);
-        fs::remove_dir_all(cache.file.path().parent().unwrap()).unwrap();
     }
 
     #[test]
     fn an_unreadable_cache_is_empty_and_a_saved_catalog_of_another_account_is_dropped() {
-        let cache = test_cache();
-        fs::create_dir_all(cache.file.path().parent().unwrap()).unwrap();
+        let (_directory, cache) = test_cache();
         fs::write(cache.file.path(), b"not json").unwrap();
 
         assert!(cache.load().is_empty());
@@ -1773,7 +1763,6 @@ mod tests {
 
         assert!(invalidated.catalog);
         assert!(state.catalogs.is_empty());
-        fs::remove_dir_all(cache.file.path().parent().unwrap()).expect("test cleanup");
     }
 
     #[test]

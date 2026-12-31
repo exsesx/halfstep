@@ -258,11 +258,10 @@ mod tests {
     use gpui_kit::{Entity, TestAppContext};
 
     use super::*;
-    use crate::chat_view::alignment_tests::fixture;
+    use crate::chat_view::fixtures::fixture;
 
     fn chat(cx: &mut TestAppContext) -> Entity<ChatView> {
-        cx.update(gpui_kit::init);
-        cx.set_global(UiMetrics::default());
+        crate::test_support::init(cx);
 
         crate::test_support::open_window(cx, None, fixture).1
     }

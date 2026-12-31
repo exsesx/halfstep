@@ -53,14 +53,11 @@ mod tests {
     use gpui_kit::{TestAppContext, VisualTestContext, component::WindowExt as _, px, size};
 
     use super::*;
-    use crate::{appearance::UiMetrics, chat_view::alignment_tests::fixture};
+    use crate::chat_view::fixtures::fixture;
 
     #[gpui::test]
     fn asking_while_a_request_runs_says_to_try_again(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, view) =
             crate::test_support::open_window(cx, Some(size(px(440.), px(600.))), |window, cx| {
                 let mut view = fixture(window, cx);

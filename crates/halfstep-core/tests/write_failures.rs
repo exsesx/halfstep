@@ -1,34 +1,19 @@
 //! Failed writes while a reply streams, injected with a trigger that refuses journal rows.
 
-mod support;
+pub mod support;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 use halfstep_core::{
-    Backend, BackendError, BackendFuture, ChatEngine, ChatError, ChatRequest, ChatStream,
-    EngineEvent, FailureKind, InputMode, MessageStatus, ModelSelection, Provider, Role, RunStatus,
+    Backend, ChatEngine, ChatError, EngineEvent, InputMode, MessageStatus, Role, RunStatus,
     SessionId, SessionSnapshot, StreamEvent,
 };
-use rusqlite::Connection;
+use support::{Attempt, TestDb, backend, model, next_attempt, wait_for};
 use tokio::runtime::Handle;
 
-struct TestDb(PathBuf);
-
 impl TestDb {
-    fn new() -> Self {
-        Self(std::env::temp_dir().join(format!(
-            "halfstep-write-failures-{}.sqlite",
-            uuid::Uuid::new_v4()
-        )))
-    }
-
-    fn connect(&self) -> Connection {
-        Connection::open(&self.0).expect("open fixture database directly")
-    }
-
     /// Fails every journal insert, and so every checkpoint and commit, as a full disk would.
     fn refuse_writes(&self) {
         self.connect()
@@ -58,82 +43,12 @@ impl TestDb {
 
         serde_json::from_str(&snapshot).expect("decode stored snapshot")
     }
-
-    fn journal_kinds(&self, id: SessionId) -> Vec<String> {
-        let connection = self.connect();
-        let mut statement = connection
-            .prepare("SELECT payload FROM events WHERE session_id = ?1 ORDER BY sequence")
-            .expect("prepare journal query");
-
-        statement
-            .query_map([id.to_string()], |row| row.get::<_, String>(0))
-            .expect("query journal")
-            .map(|payload| {
-                let payload: serde_json::Value =
-                    serde_json::from_str(&payload.expect("read payload")).expect("JSON");
-
-                payload["kind"].as_str().expect("event kind").to_owned()
-            })
-            .collect()
-    }
-}
-
-impl Drop for TestDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
-    }
-}
-
-struct TestBackend(Sender<Attempt>);
-
-struct Attempt {
-    output: Sender<Result<StreamEvent, BackendError>>,
-}
-
-impl Backend for TestBackend {
-    fn stream(&self, _request: ChatRequest) -> BackendFuture<'_> {
-        Box::pin(async move {
-            let (output, receiver) = async_channel::bounded(8);
-            self.0.send(Attempt { output }).await.map_err(|_| {
-                BackendError::new(FailureKind::Interrupted, "test controller closed")
-            })?;
-            let stream = futures_util::stream::unfold(receiver, |receiver| async move {
-                receiver.recv().await.ok().map(|event| (event, receiver))
-            });
-
-            Ok(Box::pin(stream) as ChatStream)
-        })
-    }
-}
-
-fn backend() -> (Arc<dyn Backend>, Receiver<Attempt>) {
-    let (sender, receiver) = async_channel::bounded(8);
-
-    (Arc::new(TestBackend(sender)), receiver)
-}
-
-fn model() -> ModelSelection {
-    ModelSelection {
-        provider: Provider::OpenAi,
-        model: "fixture-model".to_owned(),
-        account_id: None,
-        display_name: None,
-    }
 }
 
 async fn open(database: &TestDb, backend: &Arc<dyn Backend>) -> ChatEngine {
     ChatEngine::open(&database.0, backend.clone(), &Handle::current())
         .await
         .expect("open test storage")
-}
-
-async fn next_attempt(requests: &Receiver<Attempt>) -> Attempt {
-    tokio::time::timeout(Duration::from_secs(5), requests.recv())
-        .await
-        .expect("provider attempt should be scheduled")
-        .expect("test backend remains open")
 }
 
 async fn assert_no_attempt(requests: &Receiver<Attempt>, why: &str) {
@@ -149,20 +64,13 @@ async fn stream_text(attempt: &Attempt, events: &Receiver<EngineEvent>, text: &s
         .await
         .expect("stream accepts text");
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(session) = support::follow(events.recv().await.expect("worker open"))
-                && session
-                    .messages
-                    .iter()
-                    .any(|message| message.content == whole)
-            {
-                return;
-            }
-        }
+    wait_for(events, |session| {
+        session
+            .messages
+            .iter()
+            .any(|message| message.content == whole)
     })
-    .await
-    .expect("streamed text arrives");
+    .await;
 }
 
 /// Waits for the worker to report a refused write; the periodic checkpoint finds it.

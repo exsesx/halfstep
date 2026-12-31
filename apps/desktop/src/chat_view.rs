@@ -3460,12 +3460,8 @@ fn compact_count(count: usize) -> String {
 }
 
 #[cfg(test)]
-mod alignment_tests {
+mod fixtures {
     use super::*;
-    use gpui_kit::component::{Theme, WindowExt as _};
-    use gpui_kit::{
-        AppContext, Bounds, ClipboardItem, Focusable, TestAppContext, VisualTestContext, size,
-    };
 
     pub(super) fn fixture(window: &mut Window, cx: &mut Context<ChatView>) -> ChatView {
         let session: SessionSnapshot = crate::test_support::snapshot(serde_json::json!({
@@ -3556,10 +3552,19 @@ mod alignment_tests {
             draft_empty: true,
         }
     }
+}
+
+#[cfg(test)]
+mod alignment_tests {
+    use super::fixtures::{fixture, fixture_with};
+    use super::*;
+    use gpui_kit::component::{Theme, WindowExt as _};
+    use gpui_kit::{Bounds, ClipboardItem, Focusable, TestAppContext, VisualTestContext, size};
 
     #[gpui::test]
     fn the_transcript_is_dated_once_per_day(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
+        crate::test_support::init(cx);
+
         let day = 86_400_000_i64;
         let message = |id: u8, role: &str, at: i64| {
             serde_json::json!({
@@ -3580,7 +3585,7 @@ mod alignment_tests {
                 message(4, "User", 12 * day),
             ],
         }));
-        cx.set_global(UiMetrics::default());
+
         let (window, _) =
             crate::test_support::open_window(cx, Some(size(px(520.), px(900.))), |window, cx| {
                 fixture_with(session, window, cx)
@@ -3606,8 +3611,7 @@ mod alignment_tests {
 
     #[gpui::test]
     fn context_usage_is_counted_again_when_what_it_counts_changes(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        cx.set_global(UiMetrics::default());
+        crate::test_support::init(cx);
         let (window, view) = crate::test_support::open_window(cx, None, fixture);
         let mut window_cx = VisualTestContext::from_window(window, cx);
 
@@ -3634,8 +3638,7 @@ mod alignment_tests {
 
     #[gpui::test]
     fn a_dismissed_error_stays_hidden_until_it_changes(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        cx.set_global(UiMetrics::default());
+        crate::test_support::init(cx);
         let (window, view) = crate::test_support::open_window(cx, None, fixture);
         let mut window_cx = VisualTestContext::from_window(window, cx);
         let receive = |window_cx: &mut VisualTestContext, error: Option<&str>| {
@@ -3668,8 +3671,7 @@ mod alignment_tests {
 
     #[gpui::test]
     fn tabbing_to_a_hidden_copy_button_shows_its_row(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        cx.set_global(UiMetrics::default());
+        crate::test_support::init(cx);
         let (window, view) =
             crate::test_support::open_window(cx, Some(size(px(440.), px(900.))), fixture);
         let mut window_cx = VisualTestContext::from_window(window, cx);
@@ -3702,7 +3704,8 @@ mod alignment_tests {
 
     #[gpui::test]
     fn a_stopped_reply_leads_its_footer_with_the_status(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
+        crate::test_support::init(cx);
+
         let session: SessionSnapshot = crate::test_support::snapshot(serde_json::json!({
             "id": "00000000-0000-0000-0000-000000000001",
             "title": "Stopped fixture",
@@ -3714,7 +3717,7 @@ mod alignment_tests {
                  "status": "Interrupted", "created_at_ms": 0, "run_id": null}
             ],
         }));
-        cx.set_global(UiMetrics::default());
+
         let (window, _) =
             crate::test_support::open_window(cx, Some(size(px(520.), px(640.))), |window, cx| {
                 fixture_with(session, window, cx)
@@ -3743,7 +3746,8 @@ mod alignment_tests {
 
     #[gpui::test]
     fn a_sent_message_with_code_gets_a_wide_bubble(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
+        crate::test_support::init(cx);
+
         let session: SessionSnapshot = crate::test_support::snapshot(serde_json::json!({
             "id": "00000000-0000-0000-0000-000000000001",
             "title": "Code bubble fixture",
@@ -3756,7 +3760,7 @@ mod alignment_tests {
                 "run_id": null
             }],
         }));
-        cx.set_global(UiMetrics::default());
+
         let (window, _) =
             crate::test_support::open_window(cx, Some(size(px(520.), px(640.))), |window, cx| {
                 fixture_with(session, window, cx)
@@ -3899,7 +3903,7 @@ mod alignment_tests {
         cx: &mut TestAppContext,
     ) -> (f32, Option<Bounds<Pixels>>) {
         let display_name = display_name.to_owned();
-        cx.set_global(UiMetrics::default());
+
         let (window, _view) =
             crate::test_support::open_window(cx, Some(size(px(440.), px(800.))), |window, cx| {
                 let mut view = fixture(window, cx);
@@ -3962,7 +3966,7 @@ mod alignment_tests {
 
     #[gpui::test]
     fn the_model_label_uses_the_room_its_row_has(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
+        crate::test_support::init(cx);
 
         let (cut_before, _) = model_label_layout("Claude Opus 5.5 Extended", None, cx);
         let (longer, _) = model_label_layout("Claude Opus 5.5 Extended Thinking", None, cx);
@@ -3984,7 +3988,7 @@ mod alignment_tests {
 
     #[gpui::test]
     fn a_chosen_effort_shows_whole_beside_a_truncated_model_name(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
+        crate::test_support::init(cx);
 
         let (_, unchosen) = model_label_layout("Claude Opus 5.5", None, cx);
         let (_, short) = model_label_layout("Claude Opus 5.5", Some(ReasoningEffort::XHigh), cx);
@@ -4219,10 +4223,7 @@ mod alignment_tests {
     }
 
     fn open_queue_fixture(cx: &mut TestAppContext) -> (VisualTestContext, Entity<ChatView>) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, view) =
             crate::test_support::open_window(cx, Some(size(px(440.), px(1200.))), |window, cx| {
                 fixture_with(pending_tray::tests::queued_session(), window, cx)
@@ -4526,16 +4527,11 @@ mod alignment_tests {
     struct TestEngine {
         runtime: tokio::runtime::Runtime,
         engine: ChatEngine,
-        database: PathBuf,
     }
 
     impl Drop for TestEngine {
         fn drop(&mut self) {
             let _ = self.runtime.block_on(self.engine.close());
-
-            for suffix in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{suffix}", self.database.display()));
-            }
         }
     }
 
@@ -4548,16 +4544,12 @@ mod alignment_tests {
             .enable_all()
             .build()
             .expect("runtime");
-        let database =
-            std::env::temp_dir().join(format!("halfstep-chat-view-{}.sqlite", std::process::id()));
+        let directory = tempfile::tempdir().expect("database directory");
+        let database = directory.path().join("chat.sqlite");
         let engine = ChatEngine::open(&database, Arc::new(HiBackend), runtime.handle())
             .await
             .expect("open engine");
-        let fixture = TestEngine {
-            runtime,
-            engine,
-            database,
-        };
+        let fixture = TestEngine { runtime, engine };
         let engine = &fixture.engine;
         let first = engine
             .create_session("First".to_owned())
@@ -4570,10 +4562,7 @@ mod alignment_tests {
             .expect("manual title prevents automatic retitling");
         let events = engine.subscribe().await.expect("events");
 
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, view) = crate::test_support::open_window(cx, None, |window, cx| {
             let mut chat = fixture_with(first, window, cx);
             chat.engine = Some(engine.clone());
@@ -4718,10 +4707,7 @@ mod alignment_tests {
         cx: &mut TestAppContext,
         with_card: bool,
     ) -> (VisualTestContext, Entity<ChatView>, Bounds<Pixels>) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, view) =
             crate::test_support::open_window(cx, Some(size(px(520.), px(900.))), fixture);
         let mut window_cx = VisualTestContext::from_window(window, cx);
@@ -5032,10 +5018,7 @@ mod alignment_tests {
 
     #[gpui::test]
     fn hovering_a_link_shows_and_clears_the_url_preview_pill(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(UiMetrics::default());
-        });
+        crate::test_support::init(cx);
         let (window, view) =
             crate::test_support::open_window(cx, Some(size(px(520.), px(600.))), |window, cx| {
                 fixture(window, cx)

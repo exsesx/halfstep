@@ -1,127 +1,22 @@
-use std::path::PathBuf;
-mod support;
+pub mod support;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 use halfstep_core::{
-    Backend, BackendError, BackendFuture, ChatEngine, ChatError, ChatRequest, ChatStream,
-    EngineConfig, EngineEvent, EngineSettings, FailureKind, InputMode, MAX_INSTRUCTIONS_BYTES,
-    MessageId, MessageStatus, ModelSelection, Provider, RequestPurpose, Role, RunStatus, SessionId,
-    SessionSnapshot, StreamEvent, WorkingState, WorkingStateKind,
+    BackendError, ChatEngine, ChatError, EngineConfig, EngineEvent, EngineSettings, FailureKind,
+    InputMode, MAX_INSTRUCTIONS_BYTES, MessageId, MessageStatus, ModelSelection, Provider,
+    RequestPurpose, Role, RunStatus, SessionId, SessionSnapshot, StreamEvent, WorkingState,
+    WorkingStateKind,
 };
 use tokio::runtime::Handle;
 
-struct TestDb(PathBuf);
-
-impl TestDb {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-
-        Self(std::env::temp_dir().join(format!(
-            "halfstep-core-{}-{sequence}.sqlite",
-            std::process::id()
-        )))
-    }
-}
-
-impl Drop for TestDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
-    }
-}
-
-struct TestBackend {
-    requests: Sender<Attempt>,
-}
-
-struct Attempt {
-    request: ChatRequest,
-    output: Sender<Result<StreamEvent, BackendError>>,
-}
-
-impl Backend for TestBackend {
-    fn stream(&self, request: ChatRequest) -> BackendFuture<'_> {
-        Box::pin(async move {
-            let (output, receiver) = async_channel::bounded(8);
-            self.requests
-                .send(Attempt { request, output })
-                .await
-                .map_err(|_| {
-                    BackendError::new(FailureKind::Interrupted, "test controller closed")
-                })?;
-            let stream = futures_util::stream::unfold(receiver, |receiver| async move {
-                receiver.recv().await.ok().map(|event| (event, receiver))
-            });
-
-            Ok(Box::pin(stream) as ChatStream)
-        })
-    }
-}
-
-fn backend() -> (Arc<dyn Backend>, Receiver<Attempt>) {
-    let (requests, receiver) = async_channel::bounded(8);
-
-    (Arc::new(TestBackend { requests }), receiver)
-}
-
-fn model() -> ModelSelection {
-    ModelSelection {
-        provider: Provider::OpenAi,
-        model: "fixture-model".to_owned(),
-        account_id: None,
-        display_name: None,
-    }
-}
-
-async fn next_attempt(requests: &Receiver<Attempt>) -> Attempt {
-    tokio::time::timeout(Duration::from_secs(5), requests.recv())
-        .await
-        .expect("provider attempt should be scheduled")
-        .expect("test backend remains open")
-}
+use support::{Attempt, TestDb, backend, complete, model, next_attempt, wait_for};
 
 async fn assert_stream_dropped(attempt: &Attempt) {
     tokio::time::timeout(Duration::from_secs(5), attempt.output.closed())
         .await
         .expect("canceling a reply must drop its provider stream");
-}
-
-async fn wait_for(
-    events: &Receiver<EngineEvent>,
-    condition: impl Fn(&SessionSnapshot) -> bool,
-) -> SessionSnapshot {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(session) = support::follow(events.recv().await.expect("worker stays open"))
-                && condition(&session)
-            {
-                return session;
-            }
-        }
-    })
-    .await
-    .expect("expected session transition should occur")
-}
-
-async fn complete(attempt: &Attempt, text: &str) {
-    attempt
-        .output
-        .send(Ok(StreamEvent::TextDelta(text.to_owned())))
-        .await
-        .expect("active stream accepts text");
-    attempt
-        .output
-        .send(Ok(StreamEvent::Completed {
-            finish_reason: Some("stop".to_owned()),
-        }))
-        .await
-        .expect("active stream accepts terminal event");
 }
 
 #[tokio::test]
