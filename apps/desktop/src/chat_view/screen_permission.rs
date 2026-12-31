@@ -188,12 +188,16 @@ impl ChatView {
         let mut actions = h_flex().gap(metrics.spacing(8.)).flex_wrap();
 
         if let Some((id, label)) = primary {
-            actions = actions.child(Button::new(id).primary().small().label(label).on_click(
-                cx.listener(move |this, _, _, cx| match stage {
-                    Stage::Guiding => this.verify_screen_permission(cx),
-                    _ => this.show_permission_guide(cx),
-                }),
-            ));
+            actions = actions.child(
+                Button::new(id)
+                    .primary()
+                    .with_size(metrics.control_size())
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| match stage {
+                        Stage::Guiding => this.verify_screen_permission(cx),
+                        _ => this.show_permission_guide(cx),
+                    })),
+            );
         }
 
         // A restart is what a granted but stale permission needs; resetting the
@@ -202,7 +206,7 @@ impl ChatView {
             actions = actions.child(
                 Button::new("quit-for-screen-recording")
                     .outline()
-                    .small()
+                    .with_size(metrics.control_size())
                     .label("Quit Halfstep")
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::Quit), cx)),
             );
@@ -215,7 +219,7 @@ impl ChatView {
             actions = actions.child(
                 Button::new("reset-screen-recording")
                     .outline()
-                    .small()
+                    .with_size(metrics.control_size())
                     .label("Reset and add again")
                     .on_click(cx.listener(|this, _, _, cx| this.reset_screen_permission(cx))),
             );
@@ -225,7 +229,7 @@ impl ChatView {
             actions = actions.child(
                 Button::new("dismiss-screen-recording")
                     .ghost()
-                    .small()
+                    .with_size(metrics.control_size())
                     .label("Not now")
                     .on_click(cx.listener(|this, _, _, cx| this.dismiss_screen_permission(cx))),
             );
@@ -239,7 +243,7 @@ impl ChatView {
                 .mb(metrics.spacing(8.))
                 .p(metrics.spacing(10.))
                 .gap(metrics.spacing(8.))
-                .rounded_md()
+                .rounded(cx.theme().radius)
                 .bg(cx.theme().secondary)
                 .child(
                     div()

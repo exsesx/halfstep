@@ -1,5 +1,5 @@
 {
-  "max_total": 324,
+  "max_total": 322,
   "files": {
     "apps/desktop/src/appearance.rs": 6,
     "apps/desktop/src/chat_view.rs": 71,
@@ -31,7 +31,7 @@
     "apps/desktop/src/shortcut_recorder.rs": 5,
     "apps/desktop/src/text_preview.rs": 1,
     "apps/desktop/src/tooltips.rs": 16,
-    "apps/desktop/src/ui_kit.rs": 7,
+    "apps/desktop/src/ui_kit.rs": 5,
     "crates/halfstep-core/src/journal.rs": 2,
     "crates/halfstep-core/src/worker.rs": 1,
     "crates/halfstep-core/tests/chat.rs": 3,

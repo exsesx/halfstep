@@ -182,7 +182,7 @@ impl ChatView {
                     .w_full()
                     .px(inset.horizontal)
                     .py(inset.vertical)
-                    .rounded_lg()
+                    .rounded(cx.theme().radius_lg)
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().secondary.opacity(0.94))

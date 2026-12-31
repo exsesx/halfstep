@@ -5,7 +5,7 @@ use std::{
 
 use gpui_kit::component::{
     ActiveTheme, Icon, Selectable, Sizable, Size,
-    button::{Button, ButtonVariants},
+    button::Button,
     h_flex,
     input::{Editor, EditorState},
     marker::{Marker, MarkerContent, MarkerLoadingStyle},
@@ -322,7 +322,7 @@ impl Render for CodeBlockView {
         v_flex()
             .w_full()
             .min_w_0()
-            .rounded_lg()
+            .rounded(cx.theme().radius_lg)
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().muted)
@@ -368,28 +368,29 @@ impl Render for CodeBlockView {
                                         tooltip(
                                             "diagram-expand-hover",
                                             "Expand diagram",
-                                            Button::new("diagram-expand")
-                                                .ghost()
-                                                .small()
-                                                .w(action_size)
-                                                .h(action_size)
-                                                .icon(
-                                                    Icon::new(assets::IconName::Maximize)
-                                                        .size(glyph_size)
-                                                        .transform(Transformation::scale(size(
-                                                            expand_scale,
-                                                            expand_scale,
-                                                        ))),
-                                                )
-                                                .accessibility_id("code-block.expand-diagram")
-                                                .accessibility_label("Expand diagram")
-                                                .on_click(cx.listener(|this, _, window, cx| {
+                                            ui_kit::quiet_icon_button(
+                                                Button::new("diagram-expand"),
+                                                cx,
+                                            )
+                                            .icon(
+                                                Icon::new(assets::IconName::Maximize)
+                                                    .size(glyph_size)
+                                                    .transform(Transformation::scale(size(
+                                                        expand_scale,
+                                                        expand_scale,
+                                                    ))),
+                                            )
+                                            .accessibility_id("code-block.expand-diagram")
+                                            .accessibility_label("Expand diagram")
+                                            .on_click(
+                                                cx.listener(|this, _, window, cx| {
                                                     if let Some(diagram) = &this.diagram {
                                                         diagram.update(cx, |diagram, cx| {
                                                             diagram.expand(window, cx)
                                                         });
                                                     }
-                                                })),
+                                                }),
+                                            ),
                                         )
                                         .on_hover(
                                             cx.listener(|this, hovered, _, cx| {
@@ -402,39 +403,33 @@ impl Render for CodeBlockView {
                             })
                             .when(has_preview, |actions| {
                                 actions.child(
-                                    div()
+                                    tooltip(
+                                        "diagram-source-hover",
+                                        source_label,
+                                        ui_kit::quiet_icon_button(
+                                            Button::new("diagram-source"),
+                                            cx,
+                                        )
                                         .debug_selector(|| "code-block-source".to_owned())
-                                        .child(
-                                            tooltip(
-                                                "diagram-source-hover",
-                                                source_label,
-                                                Button::new("diagram-source")
-                                                    .ghost()
-                                                    .small()
-                                                    .w(action_size)
-                                                    .h(action_size)
-                                                    .icon(
-                                                        Icon::new(source_icon)
-                                                            .size(glyph_size)
-                                                            .transform(Transformation::scale(
-                                                                size(source_scale, source_scale),
-                                                            )),
-                                                    )
-                                                    .accessibility_id("code-block.toggle-source")
-                                                    .accessibility_label(source_label)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.show_source = !this.show_source;
-                                                        (this.on_resize)(cx);
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .on_hover(
-                                                cx.listener(|this, hovered, _, cx| {
-                                                    this.source_hovered = *hovered;
-                                                    cx.notify();
-                                                }),
-                                            ),
+                                        .icon(Icon::new(source_icon).size(glyph_size).transform(
+                                            Transformation::scale(size(source_scale, source_scale)),
+                                        ))
+                                        .accessibility_id("code-block.toggle-source")
+                                        .accessibility_label(source_label)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.show_source = !this.show_source;
+                                                (this.on_resize)(cx);
+                                                cx.notify();
+                                            }),
                                         ),
+                                    )
+                                    .on_hover(cx.listener(
+                                        |this, hovered, _, cx| {
+                                            this.source_hovered = *hovered;
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                             })
                             .when(!preview_shown, |actions| {
@@ -446,11 +441,8 @@ impl Render for CodeBlockView {
                                         } else {
                                             "Wrap code lines"
                                         },
-                                        Button::new("wrap-code")
-                                            .ghost()
-                                            .small()
-                                            .w(action_size)
-                                            .h(action_size)
+                                        ui_kit::quiet_icon_button(Button::new("wrap-code"), cx)
+                                            .debug_selector(|| "wrap-code".to_owned())
                                             .icon(
                                                 Icon::new(assets::IconName::TextWrap)
                                                     .size(glyph_size)
@@ -788,17 +780,9 @@ mod tests {
         let wrapped_rows = cx.update(|cx| editor.read(cx).display_map().wrap_row_count());
         assert!(wrapped_rows > 5, "the long line wraps at this width");
 
-        cx.update_window(window, |_, window, cx| {
-            let block = harness.read(cx).block.clone();
-            block.update(cx, |block, cx| {
-                block.wrapped = false;
-                block
-                    .editor
-                    .update(cx, |editor, cx| editor.set_soft_wrap(false, window, cx));
-                cx.notify();
-            });
-        })
-        .expect("disable wrapping");
+        let mut panel = VisualTestContext::from_window(window, cx);
+        let wrap = panel.debug_bounds("wrap-code").expect("Wrap button");
+        panel.simulate_click(wrap.center(), Modifiers::default());
         settle_layout(cx, window);
 
         cx.update(|cx| {
@@ -882,13 +866,14 @@ mod tests {
             assert!(!block.show_source);
         });
 
-        cx.update(|cx| {
-            block.update(cx, |block, cx| {
-                block.show_source = true;
-                cx.notify();
-            })
-        });
+        let mut panel = VisualTestContext::from_window(window, cx);
+        let source = panel
+            .debug_bounds("code-block-source")
+            .expect("Show source");
+        panel.simulate_click(source.center(), Modifiers::default());
         settle_layout(cx, window);
+        assert!(panel.debug_bounds("diagram-image").is_none());
+        assert!(panel.debug_bounds("wrap-code").is_some());
 
         cx.update(|cx| {
             let rows = block
@@ -900,6 +885,14 @@ mod tests {
 
             assert_eq!(rows, 3, "the source view shows the fence text");
         });
+
+        let diagram = panel
+            .debug_bounds("code-block-source")
+            .expect("Show diagram");
+        panel.simulate_click(diagram.center(), Modifiers::default());
+        settle_layout(cx, window);
+        assert!(panel.debug_bounds("diagram-image").is_some());
+        assert!(panel.debug_bounds("wrap-code").is_none());
     }
 
     #[gpui::test]

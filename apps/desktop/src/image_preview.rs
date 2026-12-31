@@ -7,7 +7,7 @@ use std::{
 
 use gpui_kit::component::{
     ActiveTheme, Disableable, Sizable, WindowExt,
-    button::{Button, ButtonGroup, ButtonVariants},
+    button::{Button, ButtonGroup},
     dialog::DialogEntrance,
     h_flex,
     notification::Notification,
@@ -21,7 +21,7 @@ use gpui_kit::{
 
 use halfstep_macos::PdfPageImage;
 
-use crate::{appearance::UiMetrics, tooltips::tooltip};
+use crate::{appearance::UiMetrics, tooltips::tooltip, ui_kit};
 
 const MAX_ZOOM: f32 = 8.;
 const ZOOM_STEP: f32 = 1.25;
@@ -680,17 +680,24 @@ impl Render for ImagePreview {
                                 Some((shown, requested, count)) => left
                                     .child(tooltip(
                                         "preview-previous-page-tooltip",
-                                        "Previous page (←)",
-                                        Button::new("preview-previous-page")
-                                            .ghost()
-                                            .with_size(metrics.control_size())
-                                            .icon(assets::IconName::ChevronLeft)
-                                            .accessibility_id("preview.prev-page")
-                                            .accessibility_label("Previous page")
-                                            .disabled(requested <= 1)
-                                            .on_click(cx.listener(|this, _, window, cx| {
+                                        format!(
+                                            "Previous page ({})",
+                                            ui_kit::key_label("left", cx)
+                                        ),
+                                        ui_kit::quiet_icon_button(
+                                            Button::new("preview-previous-page"),
+                                            cx,
+                                        )
+                                        .debug_selector(|| "preview-previous-page".to_owned())
+                                        .icon(assets::IconName::ChevronLeft)
+                                        .accessibility_id("preview.prev-page")
+                                        .accessibility_label("Previous page")
+                                        .disabled(requested <= 1)
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
                                                 this.step_page(-1, window, cx)
-                                            })),
+                                            }),
+                                        ),
                                     ))
                                     .child(
                                         div()
@@ -701,17 +708,21 @@ impl Render for ImagePreview {
                                     )
                                     .child(tooltip(
                                         "preview-next-page-tooltip",
-                                        "Next page (→)",
-                                        Button::new("preview-next-page")
-                                            .ghost()
-                                            .with_size(metrics.control_size())
-                                            .icon(assets::IconName::ChevronRight)
-                                            .accessibility_id("preview.next-page")
-                                            .accessibility_label("Next page")
-                                            .disabled(requested >= count)
-                                            .on_click(cx.listener(|this, _, window, cx| {
+                                        format!("Next page ({})", ui_kit::key_label("right", cx)),
+                                        ui_kit::quiet_icon_button(
+                                            Button::new("preview-next-page"),
+                                            cx,
+                                        )
+                                        .debug_selector(|| "preview-next-page".to_owned())
+                                        .icon(assets::IconName::ChevronRight)
+                                        .accessibility_id("preview.next-page")
+                                        .accessibility_label("Next page")
+                                        .disabled(requested >= count)
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
                                                 this.step_page(1, window, cx)
-                                            })),
+                                            }),
+                                        ),
                                     )),
                                 // A PDF's name is already on its card, so only an
                                 // image shows one.
@@ -793,10 +804,8 @@ impl Render for ImagePreview {
                             .child(tooltip(
                                 "preview-close-tooltip",
                                 "Close",
-                                Button::new("close-image-preview")
+                                ui_kit::quiet_icon_button(Button::new("close-image-preview"), cx)
                                     .debug_selector(|| "preview-done".to_owned())
-                                    .ghost()
-                                    .with_size(metrics.control_size())
                                     .icon(assets::IconName::Close)
                                     .accessibility_id("preview.close")
                                     .accessibility_label("Close preview")
@@ -1013,6 +1022,7 @@ mod tests {
                     size(px(1700.), px(2000.)),
                     cx,
                 );
+                let page = || bgra_image(vec![255; 4], 1, 1).expect("one-pixel page");
                 preview.viewport = ImageViewport::page(size(px(1700.), px(2000.)));
                 preview.pdf = Some(PdfPages {
                     data: Arc::new(Vec::new()),
@@ -1020,7 +1030,10 @@ mod tests {
                     shown: 1,
                     requested: 1,
                     frame: size(px(1700.), px(2000.)),
-                    drawn: HashMap::new(),
+                    drawn: HashMap::from([
+                        (1, (page(), size(px(1700.), px(2000.)))),
+                        (2, (page(), size(px(1500.), px(1900.)))),
+                    ]),
                     in_flight: HashSet::new(),
                 });
 
@@ -1033,12 +1046,13 @@ mod tests {
             .expect("page frame");
         let zoom = cx.debug_bounds("preview-zoom-group").expect("zoom buttons");
 
-        cx.update(|_, cx| {
-            viewer.update(cx, |viewer, _| {
-                viewer.show_page(test_image().into(), size(px(1500.), px(1900.)))
-            })
-        });
+        let shown = |cx: &VisualTestContext| {
+            viewer.read_with(cx, |viewer, _| viewer.pdf.as_ref().unwrap().shown)
+        };
+        let next = cx.debug_bounds("preview-next-page").expect("Next page");
+        cx.simulate_click(next.center(), Modifiers::default());
         draw(&mut cx);
+        assert_eq!(shown(&cx), 2);
         let second = cx
             .debug_bounds("image-preview-viewport")
             .expect("page frame");
@@ -1048,6 +1062,13 @@ mod tests {
             (zoom.center().x - first.center().x).abs() < px(1.),
             "the zoom buttons are centered: {zoom:?} in {first:?}"
         );
+
+        let previous = cx
+            .debug_bounds("preview-previous-page")
+            .expect("Previous page");
+        cx.simulate_click(previous.center(), Modifiers::default());
+        draw(&mut cx);
+        assert_eq!(shown(&cx), 1);
     }
 
     #[gpui::test]
