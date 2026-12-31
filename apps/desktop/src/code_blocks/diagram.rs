@@ -134,6 +134,18 @@ impl fmt::Display for DrawError {
     }
 }
 
+/// Mermaid emits the size used for layout, including diagram overrides, as `font:Npx sans-serif`.
+fn root_font_size(svg: &str) -> Option<f32> {
+    let (root, _) = svg.split_once('>')?;
+    let (_, font) = root.split_once(";font:")?;
+    let (size, _) = font.split_once("px ")?;
+    let size = size.parse::<f32>().ok()?;
+
+    (size.is_finite() && size > 0.).then_some(size)
+}
+
+/// Sets the inherited font on the SVG root because `usvg` stops parsing the
+/// root style at Mermaid's CSS custom properties, before it reaches the font.
 fn layout(request: &DrawRequest) -> Result<Layout, DrawError> {
     let options = mermaid::Options {
         font_family: Some(FONT_FAMILY.to_owned()),
@@ -153,11 +165,12 @@ fn layout(request: &DrawRequest) -> Result<Layout, DrawError> {
         return Err(DrawError::Empty);
     }
 
-    // The drawing names its family inside a `font` shorthand that usvg does not
-    // read; a presentation attribute on the root is inherited by every label.
-    let svg = drawing
-        .svg
-        .replacen("<svg ", &format!("<svg font-family=\"{FONT_FAMILY}\" "), 1);
+    let font_size = root_font_size(&drawing.svg).unwrap_or(request.font_size);
+    let svg = drawing.svg.replacen(
+        "<svg ",
+        &format!("<svg font-family=\"{FONT_FAMILY}\" font-size=\"{font_size}\" "),
+        1,
+    );
 
     Ok(Layout {
         svg,
@@ -561,6 +574,25 @@ mod tests {
         }
     }
 
+    /// In these single-label fixtures only the text is bright against the dark palette.
+    fn first_ink_band_height(image: &RenderImage) -> usize {
+        let size = image.size(0);
+        let width = usize::try_from(size.width.0).expect("positive image width");
+        let bytes = image.as_bytes(0).expect("rendered image frame");
+        let (pixels, _) = bytes.as_chunks::<4>();
+        let has_ink = |row: &[[u8; 4]]| {
+            row.iter()
+                .any(|bgra| bgra.iter().all(|&channel| channel >= 200))
+        };
+
+        pixels
+            .chunks_exact(width)
+            .map(has_ink)
+            .skip_while(|&ink| !ink)
+            .take_while(|&ink| ink)
+            .count()
+    }
+
     #[test]
     fn mermaid_fences_are_recognized_by_language_name() {
         assert!(is_mermaid("mermaid"));
@@ -645,6 +677,65 @@ mod tests {
         assert!(
             ((tall.width.0 as f32 / tall.height.0 as f32) - 500. / 20_000.).abs() < 0.001,
             "limits scale both sides alike"
+        );
+    }
+
+    #[test]
+    fn node_and_participant_labels_scale_with_text_size() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let cases = [
+            ("flowchart node", "flowchart LR\n  A[Draft]"),
+            (
+                "sequence participant",
+                "sequenceDiagram\n  participant Alice",
+            ),
+        ];
+
+        for (label, source) in cases {
+            let mut request = request(source, 2000.);
+            let small = draw(&request, &renderer).expect("14pt diagram draws");
+
+            request.font_size = 32.;
+            let large = draw(&request, &renderer).expect("32pt diagram draws");
+            let small_ink = first_ink_band_height(&small.image);
+            let large_ink = first_ink_band_height(&large.image);
+
+            assert!(small_ink > 0, "missing {label} at 14pt");
+            assert!(
+                large_ink >= 2 * small_ink,
+                "{label} did not scale: 14pt={small_ink}px, 32pt={large_ink}px"
+            );
+
+            request.max_width = large.natural.width / 2.;
+            let fitted = draw(&request, &renderer).expect("fitted diagram draws");
+            let size = preview_size(fitted.natural, request.scale_factor);
+            let preview = rasterize(&fitted.svg, size, &renderer).expect("preview draws");
+
+            assert!(fitted.width <= px(request.max_width));
+            assert!((1..large_ink).contains(&first_ink_band_height(&fitted.image)));
+            assert_eq!(first_ink_band_height(&preview), large_ink, "{label}");
+        }
+    }
+
+    #[test]
+    fn architecture_labels_keep_their_configured_size_in_a_large_reply() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let source = "architecture-beta\n  service db(database)[Database]";
+        let configured = format!("---\nconfig:\n  architecture:\n    fontSize: 12\n---\n{source}");
+        let mut normal = request(source, 480.);
+        normal.font_size = 12.;
+        let mut large = request(&configured, 480.);
+        large.font_size = 32.;
+
+        let expected = draw(&normal, &renderer).expect("12pt service label");
+        let actual = draw(&large, &renderer).expect("12pt service label in a 32pt reply");
+
+        assert_eq!(actual.natural, expected.natural);
+        assert_eq!(actual.image.size(0), expected.image.size(0));
+        assert!(
+            actual.image.as_bytes(0).expect("configured frame")
+                == expected.image.as_bytes(0).expect("reference frame"),
+            "the service label should match the size used for layout"
         );
     }
 

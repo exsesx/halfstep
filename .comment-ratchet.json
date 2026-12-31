@@ -1,5 +1,5 @@
 {
-  "max_total": 342,
+  "max_total": 340,
   "files": {
     "apps/desktop/src/appearance.rs": 6,
     "apps/desktop/src/chat_view.rs": 85,
@@ -18,7 +18,7 @@
     "apps/desktop/src/chat_view/timestamps.rs": 1,
     "apps/desktop/src/chat_view/web.rs": 17,
     "apps/desktop/src/code_blocks.rs": 15,
-    "apps/desktop/src/code_blocks/diagram.rs": 11,
+    "apps/desktop/src/code_blocks/diagram.rs": 9,
     "apps/desktop/src/composer_keys.rs": 1,
     "apps/desktop/src/connections_view.rs": 5,
     "apps/desktop/src/diagnostics.rs": 3,
