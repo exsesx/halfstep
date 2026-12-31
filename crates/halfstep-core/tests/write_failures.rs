@@ -127,11 +127,19 @@ async fn a_refused_checkpoint_stops_the_run_and_keeps_its_text_until_storage_ret
     let events = engine.subscribe().await.expect("subscribe");
     let (id, attempt) = streaming(&engine, &events, &requests).await;
 
+    let unread = engine.subscribe().await.expect("watch reply status");
     database.refuse_writes();
     stream_text(&attempt, &events, " and unsaved", "Saved and unsaved").await;
     storage_failed(&events).await;
 
     let kept = engine.session(id).await.expect("load kept state");
+    assert!(std::iter::from_fn(|| unread.try_recv().ok()).any(|event| {
+        event
+            == EngineEvent::ReplyStatus {
+                session: id,
+                status: RunStatus::Interrupted,
+            }
+    }));
     assert_eq!(
         reply(&kept),
         ("Saved and unsaved", MessageStatus::Interrupted)
@@ -169,6 +177,47 @@ async fn a_refused_checkpoint_stops_the_run_and_keeps_its_text_until_storage_ret
     assert_eq!(recovered.runs[0].status, RunStatus::Interrupted);
     assert!(recovered.paused);
     assert_no_attempt(&requests, "recovery starts no provider work").await;
+}
+
+#[tokio::test]
+async fn a_refused_final_write_interrupts_the_queue_without_losing_the_answer() {
+    let database = TestDb::new();
+    let (backend, requests) = backend();
+    let engine = open(&database, &backend).await;
+    let events = engine.subscribe().await.unwrap();
+    let (id, attempt) = streaming(&engine, &events, &requests).await;
+    let next = engine
+        .submit(id, "Next".into(), InputMode::Queue, model())
+        .await
+        .unwrap();
+    let unread = engine.subscribe().await.unwrap();
+
+    database.refuse_writes();
+    attempt
+        .output
+        .send(Ok(StreamEvent::Completed {
+            finish_reason: None,
+        }))
+        .await
+        .unwrap();
+    storage_failed(&events).await;
+    let kept = engine.session(id).await.unwrap();
+    assert!(kept.paused);
+    assert_eq!(kept.pending[0].message_id, next.message_id);
+    assert_eq!(reply(&kept), ("Saved", MessageStatus::Complete));
+    assert_eq!(
+        std::iter::from_fn(|| unread.try_recv().ok()).find_map(|event| match event {
+            EngineEvent::ReplyStatus { status, .. } => Some(status),
+            _ => None,
+        }),
+        Some(RunStatus::Interrupted)
+    );
+    assert!(requests.is_empty());
+
+    database.allow_writes();
+    engine.resume(id).await.unwrap();
+    next_attempt(&requests).await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]

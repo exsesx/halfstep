@@ -494,6 +494,14 @@ pub fn context_budget_bytes(window_tokens: usize, compact_at_percent: u8) -> usi
 )]
 pub enum EngineEvent {
     SessionChanged(SessionSnapshot),
+    /// The latest reply transition across all conversations, independent of snapshot
+    /// refreshes. Running includes summarization and dispatch between queued turns;
+    /// a failed start has no run but still reports failure. A held queue or deletion
+    /// of the conversation with an unread transition reports `Stopped`.
+    ReplyStatus {
+        session: SessionId,
+        status: RunStatus,
+    },
     /// Text a running reply streamed since the conversation's previous event. Apply it
     /// to the latest snapshot with [`SessionSnapshot::append_streamed`]; when that
     /// fails, an event was missed and the conversation should be loaded again.

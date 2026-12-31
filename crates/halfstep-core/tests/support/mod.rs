@@ -163,6 +163,8 @@ pub fn follow(event: EngineEvent) -> Option<SessionSnapshot> {
                 .append_streamed(run, from, &text)
                 .then(|| snapshot.clone())
         }
-        EngineEvent::SessionDeleted(_) | EngineEvent::StorageFailed(_) => None,
+        EngineEvent::ReplyStatus { .. }
+        | EngineEvent::SessionDeleted(_)
+        | EngineEvent::StorageFailed(_) => None,
     }
 }

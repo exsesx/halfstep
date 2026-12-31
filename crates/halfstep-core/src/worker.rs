@@ -454,7 +454,8 @@ impl ChatEngine {
     }
 
     /// Subscribes to notifications; an unread snapshot is replaced by a newer one for
-    /// the same conversation.
+    /// the same conversation. Independently, only the latest unread
+    /// [`EngineEvent::ReplyStatus`] is retained across all conversations.
     ///
     /// # Errors
     /// Returns a closed-worker error.
@@ -866,13 +867,13 @@ impl Worker {
         self.save_unsaved(session.id)?;
         self.store
             .commit_with_images(session, &event, descriptors, images)?;
-        self.committed(session);
+        self.committed(session, &event);
 
         Ok(())
     }
 
     /// Brings an active run and subscribers up to a snapshot just committed.
-    fn committed(&mut self, session: &SessionSnapshot) {
+    fn committed(&mut self, session: &SessionSnapshot, event: &JournalEvent) {
         if let Some(active) = self
             .active
             .as_mut()
@@ -886,7 +887,41 @@ impl Worker {
             }
         }
 
+        self.publish_change(session, event);
+    }
+
+    fn publish_change(&mut self, session: &SessionSnapshot, event: &JournalEvent) {
         self.publish(EngineEvent::SessionChanged(session.clone()));
+
+        let status = match event {
+            JournalEvent::RunStarted { .. } | JournalEvent::CompactionStarted { .. } => {
+                RunStatus::Running
+            }
+            JournalEvent::StartFailed { .. } if self.active.is_some() => return,
+            JournalEvent::StartFailed { .. }
+            | JournalEvent::ContextBlocked { .. }
+            | JournalEvent::CompactionFailed { .. } => RunStatus::Failed,
+            JournalEvent::CompactionStopped => RunStatus::Stopped,
+            JournalEvent::Compacted { .. }
+            | JournalEvent::RunFinished {
+                status: RunStatus::Complete,
+                ..
+            } if !session.pending.is_empty() => {
+                if session.paused {
+                    RunStatus::Interrupted
+                } else if self.held.get(&session.id) == Some(&session.pending[0].message_id) {
+                    RunStatus::Stopped
+                } else {
+                    return;
+                }
+            }
+            JournalEvent::RunFinished { status, .. } => *status,
+            _ => return,
+        };
+        self.publish(EngineEvent::ReplyStatus {
+            session: session.id,
+            status,
+        });
     }
 
     /// Commits a run's final state, or keeps it in memory when the store refuses it.
@@ -903,7 +938,7 @@ impl Worker {
         };
 
         session.paused |= !session.pending.is_empty();
-        self.publish(EngineEvent::SessionChanged(session.clone()));
+        self.publish_change(&session, &event);
         self.unsaved.insert(session.id, Unsaved { session, event });
 
         Err(error)
@@ -1219,8 +1254,12 @@ impl Worker {
         self.store.withdraw(&session, &event, &message)?;
         if summary_unneeded && let Some(active) = self.active.take() {
             active.task.abort();
+            self.publish(EngineEvent::ReplyStatus {
+                session: id,
+                status: RunStatus::Stopped,
+            });
         }
-        self.committed(&session);
+        self.committed(&session, &event);
         self.release(id, target)?;
 
         self.load(id)
@@ -2131,8 +2170,7 @@ impl Worker {
         }
     }
 
-    /// Queues `event` for every subscriber, dropping only the unread events it makes
-    /// obsolete, so news about one conversation never replaces another's.
+    /// Coalesces unread snapshots per conversation and reply status across the engine.
     fn publish(&mut self, event: EngineEvent) {
         self.subscribers
             .retain(|(sender, receiver)| !sender.is_closed() && receiver.receiver_count() > 1);
@@ -2151,44 +2189,66 @@ impl Worker {
             };
 
             let mut unread: Vec<EngineEvent> = std::iter::from_fn(|| receiver.try_recv().ok())
-                .filter(|older| !supersedes(&event, older))
+                .filter_map(|older| coalesce(older, &event))
                 .collect();
 
             if !absorbs(&mut unread, &event) {
                 unread.push(event);
             }
 
-            let overflow = unread.len().saturating_sub(SUBSCRIBER_BACKLOG);
+            if unread.len() > UPDATE_BACKLOG {
+                let status = unread
+                    .iter()
+                    .position(|event| matches!(event, EngineEvent::ReplyStatus { .. }));
+                let updates = unread.len() - usize::from(status.is_some());
+
+                if updates > UPDATE_BACKLOG {
+                    let oldest = if status == Some(0) { 1 } else { 0 };
+                    unread.remove(oldest);
+                }
+            }
 
             unread
                 .into_iter()
-                .skip(overflow)
                 .all(|event| sender.try_send(event).is_ok())
         });
     }
 }
 
-/// Unread events a subscriber can fall behind by: one per conversation with news,
-/// since newer events replace older ones for the same conversation.
-const SUBSCRIBER_BACKLOG: usize = 64;
+const UPDATE_BACKLOG: usize = 64;
+/// Reserve one additional slot for the latest reply transition.
+const SUBSCRIBER_BACKLOG: usize = UPDATE_BACKLOG + 1;
 
-/// Whether `newer` makes `older` obsolete for a subscriber that has not read it yet.
-fn supersedes(newer: &EngineEvent, older: &EngineEvent) -> bool {
-    let older = match older {
-        EngineEvent::SessionChanged(older) => older.id,
+/// A deleted reply may have already superseded the previous conversation's stop.
+/// Keep the stop, not the deleted reply's unread start or outcome.
+fn coalesce(older: EngineEvent, newer: &EngineEvent) -> Option<EngineEvent> {
+    let session = match &older {
+        EngineEvent::SessionChanged(snapshot) => snapshot.id,
         EngineEvent::ReplyStreamed { session, .. } => *session,
-        EngineEvent::SessionDeleted(_) | EngineEvent::StorageFailed(_) => return false,
+        EngineEvent::ReplyStatus { session, .. } => {
+            return match newer {
+                EngineEvent::ReplyStatus { .. } => None,
+                EngineEvent::SessionDeleted(id) if id == session => {
+                    Some(EngineEvent::ReplyStatus {
+                        session: *id,
+                        status: RunStatus::Stopped,
+                    })
+                }
+                _ => Some(older),
+            };
+        }
+        EngineEvent::SessionDeleted(_) | EngineEvent::StorageFailed(_) => return Some(older),
     };
 
     match newer {
-        EngineEvent::SessionChanged(newer) => newer.id == older,
-        EngineEvent::SessionDeleted(id) => *id == older,
-        EngineEvent::ReplyStreamed { .. } | EngineEvent::StorageFailed(_) => false,
+        EngineEvent::SessionChanged(snapshot) if snapshot.id == session => None,
+        EngineEvent::SessionDeleted(id) if *id == session => None,
+        _ => Some(older),
     }
 }
 
 /// Folds streamed text into the unread event for the same conversation, so a
-/// subscriber that falls behind still has at most one event per conversation.
+/// subscriber that falls behind still has at most one content update per conversation.
 /// Returns whether `event` was absorbed.
 fn absorbs(unread: &mut [EngineEvent], event: &EngineEvent) -> bool {
     let EngineEvent::ReplyStreamed {
@@ -2564,6 +2624,56 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn reply_status_survives_a_full_backlog_and_only_matching_deletion_stops_it() {
+        let engine = ChatEngine::open(":memory:", Arc::new(PendingBackend), &Handle::current())
+            .await
+            .expect("engine");
+        let first = engine.create_session("First".into()).await.expect("first");
+        let events = engine.subscribe().await.expect("events");
+        let slow = engine.subscribe().await.expect("slow subscriber");
+        let selection = ModelSelection {
+            model: "fixture".into(),
+            ..ModelSelection::default()
+        };
+        engine
+            .submit(first.id, "Question".into(), InputMode::Queue, selection)
+            .await
+            .expect("submit");
+        let other = engine.create_session("Other".into()).await.expect("other");
+        engine.delete_session(other.id).await.expect("delete other");
+        for number in 0..65 {
+            engine
+                .create_session(number.to_string())
+                .await
+                .expect("create");
+        }
+
+        assert_eq!(
+            events.try_recv(),
+            Ok(EngineEvent::ReplyStatus {
+                session: first.id,
+                status: RunStatus::Running
+            })
+        );
+        assert_eq!(events.len(), 64, "the status did not cost a snapshot slot");
+        engine.delete_session(first.id).await.expect("delete");
+        assert_eq!(
+            slow.try_recv(),
+            Ok(EngineEvent::ReplyStatus {
+                session: first.id,
+                status: RunStatus::Stopped,
+            })
+        );
+        assert_eq!(slow.len(), 64);
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .all(|event| !matches!(event, EngineEvent::ReplyStatus { .. })),
+            "no synthetic stop when the subscriber has already seen the status"
+        );
+        engine.shutdown().await.expect("shutdown");
+    }
+
     #[test]
     fn streamed_text_folds_into_the_unread_event_it_continues() {
         let run = RunId::new();
@@ -2876,7 +2986,8 @@ mod tests {
         assert!(
             std::iter::from_fn(|| events.try_recv().ok()).all(|event| match event {
                 EngineEvent::SessionChanged(session) => session.id != deleted.id,
-                EngineEvent::ReplyStreamed { session, .. } => session != deleted.id,
+                EngineEvent::ReplyStreamed { session, .. }
+                | EngineEvent::ReplyStatus { session, .. } => session != deleted.id,
                 EngineEvent::SessionDeleted(_) => true,
                 EngineEvent::StorageFailed(_) => false,
             }),

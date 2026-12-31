@@ -11,6 +11,7 @@ assets::icon_assets!(
         Scan,
         Trash,
         GripVertical,
+        CircleEllipsis,
         TextWrap,
         CornerDownLeft,
         ListEnd,

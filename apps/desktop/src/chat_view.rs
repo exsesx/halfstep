@@ -92,7 +92,16 @@ pub(crate) struct ChatHeader {
     pub actions: AnyElement,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReplyCue {
+    Running,
+    Finished,
+    Failed,
+}
+
 pub(crate) enum ChatEvent {
+    ReplyChanged(SessionId, Option<ReplyCue>),
+    ConversationDeleted(SessionId),
     OpenConnections,
     /// Settings' Shortcuts tab, to set the shortcut that opens Halfstep.
     OpenShortcuts,
@@ -285,9 +294,7 @@ pub(crate) struct ChatView {
     /// The conversation's saved error once dismissed, hidden until it changes.
     dismissed_error: Option<String>,
     notice: Option<String>,
-    /// The conversation whose reply is running, as engine events report it, with its
-    /// title. One reply runs at a time, so a send elsewhere pauses this one.
-    replying: Option<(SessionId, String)>,
+    running_reply: Option<SessionId>,
     capture: screen_ask::Capture,
     screen_permission: ScreenPermission,
     pending_images: Vec<PendingImage>,
@@ -371,7 +378,7 @@ impl ChatView {
             error: None,
             dismissed_error: None,
             notice: None,
-            replying: None,
+            running_reply: None,
             capture: screen_ask::Capture::default(),
             screen_permission: ScreenPermission::default(),
             pending_images: Vec::new(),
@@ -680,12 +687,17 @@ impl ChatView {
         }
     }
 
+    pub(crate) fn shows_conversation(&self, id: SessionId) -> bool {
+        matches!(self.screen, Screen::Conversation)
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|session| session.id == id)
+    }
+
     fn handle_event(&mut self, event: EngineEvent, cx: &mut Context<Self>) {
         match event {
             EngineEvent::SessionChanged(snapshot) => {
-                let previous_replying = self.replying.clone();
-                self.update_summary(&snapshot);
-                self.track_reply(&snapshot);
                 if let Some(current) = self
                     .snapshot
                     .as_ref()
@@ -698,11 +710,24 @@ impl ChatView {
                         .map(|run| run.assistant_id);
                     self.offer_suggestion(before, &snapshot);
                     self.apply_snapshot(snapshot, cx);
-                } else if matches!(self.screen, Screen::History)
-                    || self.replying != previous_replying
-                {
-                    cx.notify();
+                } else {
+                    self.update_summary(&snapshot);
+                    if matches!(self.screen, Screen::History) {
+                        cx.notify();
+                    }
                 }
+            }
+            EngineEvent::ReplyStatus { session, status } => {
+                let cue = match status {
+                    RunStatus::Running if self.running_reply == Some(session) => return,
+                    RunStatus::Running => Some(ReplyCue::Running),
+                    RunStatus::Complete => Some(ReplyCue::Finished),
+                    RunStatus::Failed | RunStatus::Interrupted => Some(ReplyCue::Failed),
+                    RunStatus::Stopped => None,
+                };
+                self.running_reply = (status == RunStatus::Running).then_some(session);
+                cx.emit(ChatEvent::ReplyChanged(session, cue));
+                cx.notify();
             }
             EngineEvent::ReplyStreamed {
                 session,
@@ -713,13 +738,11 @@ impl ChatView {
             EngineEvent::SessionDeleted(id) => {
                 self.sessions.retain(|session| session.id != id);
                 self.forget_chat_context(id);
-                if self
-                    .replying
-                    .as_ref()
-                    .is_some_and(|(replying, _)| *replying == id)
-                {
-                    self.replying = None;
+                if self.running_reply == Some(id) {
+                    self.running_reply = None;
                 }
+                cx.emit(ChatEvent::ConversationDeleted(id));
+
                 if self
                     .snapshot
                     .as_ref()
@@ -1228,31 +1251,14 @@ impl ChatView {
         .detach();
     }
 
-    fn track_reply(&mut self, snapshot: &SessionSnapshot) {
-        let running = snapshot.compacting
-            || snapshot
-                .runs
-                .iter()
-                .any(|run| run.status == RunStatus::Running);
-
-        if running {
-            self.replying = Some((snapshot.id, snapshot.title.clone()));
-        } else if self
-            .replying
-            .as_ref()
-            .is_some_and(|(id, _)| *id == snapshot.id)
-        {
-            self.replying = None;
-        }
-    }
-
     /// The title of the conversation whose reply a send to `id` pauses, if another
     /// one is replying.
     fn reply_paused_by(&self, id: SessionId) -> Option<String> {
-        self.replying
-            .as_ref()
-            .filter(|(replying, _)| *replying != id)
-            .map(|(_, title)| title.clone())
+        let replying = self.running_reply.filter(|replying| *replying != id)?;
+        self.sessions
+            .iter()
+            .find(|session| session.id == replying)
+            .map(|session| session.title.clone())
     }
 
     /// Says which conversation's reply a send just paused, since it happened out
@@ -3540,7 +3546,7 @@ mod fixtures {
             error: None,
             dismissed_error: None,
             notice: None,
-            replying: None,
+            running_reply: None,
             capture: screen_ask::Capture::default(),
             screen_permission: ScreenPermission::default(),
             pending_images: Vec::new(),
@@ -4479,6 +4485,395 @@ mod alignment_tests {
         );
     }
 
+    fn reply_status(session: SessionId, status: RunStatus) -> EngineEvent {
+        EngineEvent::ReplyStatus { session, status }
+    }
+
+    fn record_cues(
+        window_cx: &mut VisualTestContext,
+        view: &Entity<ChatView>,
+    ) -> Rc<RefCell<Vec<Option<ReplyCue>>>> {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        window_cx.update(|_, cx| {
+            let events = events.clone();
+            cx.subscribe(view, move |_, event: &ChatEvent, _| {
+                if let ChatEvent::ReplyChanged(_, cue) = event {
+                    events.borrow_mut().push(*cue);
+                }
+            })
+            .detach();
+        });
+        events
+    }
+
+    #[gpui::test]
+    fn pill_reports_only_reply_transitions_to_the_panel(cx: &mut TestAppContext) {
+        let (mut window_cx, view) = open_queue_fixture(cx);
+        let events = record_cues(&mut window_cx, &view);
+        let mut session = pending_tray::tests::queued_session();
+        session.pending.truncate(1);
+        session.messages.truncate(2);
+        session.messages[1].run_id = Some(session.runs[0].id);
+        view.update(&mut window_cx, |chat, cx| {
+            chat.handle_event(EngineEvent::SessionChanged(session.clone()), cx);
+            chat.handle_event(reply_status(session.id, RunStatus::Running), cx);
+            chat.handle_event(
+                EngineEvent::ReplyStreamed {
+                    session: session.id,
+                    run: session.runs[0].id,
+                    from: session.messages[1].content.len(),
+                    text: " answer".to_owned(),
+                },
+                cx,
+            );
+            session.messages[1].content.push_str(" answer");
+            chat.handle_event(EngineEvent::SessionChanged(session.clone()), cx);
+        });
+        assert_eq!(
+            *events.borrow(),
+            [Some(ReplyCue::Running)],
+            "only the start, not streamed text"
+        );
+
+        session.runs[0].status = RunStatus::Complete;
+        session.messages[1].status = MessageStatus::Complete;
+        session.pending.clear();
+        view.update(&mut window_cx, |chat, cx| {
+            chat.handle_event(EngineEvent::SessionChanged(session.clone()), cx);
+            chat.handle_event(reply_status(session.id, RunStatus::Complete), cx);
+            session.title = "Late title".to_owned();
+            chat.handle_event(EngineEvent::SessionChanged(session), cx);
+        });
+        assert_eq!(
+            *events.borrow(),
+            [Some(ReplyCue::Running), Some(ReplyCue::Finished)],
+            "one completion, not the title"
+        );
+    }
+
+    #[gpui::test]
+    fn pill_waits_for_the_matching_conversation_after_settings(cx: &mut TestAppContext) {
+        let (mut window_cx, view) = open_queue_fixture(cx);
+        let session = pending_tray::tests::queued_session();
+        let other = crate::test_support::snapshot(serde_json::json!({}));
+        window_cx.update(|window, cx| {
+            for outcome in [ReplyCue::Finished, ReplyCue::Failed] {
+                let mut reply = crate::PillReply::default();
+                let mut layout = crate::PanelLayout::Expanded;
+                assert!(!reply.update(session.id, Some(ReplyCue::Running), layout));
+                assert!(!reply.update(session.id, Some(outcome), layout));
+                let bounds = layout.collapse(window.bounds());
+                assert_eq!(reply.cue(), None, "no outcome from an expanded panel");
+                assert!(reply.update(session.id, Some(outcome), layout));
+                layout.expand(bounds);
+                crate::expanded_body(
+                    Some(div().into_any_element()),
+                    &view,
+                    &mut reply,
+                    window,
+                    cx,
+                );
+                layout.collapse(window.bounds());
+                assert_eq!(
+                    reply.cue(),
+                    Some(outcome),
+                    "Settings did not acknowledge the reply"
+                );
+                layout.expand(bounds);
+                for screen in [Screen::History, Screen::Context] {
+                    view.update(cx, |chat, _| chat.screen = screen);
+                    crate::expanded_body(None, &view, &mut reply, window, cx);
+                    assert_eq!(reply.cue(), Some(outcome));
+                }
+                view.update(cx, |chat, cx| {
+                    chat.screen = Screen::Conversation;
+                    chat.apply_snapshot(other.clone(), cx);
+                });
+                crate::expanded_body(None, &view, &mut reply, window, cx);
+                assert_eq!(reply.cue(), Some(outcome), "other conversation");
+
+                reply.update(other.id, Some(ReplyCue::Running), layout);
+                assert_eq!(reply.cue(), Some(ReplyCue::Running));
+                reply.update(other.id, Some(ReplyCue::Finished), layout);
+                layout.collapse(window.bounds());
+                assert_eq!(
+                    reply.cue(),
+                    Some(outcome),
+                    "the first reply is still unseen"
+                );
+
+                reply.update(other.id, Some(ReplyCue::Finished), layout);
+                assert_eq!(reply.cue(), Some(ReplyCue::Finished));
+                layout.expand(bounds);
+                crate::expanded_body(None, &view, &mut reply, window, cx);
+                assert_eq!(reply.cue(), Some(outcome), "only the second reply was seen");
+
+                view.update(cx, |chat, cx| chat.apply_snapshot(session.clone(), cx));
+                crate::expanded_body(None, &view, &mut reply, window, cx);
+                assert_eq!(reply.cue(), None);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn pill_tracks_background_work_through_compaction_and_queued_turns(cx: &mut TestAppContext) {
+        let (mut window_cx, view) = open_queue_fixture(cx);
+        let mut session = pending_tray::tests::queued_session();
+        let other = crate::test_support::snapshot(serde_json::json!({}));
+        let mut layout = crate::PanelLayout::Expanded;
+        layout.collapse(Bounds::default());
+        let reply = Rc::new(RefCell::new(crate::PillReply::default()));
+        window_cx.update(|_, cx| {
+            view.update(cx, |chat, cx| chat.apply_snapshot(other.clone(), cx));
+            let reply = reply.clone();
+            cx.subscribe(&view, move |_, event: &ChatEvent, _| match event {
+                ChatEvent::ReplyChanged(id, cue) => {
+                    reply.borrow_mut().update(*id, *cue, layout);
+                }
+                ChatEvent::ConversationDeleted(id) => {
+                    reply.borrow_mut().forget(*id);
+                }
+                _ => {}
+            })
+            .detach();
+        });
+        let mut send = |event, expected| {
+            view.update(&mut window_cx, |chat, cx| chat.handle_event(event, cx));
+            assert_eq!(reply.borrow().cue(), expected);
+        };
+        let running = Some(ReplyCue::Running);
+        let failed = Some(ReplyCue::Failed);
+        let id = session.id;
+        send(reply_status(other.id, RunStatus::Running), running);
+        send(reply_status(other.id, RunStatus::Stopped), None);
+        send(reply_status(other.id, RunStatus::Running), running);
+        send(reply_status(id, RunStatus::Stopped), None);
+
+        send(EngineEvent::SessionChanged(session.clone()), None);
+        send(reply_status(id, RunStatus::Running), running);
+
+        session.runs[0].status = RunStatus::Complete;
+        session.pending.remove(0);
+        send(EngineEvent::SessionChanged(session.clone()), running);
+        session.compacting = true;
+        send(EngineEvent::SessionChanged(session.clone()), running);
+        session.compacting = false;
+        session.paused = true;
+        session.last_error = Some("Could not summarize".to_owned());
+        send(EngineEvent::SessionChanged(session), running);
+        send(reply_status(id, RunStatus::Failed), failed);
+
+        send(reply_status(other.id, RunStatus::Running), running);
+        send(reply_status(other.id, RunStatus::Stopped), failed);
+        send(reply_status(other.id, RunStatus::Running), running);
+        send(EngineEvent::SessionDeleted(id), running);
+        send(reply_status(other.id, RunStatus::Stopped), None);
+
+        send(reply_status(other.id, RunStatus::Running), running);
+        send(reply_status(other.id, RunStatus::Interrupted), failed);
+        let third = crate::test_support::snapshot(serde_json::json!({
+            "id": "00000000-0000-0000-0000-0000000000ff"
+        }));
+        send(reply_status(third.id, RunStatus::Running), running);
+        send(EngineEvent::SessionDeleted(third.id), failed);
+        send(EngineEvent::SessionDeleted(other.id), None);
+    }
+
+    #[gpui::test]
+    fn pill_does_not_count_an_edit_hold_as_an_active_reply(cx: &mut TestAppContext) {
+        let (mut window_cx, view) = open_queue_fixture(cx);
+        let events = record_cues(&mut window_cx, &view);
+        let mut session = pending_tray::tests::queued_session();
+        window_cx.update(|window, cx| {
+            view.update(cx, |chat, cx| {
+                chat.handle_event(EngineEvent::SessionChanged(session.clone()), cx);
+                chat.handle_event(reply_status(session.id, RunStatus::Running), cx);
+                chat.begin_queued_edit(session.pending[1].message_id, window, cx);
+                session.runs[0].status = RunStatus::Complete;
+                session.pending.remove(0);
+                chat.handle_event(reply_status(session.id, RunStatus::Stopped), cx);
+                chat.handle_event(EngineEvent::SessionChanged(session), cx);
+            });
+        });
+        assert_eq!(*events.borrow(), [Some(ReplyCue::Running), None]);
+    }
+
+    #[gpui::test]
+    fn pill_handles_coalesced_outcomes_but_not_saved_or_retitled_sessions(cx: &mut TestAppContext) {
+        let (mut window_cx, view) = open_queue_fixture(cx);
+        let events = record_cues(&mut window_cx, &view);
+        let mut session = pending_tray::tests::queued_session();
+        session.pending.clear();
+        session.messages.truncate(2);
+        session.runs[0].status = RunStatus::Complete;
+        session.messages[1].status = MessageStatus::Complete;
+        view.update(&mut window_cx, |chat, cx| {
+            let mut empty = session.clone();
+            empty.messages.clear();
+            empty.runs.clear();
+            chat.apply_snapshot(session.clone(), cx);
+            chat.handle_event(EngineEvent::SessionChanged(session.clone()), cx);
+            chat.apply_snapshot(empty, cx);
+            chat.handle_event(EngineEvent::SessionChanged(session.clone()), cx);
+            chat.handle_event(reply_status(session.id, RunStatus::Complete), cx);
+            let mut blocked = pending_tray::tests::queued_session();
+            blocked.runs = session.runs;
+            blocked.paused = true;
+            blocked.last_error = Some("Blocked".to_owned());
+            chat.handle_event(EngineEvent::SessionChanged(blocked.clone()), cx);
+            chat.handle_event(reply_status(blocked.id, RunStatus::Failed), cx);
+            blocked.title = "Late title".to_owned();
+            chat.handle_event(EngineEvent::SessionChanged(blocked), cx);
+        });
+        assert_eq!(
+            *events.borrow(),
+            [Some(ReplyCue::Finished), Some(ReplyCue::Failed)]
+        );
+    }
+
+    struct PendingBackend;
+
+    impl halfstep_core::Backend for PendingBackend {
+        fn stream(&self, _: halfstep_core::ChatRequest) -> halfstep_core::BackendFuture<'_> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    fn pill_engine(
+        backend: Arc<dyn halfstep_core::Backend>,
+    ) -> (tokio::runtime::Runtime, ChatEngine) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let engine = runtime
+            .block_on(ChatEngine::open_with_config(
+                ":memory:",
+                backend,
+                runtime.handle(),
+                EngineConfig {
+                    context_budget_bytes: Some(256),
+                    ..EngineConfig::default()
+                },
+            ))
+            .expect("in-memory engine");
+
+        (runtime, engine)
+    }
+
+    async fn submit(engine: &ChatEngine, id: SessionId, text: String) {
+        let model = ModelSelection {
+            model: "fixture".to_owned(),
+            ..ModelSelection::default()
+        };
+        engine
+            .submit(id, text, InputMode::Queue, model)
+            .await
+            .expect("accepted input");
+    }
+
+    #[gpui::test]
+    fn pill_reports_a_coalesced_identical_resume_failure_once(cx: &mut TestAppContext) {
+        let (mut window_cx, view) = open_queue_fixture(cx);
+        let cues = record_cues(&mut window_cx, &view);
+        let (runtime, engine) = pill_engine(Arc::new(PendingBackend));
+        runtime.block_on(async {
+            let id = engine.create_session("A".into()).await.expect("A").id;
+            submit(&engine, id, "x".repeat(300)).await;
+            let paused = engine.session(id).await.expect("blocked");
+            assert!(paused.paused && paused.last_failure.is_some());
+            let events = engine.subscribe().await.expect("events");
+            let retry = engine.resume(id).await.expect("retry");
+            assert_eq!(retry, paused);
+            assert_eq!(events.len(), 2, "one snapshot and one transition");
+
+            view.update(&mut window_cx, |chat, cx| {
+                chat.apply_snapshot(paused, cx);
+                while let Ok(event) = events.try_recv() {
+                    chat.handle_event(event, cx);
+                }
+            });
+            assert_eq!(*cues.borrow(), [Some(ReplyCue::Failed)]);
+
+            engine
+                .rename_session(id, "Late title".into())
+                .await
+                .expect("title");
+            view.update(&mut window_cx, |chat, cx| {
+                while let Ok(event) = events.try_recv() {
+                    chat.handle_event(event, cx);
+                }
+            });
+            assert_eq!(*cues.borrow(), [Some(ReplyCue::Failed)], "no replay");
+            engine.close().await.expect("close");
+        });
+    }
+
+    fn check_late_title(
+        cx: &mut TestAppContext,
+        backend: Arc<dyn halfstep_core::Backend>,
+        expected: ReplyCue,
+    ) {
+        let (mut window_cx, view) = open_queue_fixture(cx);
+        let cues = record_cues(&mut window_cx, &view);
+        let (runtime, engine) = pill_engine(backend);
+        runtime.block_on(async {
+            let first = engine.create_session("A".into()).await.expect("A");
+            let second = engine.create_session("B".into()).await.expect("B");
+            engine
+                .rename_session(second.id, "Manual title".into())
+                .await
+                .expect("only A gets a late title");
+
+            let events = engine.subscribe().await.expect("events");
+            let progress = engine.subscribe().await.expect("progress");
+            submit(&engine, first.id, "x".repeat(300)).await;
+            submit(&engine, second.id, "short".into()).await;
+
+            if expected == ReplyCue::Finished {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while let Ok(event) = progress.recv().await {
+                        if event == reply_status(second.id, RunStatus::Complete) {
+                            return;
+                        }
+                    }
+                    panic!("engine closed before B completed");
+                })
+                .await
+                .expect("B completed");
+            }
+
+            engine
+                .rename_session(first.id, "Late title".into())
+                .await
+                .expect("title");
+            let mut snapshots = Vec::new();
+            view.update(&mut window_cx, |chat, cx| {
+                chat.update_summary(&first);
+                chat.update_summary(&second);
+                while let Ok(event) = events.try_recv() {
+                    if let EngineEvent::SessionChanged(snapshot) = &event {
+                        snapshots.push(snapshot.id);
+                    }
+                    chat.handle_event(event, cx);
+                }
+            });
+            assert_eq!(snapshots, [second.id, first.id]);
+            assert_eq!(*cues.borrow(), [Some(expected)], "A must not replace B");
+            engine.close().await.expect("close");
+        });
+    }
+
+    #[gpui::test]
+    fn pill_keeps_the_newer_running_reply_after_a_late_title(cx: &mut TestAppContext) {
+        check_late_title(cx, Arc::new(PendingBackend), ReplyCue::Running);
+    }
+
+    #[gpui::test]
+    fn pill_keeps_the_newer_coalesced_completion_after_a_late_title(cx: &mut TestAppContext) {
+        check_late_title(cx, Arc::new(HiBackend), ReplyCue::Finished);
+    }
+
     #[gpui::test]
     fn deleting_the_replying_conversation_forgets_its_reply(cx: &mut TestAppContext) {
         let (window_cx, view) = open_queue_fixture(cx);
@@ -4490,7 +4885,10 @@ mod alignment_tests {
                 .expect("session id");
 
         view.update(&mut window_cx.clone(), |chat, cx| {
-            chat.replying = Some((deleted, "Trip plans".to_owned()));
+            let mut session = pending_tray::tests::queued_session();
+            session.id = deleted;
+            chat.handle_event(EngineEvent::SessionChanged(session), cx);
+            chat.handle_event(reply_status(deleted, RunStatus::Running), cx);
             chat.handle_event(EngineEvent::SessionDeleted(deleted), cx);
         });
 
@@ -4678,8 +5076,9 @@ mod alignment_tests {
             chat.snapshot.as_ref().expect("fixture session").id
         });
 
-        view.update(&mut window_cx.clone(), |chat, _| {
-            chat.track_reply(&elsewhere)
+        view.update(&mut window_cx.clone(), |chat, cx| {
+            chat.handle_event(EngineEvent::SessionChanged(elsewhere.clone()), cx);
+            chat.handle_event(reply_status(elsewhere.id, RunStatus::Running), cx);
         });
 
         view.read_with(&window_cx, |chat, _| {
@@ -4692,8 +5091,10 @@ mod alignment_tests {
         });
 
         elsewhere.runs.last_mut().expect("run").status = RunStatus::Stopped;
-        view.update(&mut window_cx.clone(), |chat, _| {
-            chat.track_reply(&elsewhere)
+        elsewhere.paused = true;
+        view.update(&mut window_cx.clone(), |chat, cx| {
+            chat.handle_event(EngineEvent::SessionChanged(elsewhere.clone()), cx);
+            chat.handle_event(reply_status(elsewhere.id, RunStatus::Stopped), cx);
         });
 
         assert_eq!(

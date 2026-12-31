@@ -364,8 +364,16 @@ async fn moving_a_hold_frees_the_earlier_row_and_a_stale_release_keeps_the_new_o
     let database = TestDb::new();
     let fixture = Fixture::open(&database).await;
     let session = fixture.create().await;
+    let events = fixture.engine.subscribe().await.expect("reply status");
+    let status = || {
+        std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+            EngineEvent::ReplyStatus { status, .. } => Some(status),
+            _ => None,
+        })
+    };
     fixture.send(session, "Running", InputMode::Queue).await;
     let running_attempt = fixture.attempt().await;
+    assert_eq!(status(), Some(RunStatus::Running));
     let first = fixture.send(session, "First", InputMode::Queue).await;
     let second = fixture.send(session, "Second", InputMode::Queue).await;
     fixture
@@ -380,6 +388,7 @@ async fn moving_a_hold_frees_the_earlier_row_and_a_stale_release_keeps_the_new_o
     fixture
         .assert_no_attempt("the held row blocks dispatch")
         .await;
+    assert_eq!(status(), Some(RunStatus::Stopped), "waiting on an edit");
 
     fixture
         .engine
@@ -388,6 +397,7 @@ async fn moving_a_hold_frees_the_earlier_row_and_a_stale_release_keeps_the_new_o
         .expect("move the hold");
 
     let freed = fixture.attempt().await;
+    assert_eq!(status(), Some(RunStatus::Running));
     assert_eq!(freed.last_user(), "First");
     fixture
         .engine
@@ -511,6 +521,15 @@ async fn resuming_a_conversation_with_nothing_waiting_keeps_another_reply_runnin
 
 #[tokio::test]
 async fn releasing_a_hold_while_another_conversation_replies_pauses_for_resume() {
+    release_while_busy(false).await;
+}
+
+#[tokio::test]
+async fn a_refused_pause_cannot_clear_another_conversations_running_cue() {
+    release_while_busy(true).await;
+}
+
+async fn release_while_busy(refuse_pause: bool) {
     let database = TestDb::new();
     let fixture = Fixture::open(&database).await;
     let held = fixture.create().await;
@@ -529,12 +548,30 @@ async fn releasing_a_hold_while_another_conversation_replies_pauses_for_resume()
         .await;
     fixture.send(busy, "Question", InputMode::Queue).await;
     let busy_attempt = fixture.attempt().await;
+    let unread = fixture.engine.subscribe().await.unwrap();
 
-    fixture
-        .engine
-        .release_pending(held, waiting)
-        .await
-        .expect("release");
+    if refuse_pause {
+        database
+            .connect()
+            .execute_batch(
+                "CREATE TRIGGER refuse_pause BEFORE INSERT ON events
+                 WHEN json_extract(NEW.payload, '$.kind') = 'paused'
+                 BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+            )
+            .unwrap();
+    }
+
+    let release = fixture.engine.release_pending(held, waiting).await;
+    if refuse_pause {
+        assert!(matches!(release, Err(ChatError::Storage(_))));
+    } else {
+        release.expect("release");
+    }
+
+    assert!(
+        !std::iter::from_fn(|| unread.try_recv().ok())
+            .any(|event| matches!(event, EngineEvent::ReplyStatus { .. }))
+    );
 
     assert!(fixture.load(held).await.paused, "Resume starts it");
     assert!(running(&fixture.load(busy).await));

@@ -23,8 +23,9 @@
 //!
 //! Submitting to, resuming, or steering in another conversation stops and pauses the
 //! active run, once the command is valid; creating or loading a conversation does not,
-//! so a reply keeps streaming while the user looks elsewhere. [`ChatEngine::subscribe`] returns a queue in which a newer
-//! snapshot of a conversation replaces an unread older one: treat them as refresh
+//! so a reply keeps streaming while the user looks elsewhere. [`ChatEngine::subscribe`]
+//! keeps the latest unread snapshot per conversation and the latest unread
+//! [`EngineEvent::ReplyStatus`] across conversations. Treat snapshots as refresh
 //! hints and query again when exact state matters. Streamed reply text arrives as
 //! [`EngineEvent::ReplyStreamed`], at most about every 33 ms, to append to the latest
 //! snapshot; unread text folds into the conversation's unread event. Failures carry a sanitized [`FailureKind`] and an allowlisted
