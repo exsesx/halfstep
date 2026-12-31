@@ -348,6 +348,15 @@ mod tests {
     #[test]
     fn an_unlisted_model_borrows_its_nearest_older_siblings_levels_without_off() {
         let fable = selection(Provider::Anthropic, "claude-fable-5-3");
+        let astra = selection(Provider::OpenAi, "gpt-6.3-astra");
+        let router = selection(Provider::OpenRouter, "anthropic/claude-opus-5.6");
+        for model in [&fable, &astra, &router] {
+            assert!(
+                catalog_entry(model).is_none(),
+                "{} is now listed",
+                model.model
+            );
+        }
 
         let levels = reasoning_levels(&fable, &ModelMetadata::default());
 
@@ -359,19 +368,13 @@ mod tests {
             })
         );
 
-        let astra = reasoning_levels(
-            &selection(Provider::OpenAi, "gpt-6.3-astra"),
-            &ModelMetadata::default(),
-        )
-        .expect("gpt-6.2-astra is listed");
+        let astra =
+            reasoning_levels(&astra, &ModelMetadata::default()).expect("gpt-6.2-astra is listed");
         assert_eq!(astra.levels, [Low, Medium, High, XHigh, Max]);
         assert_eq!(astra.default, Some(Medium));
 
-        let router = reasoning_levels(
-            &selection(Provider::OpenRouter, "anthropic/claude-opus-5.6"),
-            &ModelMetadata::default(),
-        )
-        .expect("anthropic/claude-opus-5.5 is listed");
+        let router = reasoning_levels(&router, &ModelMetadata::default())
+            .expect("anthropic/claude-opus-5.5 is listed");
         assert_eq!(router.levels.first(), Some(&Minimal));
     }
 
@@ -437,7 +440,7 @@ mod tests {
             &selection(Provider::Gemini, "gemini-4-neon"),
             &ModelMetadata::default(),
         )
-        .expect("gemini-4-neon fallback");
+        .expect("gemini-4-neon is listed");
         assert_eq!(neon.levels, [Low, Medium, High, XHigh]);
         assert_eq!(neon.default, Some(High));
 
@@ -445,9 +448,30 @@ mod tests {
             &selection(Provider::Gemini, "gemini-4-carbon"),
             &ModelMetadata::default(),
         )
-        .expect("gemini-4-carbon fallback");
+        .expect("gemini-4-carbon is listed");
         assert_eq!(carbon.levels, [Low, Medium, High]);
         assert_eq!(carbon.default, Some(Medium));
+    }
+
+    #[test]
+    fn unlisted_gemini_4_models_use_their_family_levels_and_default() {
+        for (id, efforts, default) in [
+            ("gemini-4-carbon-preview", vec![Low, Medium, High], Medium),
+            (
+                "gemini-4-neon-preview",
+                vec![Low, Medium, High, XHigh],
+                High,
+            ),
+        ] {
+            let model = selection(Provider::Gemini, id);
+            assert!(catalog_entry(&model).is_none(), "{id} is now listed");
+
+            let levels =
+                reasoning_levels(&model, &ModelMetadata::default()).expect("family levels");
+
+            assert_eq!(levels.levels, efforts, "{id}");
+            assert_eq!(levels.default, Some(default), "{id}");
+        }
     }
 
     #[test]

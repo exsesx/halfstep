@@ -1076,7 +1076,7 @@ pub(crate) mod tests {
         endpoint
     }
 
-    fn assert_redacted(error: &BackendError) {
+    pub(crate) fn assert_redacted(error: &BackendError) {
         let diagnostic = serde_json::to_string(error.diagnostic()).unwrap();
         let rendered = format!("{error} {error:?} {diagnostic}");
 
@@ -1086,6 +1086,7 @@ pub(crate) mod tests {
             "fake-token",
             "127.0.0.1",
             "/v1/responses",
+            "/chat/completions",
         ] {
             assert!(!rendered.contains(marker), "{marker} leaked: {rendered}");
         }

@@ -450,6 +450,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn storage_failures_keep_the_extended_sqlite_code_without_private_details() {
+        use rusqlite::{Error, ffi};
+
+        for (code, full) in [
+            (ffi::SQLITE_FULL, true),
+            (ffi::SQLITE_CONSTRAINT_UNIQUE, false),
+        ] {
+            let source = Error::SqliteFailure(ffi::Error::new(code), Some("private marker".into()));
+            let failure = StorageFailure::from(&source);
+
+            assert_eq!(failure.is_full(), full);
+            assert_eq!(failure.to_string(), format!("SQLite code {code}"));
+            assert!(!format!("{failure:?}").contains("private marker"));
+        }
+
+        let missing = StorageFailure::from(&Error::QueryReturnedNoRows);
+        assert!(!missing.is_full());
+        assert_eq!(missing.to_string(), "unexpected database result");
+    }
+
+    #[test]
     fn connection_error_boundary_emits_only_typed_facts_without_enclosing_span_data() {
         let marker = "sk-secret-marker private-user-text https://private.invalid/token";
         let json_error = serde_json::from_str::<u64>(&format!("\"{marker}\""))

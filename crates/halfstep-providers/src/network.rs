@@ -14,7 +14,6 @@ const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest silence accepted from a streaming reply. Stream clients have no read
 /// timeout, so without this a stalled connection streams until the user stops it.
 /// Generous because reasoning models can think for minutes between events.
-#[cfg(not(test))]
 pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// A builder that follows no redirects, the start of every client in this crate.
